@@ -55,23 +55,37 @@ export function showToast(message, durationMs = 2200) {
   }, duration);
 }
 
-export function showConfirmModal({
+let activeModalDismiss = null;
+
+function renderFeedbackDialog({
   title = "Konfirmasi Tindakan",
-  message = "Apakah Anda yakin ingin melanjutkan tindakan ini?",
-  confirmText = "Hapus Permanen",
+  message = "",
+  confirmText = "OK",
   cancelText = "Batal",
-  danger = true
+  pendingText = "",
+  danger = false,
+  showCancel = true,
+  role = "alertdialog",
+  titleColor = null
 } = {}) {
   return new Promise((resolve) => {
-    if (typeof document === "undefined" || !document.body) {
-      resolve(true);
+    if (typeof document === "undefined" || !document.body || typeof document.createElement !== "function") {
+      resolve(showCancel ? false : true);
       return;
     }
 
-    const existing = document.querySelector(".confirm-dialog-backdrop");
-    if (existing) {
+    if (typeof activeModalDismiss === "function") {
+      activeModalDismiss();
+    }
+
+    const existing = typeof document.querySelector === "function"
+      ? document.querySelector(".confirm-dialog-backdrop")
+      : null;
+    if (existing && typeof existing.remove === "function") {
       existing.remove();
     }
+
+    const previouslyFocused = document.activeElement || null;
 
     const backdrop = document.createElement("div");
     backdrop.className = "modal-backdrop confirm-dialog-backdrop";
@@ -83,7 +97,7 @@ export function showConfirmModal({
     modal.className = "modal-card confirm-dialog-card";
     modal.style.maxWidth = "460px";
     modal.style.margin = "auto";
-    modal.setAttribute("role", "alertdialog");
+    modal.setAttribute("role", role);
     modal.setAttribute("aria-modal", "true");
 
     const headerRow = document.createElement("div");
@@ -91,11 +105,13 @@ export function showConfirmModal({
 
     const titleEl = document.createElement("h3");
     titleEl.className = "modal-title";
+    titleEl.id = "confirm-dialog-title";
     titleEl.style.fontSize = "1.15rem";
     titleEl.style.fontWeight = "800";
     titleEl.style.margin = "0";
-    titleEl.style.color = danger ? "var(--color-danger, #DC2626)" : "var(--color-text)";
+    titleEl.style.color = titleColor || (danger ? "var(--color-danger, #DC2626)" : "var(--color-text)");
     titleEl.textContent = title;
+    modal.setAttribute("aria-labelledby", "confirm-dialog-title");
 
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
@@ -125,12 +141,18 @@ export function showConfirmModal({
     footer.style.flexWrap = "wrap";
     footer.style.marginTop = "16px";
 
-    const cancelBtn = document.createElement("button");
-    cancelBtn.type = "button";
-    cancelBtn.className = "btn-tool compact-action";
-    cancelBtn.style.minWidth = "90px";
-    cancelBtn.style.cursor = "pointer";
-    cancelBtn.textContent = cancelText;
+    let cancelBtn = null;
+    if (showCancel) {
+      cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn-tool compact-action";
+      cancelBtn.style.minWidth = "96px";
+      cancelBtn.style.minHeight = "44px";
+      cancelBtn.style.cursor = "pointer";
+      cancelBtn.style.touchAction = "manipulation";
+      cancelBtn.textContent = cancelText;
+      footer.append(cancelBtn);
+    }
 
     const confirmBtn = document.createElement("button");
     confirmBtn.type = "button";
@@ -138,10 +160,12 @@ export function showConfirmModal({
       ? "btn-tool btn-tool-danger compact-action"
       : "primary-action compact-action";
     confirmBtn.style.minWidth = "130px";
+    confirmBtn.style.minHeight = "44px";
     confirmBtn.style.cursor = "pointer";
+    confirmBtn.style.touchAction = "manipulation";
     confirmBtn.textContent = confirmText;
 
-    footer.append(cancelBtn, confirmBtn);
+    footer.append(confirmBtn);
 
     modal.append(headerRow, body, footer);
     backdrop.append(modal);
@@ -150,45 +174,130 @@ export function showConfirmModal({
     let isHandled = false;
     let isExecuting = false;
 
+    function onKeyDown(e) {
+      if (e && e.key === "Escape") {
+        if (typeof e.preventDefault === "function") {
+          e.preventDefault();
+        }
+        cleanup(false);
+      }
+    }
+
+    const dismissCurrent = () => cleanup(false);
+    activeModalDismiss = dismissCurrent;
+
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", onKeyDown);
+    }
+
     function cleanup(result) {
       if (isHandled) return;
       isHandled = true;
-      if (backdrop.parentNode) {
+      if (activeModalDismiss === dismissCurrent) {
+        activeModalDismiss = null;
+      }
+      if (typeof document.removeEventListener === "function") {
+        document.removeEventListener("keydown", onKeyDown);
+      }
+      if (backdrop.parentNode && typeof backdrop.parentNode.removeChild === "function") {
         backdrop.parentNode.removeChild(backdrop);
+      } else if (typeof backdrop.remove === "function") {
+        backdrop.remove();
+      }
+      if (previouslyFocused && typeof previouslyFocused.focus === "function") {
+        try {
+          previouslyFocused.focus();
+        } catch (_) {}
       }
       resolve(result);
     }
 
-    cancelBtn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      cleanup(false);
-    });
+    if (cancelBtn) {
+      cancelBtn.addEventListener("click", (e) => {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+        cleanup(false);
+      });
+    }
 
     closeBtn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+      if (e && typeof e.stopPropagation === "function") e.stopPropagation();
       cleanup(false);
     });
 
     backdrop.addEventListener("click", (e) => {
-      if (e.target === backdrop) {
+      if (e && e.target === backdrop) {
         cleanup(false);
       }
     });
 
     confirmBtn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (isExecuting) return; // Cegah eksekusi ganda
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+      if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+      if (isExecuting || isHandled) return; // Cegah eksekusi ganda
       isExecuting = true;
       confirmBtn.disabled = true;
-      cancelBtn.disabled = true;
+      if (cancelBtn) {
+        cancelBtn.disabled = true;
+      }
       closeBtn.disabled = true;
       confirmBtn.style.opacity = "0.6";
       confirmBtn.style.cursor = "not-allowed";
-      confirmBtn.textContent = "Menghapus...";
+      if (pendingText) {
+        confirmBtn.textContent = pendingText;
+      }
       cleanup(true);
     });
+
+    const initialFocusTarget = showCancel && danger && cancelBtn ? cancelBtn : confirmBtn;
+    if (initialFocusTarget && typeof initialFocusTarget.focus === "function") {
+      try {
+        initialFocusTarget.focus();
+      } catch (_) {}
+    }
   });
+}
+
+export function showConfirmModal({
+  title = "Konfirmasi Tindakan",
+  message = "Apakah Anda yakin ingin melanjutkan tindakan ini?",
+  confirmText = "Hapus Permanen",
+  cancelText = "Batal",
+  pendingText = "",
+  danger = true
+} = {}) {
+  return renderFeedbackDialog({
+    title,
+    message,
+    confirmText,
+    cancelText,
+    pendingText,
+    danger,
+    showCancel: true,
+    role: "alertdialog"
+  });
+}
+
+export function showInfoModal({
+  title = "Informasi",
+  message = "",
+  buttonText = "Tutup",
+  tone = "info"
+} = {}) {
+  const titleColor = tone === "error"
+    ? "var(--color-danger, #DC2626)"
+    : tone === "success"
+      ? "var(--color-primary, #116149)"
+      : "var(--color-text)";
+
+  return renderFeedbackDialog({
+    title,
+    message,
+    confirmText: buttonText,
+    danger: false,
+    showCancel: false,
+    role: tone === "error" ? "alertdialog" : "dialog",
+    titleColor
+  }).then(() => true);
 }

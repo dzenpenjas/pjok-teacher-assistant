@@ -14,7 +14,7 @@ import { createNavigation } from "./ui/navigation.js";
 import { renderScreen } from "./ui/screens.js";
 import { renderStudentDetailModal } from "./ui/student-detail-modal.js";
 import { createSeedData } from "./data/seed.js";
-import { confirmIfDirty, showToast } from "./ui/feedback.js";
+import { confirmIfDirty, showToast, showConfirmModal, showInfoModal } from "./ui/feedback.js";
 import { BATCH_STAGES, getDiagnosticStageLabel } from "./services/ai-diagnostic-service.js";
 import { initPwaInstallService, isNativeAndroid } from "./services/pwa-install-service.js";
 
@@ -1214,7 +1214,29 @@ function exportData() {
   return { filename, content: jsonContent };
 }
 
+let isImportingBackup = false;
+
+function formatSafeRestoreError(error) {
+  if (!error) {
+    return "Data cadangan tidak berhasil disimpan ke perangkat.";
+  }
+  if (error.name === "QuotaExceededError" || error.code === 22) {
+    return "Penyimpanan lokal perangkat penuh sehingga data cadangan gagal disimpan.";
+  }
+  const rawMessage = typeof error === "string" ? error : (error.message || "");
+  const cleanMessage = rawMessage.trim();
+  if (!cleanMessage) {
+    return "Data cadangan tidak dapat diproses atau gagal disimpan ke perangkat.";
+  }
+  return cleanMessage.length > 320 ? `${cleanMessage.slice(0, 317)}...` : cleanMessage;
+}
+
 async function importData(fileOrText) {
+  if (isImportingBackup) {
+    return { success: false, cancelled: true };
+  }
+  isImportingBackup = true;
+
   const getTextPromise = typeof fileOrText === "string"
     ? Promise.resolve(fileOrText)
     : (fileOrText && typeof fileOrText.text === "function" ? fileOrText.text() : Promise.reject(new Error("File atau data tidak valid")));
@@ -1223,17 +1245,23 @@ async function importData(fileOrText) {
     const text = await getTextPromise;
     const check = inspectBackupJson(text);
     if (!check.valid) {
-      window.alert(`Data cadangan tidak valid:\n${check.error}`);
       showToast(`Impor gagal: ${check.error}`, 3500);
+      await showInfoModal({
+        title: "Data Cadangan Tidak Valid",
+        message: check.error,
+        buttonText: "Tutup",
+        tone: "error"
+      });
       return { success: false, error: new Error(check.error) };
     }
 
     const s = check.summary;
     const summaryLines = [
-      "=== RINGKASAN DATA CADANGAN ===",
+      "Ringkasan isi file cadangan:",
       `• Kelas: ${s.classes}`,
       `• Siswa: ${s.students}`,
       `• Perencanaan Asesmen: ${s.assessmentDefinitions}`,
+      `• Sesi Asesmen: ${s.assessmentSessions}`,
       `• Hasil Penilaian: ${s.assessmentResults}`,
       `• Catatan Pertumbuhan: ${s.growthRecords}`,
       `• Laporan Siswa: ${s.studentReports}`,
@@ -1242,7 +1270,8 @@ async function importData(fileOrText) {
 
     if (check.warnings && check.warnings.length > 0) {
       summaryLines.push(
-        `Catatan: Terdapat ${check.warnings.length} peringatan referensi data (data tetap dipertahankan).`,
+        `Peringatan referensi data (${check.warnings.length}):`,
+        ...check.warnings.map((warning) => `• ${warning}`),
         ""
       );
     }
@@ -1250,15 +1279,20 @@ async function importData(fileOrText) {
     summaryLines.push(
       "⚠️ PERINGATAN PENTING:",
       "Memulihkan cadangan ini akan MENGGANTI SELURUH DATA yang tersimpan di perangkat lokal saat ini.",
-      "Data lokal saat ini akan ditimpa dengan isi cadangan ini.",
+      "Data lokal aktif akan ditimpa dengan isi cadangan ini.",
       "",
       "Apakah Anda yakin ingin melanjutkan proses pemulihan data?"
     );
 
     const confirmMessage = summaryLines.join("\n");
-    const userConfirmed = typeof window !== "undefined" && typeof window.confirm === "function"
-      ? window.confirm(confirmMessage)
-      : true;
+    const userConfirmed = await showConfirmModal({
+      title: "Pulihkan Data Cadangan",
+      message: confirmMessage,
+      confirmText: "Pulihkan Data",
+      cancelText: "Batalkan",
+      pendingText: "Memulihkan...",
+      danger: true
+    });
 
     if (!userConfirmed) {
       showToast("Pemulihan data dibatalkan oleh pengguna.", 2500);
@@ -1267,30 +1301,40 @@ async function importData(fileOrText) {
 
     const result = importStateFromJson(text);
     if (!result || !result.success) {
-      const errMsg = result?.error?.message || "Data cadangan tidak berhasil disimpan ke perangkat.";
-      window.alert(
-        "Pemulihan data gagal.\n\n" +
-        errMsg + "\n\n" +
-        "Data sebelumnya tetap dipertahankan secara utuh."
-      );
+      const errMsg = formatSafeRestoreError(result?.error);
       showToast("Pemulihan data gagal. Data lokal tetap aman.", 3500);
+      await showInfoModal({
+        title: "Pemulihan Data Gagal",
+        message: `${errMsg}\n\nData sebelumnya tetap dipertahankan secara utuh.`,
+        buttonText: "Tutup",
+        tone: "error"
+      });
       return { success: false, error: result?.error || new Error(errMsg) };
     }
 
     appState = result.state || loadState();
     refreshState();
-    window.alert("Data cadangan berhasil dipulihkan.");
     showToast("✓ Data cadangan berhasil dipulihkan.", 3000);
+    await showInfoModal({
+      title: "Pemulihan Data Berhasil",
+      message: "Seluruh data cadangan berhasil dipulihkan ke penyimpanan lokal perangkat ini.",
+      buttonText: "Tutup",
+      tone: "success"
+    });
     return { success: true, state: appState };
   } catch (error) {
-    window.alert(
-      "Pemulihan data gagal.\n\n" +
-      (error.message || "Data cadangan tidak dapat diproses.") + "\n\n" +
-      "Data sebelumnya tetap dipertahankan secara utuh."
-    );
+    const errMsg = formatSafeRestoreError(error);
     showToast("Pemulihan data gagal.", 3500);
+    await showInfoModal({
+      title: "Pemulihan Data Gagal",
+      message: `${errMsg}\n\nData sebelumnya tetap dipertahankan secara utuh.`,
+      buttonText: "Tutup",
+      tone: "error"
+    });
     console.warn("Import data gagal.", error);
     return { success: false, error };
+  } finally {
+    isImportingBackup = false;
   }
 }
 
