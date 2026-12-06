@@ -31,10 +31,9 @@ import {
   generateBackupFilename,
   _resetBackupFilenameCounterForTesting,
   hasSubstantialDataChanged,
-  markStateAsBackedUp,
+  recordSuccessfulBackup,
   isBackupNeeded,
-  extractSubstantialState,
-  _resetBackupDetectionForTesting
+  _resetBackupMetadataForTesting
 } from "../src/storage/backup.js";
 
 test("Full Backup Round-Trip preserves complete state, all collections, IDs, photos, and relationships", () => {
@@ -458,6 +457,12 @@ test("inspectBackupJson strictly rejects unsupported newer schema versions, inva
   assert.equal(checkLegacy.valid, true);
   assert.equal(checkLegacy.summary.classes, 1);
   assert.equal(checkLegacy.summary.students, 1);
+  assert.equal(importStateFromJson(validLegacy).success, true);
+  const restored = loadState();
+  const original = JSON.parse(validLegacy);
+  assert.equal(restored.classes[0].id, original.classes[0].id);
+  assert.equal(restored.students[0].id, original.students[0].id);
+  assert.equal(restored.students[0].classId, original.students[0].classId);
 });
 
 test("verifyPersistedIntegrity performs deep record content verification, rejecting alterations in fields or photos", () => {
@@ -530,7 +535,7 @@ test("Safety snapshot aborts restore when snapshot cannot be saved and protects 
 });
 
 test("Substantial data change detection isolates data changes from UI navigation, updatedAt, and filters", () => {
-  _resetBackupDetectionForTesting();
+  _resetBackupMetadataForTesting();
 
   const baseState = {
     schemaVersion: 8,
@@ -577,7 +582,7 @@ test("Substantial data change detection isolates data changes from UI navigation
   );
 
   // Case 4: Backup need tracking
-  markStateAsBackedUp(baseState);
+  recordSuccessfulBackup({ state: baseState });
   assert.equal(isBackupNeeded(baseState), false, "State immediately after backup does not need backup");
   assert.equal(isBackupNeeded(navState), false, "Navigation does not trigger backup requirement");
   assert.equal(isBackupNeeded(dataEditedState), true, "Substantial data edit requires backup");
