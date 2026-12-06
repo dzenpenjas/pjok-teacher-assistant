@@ -14,7 +14,10 @@ export async function generateRubricWithAI({
     throw error;
   }
 
-  const scale = Number(rubricScale) || 5;
+  const scale = Number(rubricScale ?? 5);
+  if (!Number.isInteger(scale) || scale < 3 || scale > 5) {
+    throw new Error("Skala rubrik harus 3, 4, atau 5.");
+  }
 
   const typeGuidance = {
     oral: "Nilai kualitas pemahaman/jawaban lisan siswa.",
@@ -72,80 +75,66 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
       }
     ],
     generationConfig: {
-      responseFormat: {
-        text: {
-          mimeType: "application/json",
-          schema: {
-            type: "object",
-            properties: {
-              rubricLevels: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    level: {
-                      type: "integer"
-                    },
-                    label: {
-                      type: "string"
-                    },
-                    desc: {
-                      type: "string"
-                    }
-                  },
-                  required: [
-                    "level",
-                    "label",
-                    "desc"
-                  ]
-                }
-              }
-            },
-            required: [
-              "rubricLevels"
-            ]
+      responseMimeType: "application/json",
+      responseJsonSchema: {
+        type: "object",
+        properties: {
+          rubricLevels: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                level: { type: "integer" },
+                label: { type: "string" },
+                desc: { type: "string" }
+              },
+              required: ["level", "label", "desc"]
+            }
           }
-        }
+        },
+        required: ["rubricLevels"]
       }
     }
   };
 
-  let response;
+  const signal = AbortSignal.timeout(60000);
+  let data;
   try {
-    response = await fetch(endpoint, {
+    const response = await fetch(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "x-goog-api-key": apiKey.trim()
       },
-      body: JSON.stringify(requestBody)
+      body: JSON.stringify(requestBody),
+      signal
     });
-  } catch (networkErr) {
-    throw new Error(`Network error: ${networkErr.message}`);
-  }
 
-  if (!response.ok) {
-    const errorBody = await response.text().catch(() => "");
-    if (response.status === 404) {
-      throw new Error(
-        `Model Gemini tidak tersedia untuk API key/project ini. API error (404): ${errorBody}`
-      );
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      const status = response.status;
+      const isApiKeyError = status === 401 || status === 403 ||
+        payload?.error?.details?.some?.(detail => detail?.reason === "API_KEY_INVALID") ||
+        /API_KEY_INVALID|API key not valid|INVALID_API_KEY/i.test(payload?.error?.message || "");
+      throw Object.assign(new Error(`Gemini menolak permintaan rubrik (HTTP ${status}).`), {
+        httpStatus: status,
+        isApiKeyError: Boolean(isApiKeyError)
+      });
     }
-    const error = new Error(`API error (${response.status}): ${errorBody}`);
-    if (
-      response.status === 401 ||
-      response.status === 403 ||
-      errorBody.includes("API_KEY_INVALID") ||
-      errorBody.includes("API key not valid") ||
-      errorBody.includes("INVALID_API_KEY")
-    ) {
-      error.isApiKeyError = true;
-    }
-    throw error;
-  }
 
-  const data = await response.json();
-  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    data = await response.json().catch(() => {
+      throw new Error("Format respons HTTP Gemini bukan JSON yang valid.");
+    });
+  } catch (err) {
+    if (signal.aborted || err?.name === "AbortError" || err?.name === "TimeoutError") {
+      throw Object.assign(new Error("Gemini tidak merespons dalam 60 detik."), {
+        code: "AI_REQUEST_TIMEOUT"
+      });
+    }
+    if (err instanceof TypeError) throw new Error("Koneksi ke Gemini gagal.");
+    throw err;
+  }
+  const rawText = data?.candidates?.[0]?.content?.parts?.find(part => !part.thought && typeof part.text === "string")?.text;
 
   if (!rawText) {
     throw new Error("Empty response received from AI model");
@@ -162,7 +151,7 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
     }
     parsed = JSON.parse(cleaned);
   } catch (parseErr) {
-    throw new Error(`Failed to parse AI response as JSON: ${parseErr.message}`);
+    throw new Error("Rubrik Gemini bukan JSON yang valid.");
   }
 
   if (!parsed || !Array.isArray(parsed.rubricLevels)) {
@@ -183,7 +172,7 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
     const levelNum = Number(item.level);
     if (levelNum !== expectedLevel) {
       throw new Error(
-        `Invalid rubric level order: expected ${expectedLevel}, got ${item.level}`
+        `Urutan level rubrik tidak valid pada level ${expectedLevel}.`
       );
     }
     const label =

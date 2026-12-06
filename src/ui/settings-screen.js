@@ -148,7 +148,7 @@ export function renderSettingsScreen(state, actions, options = {}) {
           : "bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800"
       }`
     );
-    statusBox.textContent = `Status: ${hasKey ? "AI siap digunakan" : "API key belum dikonfigurasi"}`;
+    statusBox.textContent = `Status: ${hasKey ? "API key tersimpan di perangkat" : "API key belum dikonfigurasi"}`;
     card.append(statusBox);
 
     const form = createElement("form", "master-form");
@@ -161,8 +161,9 @@ export function renderSettingsScreen(state, actions, options = {}) {
     keyInput.name = "geminiApiKey";
     keyInput.className = "input-text";
     keyInput.placeholder = "Masukkan Gemini API Key...";
+    keyInput.autocomplete = "off";
     if (hasKey) {
-      keyInput.value = storedKey;
+      keyInput.placeholder = "Masukkan key baru untuk mengganti key tersimpan";
     }
     keyField.append(keyInput);
 
@@ -176,6 +177,10 @@ export function renderSettingsScreen(state, actions, options = {}) {
     deleteBtn.disabled = !hasKey;
     deleteBtn.addEventListener("click", () => {
       removeGeminiApiKey();
+      if (getGeminiApiKey()) {
+        showToast("API Key gagal dihapus dari perangkat.");
+        return;
+      }
       keyInput.value = "";
       showToast("API Key dihapus");
       render();
@@ -200,7 +205,8 @@ export function renderSettingsScreen(state, actions, options = {}) {
       }
     });
 
-    card.append(form);
+    card.append(form, createElement("p", "text-subtle text-xs",
+      "Key disimpan di browser atau aplikasi ini. Saat Anda memakai fitur AI, data yang dipilih dikirim langsung ke Google Gemini. Gunakan key pribadi dan hindari menyimpannya di perangkat bersama."));
     target.append(card);
   }
 

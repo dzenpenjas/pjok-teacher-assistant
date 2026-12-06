@@ -215,6 +215,7 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
   }
 
   let response;
+  let responseText;
   try {
     response = await fetch(endpoint, {
       method: "POST",
@@ -225,6 +226,7 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
       body: serializedBody,
       signal: controller.signal
     });
+    responseText = await response.text();
   } catch (networkErr) {
     if (networkErr.name === "AbortError" || controller.signal.aborted) {
       const timeoutError = new Error("AI request timed out after 60 seconds");
@@ -235,7 +237,7 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
       timeoutError.requestChars = requestCharLength;
       throw timeoutError;
     }
-    const netErr = new Error(`Network error: ${networkErr.message}`);
+    const netErr = new Error("Koneksi ke Gemini gagal.");
     netErr.code = "NETWORK_ERROR";
     netErr.apiModel = apiModel;
     netErr.apiEndpoint = apiEndpoint;
@@ -257,7 +259,7 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
   }
 
   if (!response.ok) {
-    const errorBody = await response.text().catch(() => "");
+    const errorBody = responseText;
     let parsedError = null;
     try {
       parsedError = JSON.parse(errorBody);
@@ -342,14 +344,19 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
     onDiagnosticStage("RESPONSE_PARSING");
   }
 
-  const data = await response.json();
-  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-
   function createInvalidAiResponseError(message) {
     const err = new Error(message);
     err.code = "INVALID_AI_RESPONSE";
     return err;
   }
+
+  let data;
+  try {
+    data = JSON.parse(responseText);
+  } catch {
+    throw createInvalidAiResponseError("Format respons HTTP Gemini bukan JSON yang valid");
+  }
+  const rawText = data?.candidates?.[0]?.content?.parts?.find(part => !part.thought && typeof part.text === "string")?.text;
 
   if (!rawText) {
     throw createInvalidAiResponseError("Respon kosong diterima dari model AI");
@@ -365,7 +372,7 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
     }
     parsed = JSON.parse(cleaned);
   } catch (parseErr) {
-    throw createInvalidAiResponseError(`Gagal memproses format respon AI: ${parseErr.message}`);
+    throw createInvalidAiResponseError("Draf laporan Gemini bukan JSON yang valid.");
   }
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {

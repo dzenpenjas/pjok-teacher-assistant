@@ -1,4 +1,4 @@
-const CACHE_NAME = "pjok-teacher-assistant-v48";
+const CACHE_NAME = "pjok-teacher-assistant-v51";
 
 const APP_ASSETS = [
   "./",
@@ -47,7 +47,6 @@ const APP_ASSETS = [
   "./src/repositories/observation-repository.js",
   "./src/services/session-manager.js",
   "./src/services/camera-service.js",
-  "./src/services/gemini-api-key-storage.js",
   "./src/services/growth-analysis-service.js",
   "./src/services/growth-reference-service.js",
   "./src/services/who-growth-reference-service.js",
@@ -109,6 +108,15 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") {
     return;
+  }
+
+  try {
+    const requestUrl = new URL(event.request.url);
+    if (requestUrl.pathname.startsWith("/api/")) {
+      return;
+    }
+  } catch {
+    // Ignore malformed URL edge cases
   }
 
   // Network-First, falling back to Cache
