@@ -60,7 +60,7 @@ export function getDiagnosticStageLabel(stage) {
  */
 export function getFriendlyErrorMessage(errorCode, originalError, httpStatus, googleStatus) {
   if (httpStatus === 401 || httpStatus === 403 || errorCode === "AUTH_ERROR") {
-    return "Izin akses AI tidak valid (Periksa API Key).";
+    return "Izin akses AI tidak valid.";
   }
   if (httpStatus === 404 || errorCode === "MODEL_NOT_FOUND") {
     return "Model AI tidak tersedia untuk project/kunci ini.";
@@ -177,8 +177,8 @@ export function formatAiDiagnosticText(diag) {
   const friendlyError = getFriendlyErrorMessage(diag.errorCode, diag.errorMessage, diag.httpStatus, diag.googleStatus);
   const sanitizedError = sanitizeDiagnosticErrorMessage(rawError);
 
-  const apiModel = diag.apiModel || (diag.lastFailure?.apiModel) || "gemini-3.8-flash";
-  const apiEndpoint = diag.apiEndpoint || (diag.lastFailure?.apiEndpoint) || "v1beta/models/gemini-3.8-flash:generateContent";
+  const apiModel = diag.apiModel || (diag.lastFailure?.apiModel) || "gemini-4-hydrogen";
+  const apiEndpoint = diag.apiEndpoint || (diag.lastFailure?.apiEndpoint) || "/api/gemini/report";
   const requestBytes = diag.requestBytes != null
     ? `${diag.requestBytes} bytes (${diag.requestChars || diag.requestBytes} karakter)`
     : (diag.lastFailure?.requestBytes != null

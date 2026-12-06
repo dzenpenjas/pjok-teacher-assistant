@@ -1,4 +1,8 @@
+<<<<<<< HEAD
 const CACHE_NAME = "pjok-teacher-assistant-v51";
+=======
+const CACHE_NAME = "pjok-teacher-assistant-v50";
+>>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
 
 const APP_ASSETS = [
   "./",
