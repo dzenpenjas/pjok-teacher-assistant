@@ -2,6 +2,11 @@ import { createField, createSelectField, formToObject } from "./form-controls.js
 import { ICONS } from "./icons.js";
 import { showToast } from "./feedback.js";
 import {
+  getGeminiApiKey,
+  setGeminiApiKey,
+  removeGeminiApiKey
+} from "../services/gemini-api-key-storage.js";
+import {
   getPwaInstallState,
   promptPwaInstall,
   subscribePwaInstallState,
@@ -117,39 +122,37 @@ export function renderSettingsScreen(state, actions, options = {}) {
     }
   }
 
-  // --- SECTION AI: SERVER AI SERVICE STATUS ---
+  // --- SECTION AI: GEMINI API KEY CONFIGURATION ---
   function renderAiSection(target) {
     const card = createElement("section", "settings-card");
     const header = createElement("div", "settings-card-header");
     header.append(
-      createElement("h2", "section-title", "Layanan AI"),
+      createElement("h2", "section-title", "Pengaturan AI"),
       createElement(
         "p",
         "screen-copy",
-        "Fitur AI digunakan untuk membantu penyusunan rubrik penilaian dan draf laporan perkembangan siswa secara otomatis melalui server aplikasi."
+        "API key digunakan untuk fitur AI seperti pembuatan rubrik dan draf laporan siswa."
       )
     );
     card.append(header);
 
+    const storedKey = getGeminiApiKey();
+    const hasKey = Boolean(storedKey && storedKey.trim());
+
+    // Status display
     const statusBox = createElement(
       "div",
-      "status-banner p-3 rounded-lg text-xs font-semibold mb-3 bg-emerald-50 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800"
+      `status-banner p-3 rounded-lg text-xs font-semibold mb-4 ${
+        hasKey
+          ? "bg-emerald-50 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800"
+          : "bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800"
+      }`
     );
-<<<<<<< HEAD
     statusBox.textContent = `Status: ${hasKey ? "API key tersimpan di perangkat" : "API key belum dikonfigurasi"}`;
-=======
-    statusBox.textContent = "Status: Memeriksa kesiapan layanan AI...";
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
     card.append(statusBox);
 
-    const infoCopy = createElement(
-      "p",
-      "text-subtle text-xs",
-      "Konfigurasi layanan AI dikelola otomatis di server sehingga semua guru dapat langsung menggunakan fitur AI."
-    );
-    card.append(infoCopy);
+    const form = createElement("form", "master-form");
 
-<<<<<<< HEAD
     const keyField = createElement("label", "field");
     keyField.append(createElement("span", "field-label", "Gemini API Key"));
 
@@ -161,32 +164,9 @@ export function renderSettingsScreen(state, actions, options = {}) {
     keyInput.autocomplete = "off";
     if (hasKey) {
       keyInput.placeholder = "Masukkan key baru untuk mengganti key tersimpan";
-=======
-    if (typeof fetch === "function") {
-      fetch("/api/gemini/status")
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (!data || typeof data.configured !== "boolean") {
-            statusBox.textContent = "Status: Layanan AI terkelola di server";
-            return;
-          }
-          if (data.configured) {
-            statusBox.className =
-              "status-banner p-3 rounded-lg text-xs font-semibold mb-3 bg-emerald-50 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800";
-            statusBox.textContent = "Status: AI siap digunakan";
-          } else {
-            statusBox.className =
-              "status-banner p-3 rounded-lg text-xs font-semibold mb-3 bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800";
-            statusBox.textContent = "Status: Layanan AI server belum dikonfigurasi";
-          }
-        })
-        .catch(() => {
-          statusBox.textContent = "Status: Layanan AI membutuhkan koneksi ke server";
-        });
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
     }
+    keyField.append(keyInput);
 
-<<<<<<< HEAD
     const btnGroup = createElement("div", "flex items-center gap-2 mt-2");
 
     const saveBtn = createElement("button", "primary-action compact-action", "Simpan API Key");
@@ -227,8 +207,6 @@ export function renderSettingsScreen(state, actions, options = {}) {
 
     card.append(form, createElement("p", "text-subtle text-xs",
       "Key disimpan di browser atau aplikasi ini. Saat Anda memakai fitur AI, data yang dipilih dikirim langsung ke Google Gemini. Gunakan key pribadi dan hindari menyimpannya di perangkat bersama."));
-=======
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
     target.append(card);
   }
 

@@ -267,11 +267,7 @@ test('Targeted Test: Manifest dan daftar aset offline mencakup modul yang diperl
     'service-worker.js APP_ASSETS must include ./icons/icon-512.png'
   );
   assert.ok(
-<<<<<<< HEAD
-    swContent.includes('pjok-teacher-assistant-v51'),
-=======
-    swContent.includes('pjok-teacher-assistant-v50'),
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
+    swContent.includes('pjok-teacher-assistant-v52'),
     'service-worker.js must have cache version bumped'
   );
 });

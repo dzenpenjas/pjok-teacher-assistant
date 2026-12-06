@@ -78,12 +78,7 @@ const narrative = {
 function provider(body = narrative) {
   return new Response(
     JSON.stringify({
-<<<<<<< HEAD
       candidates: [{ content: { parts: [{ text: JSON.stringify(body) }] } }]
-=======
-      draft: body,
-      meta: { apiModel: 'gemini-4-hydrogen', apiEndpoint: '/api/gemini/report' }
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
     }),
     { status: 200 }
   );
@@ -96,16 +91,10 @@ function reject400(reason) {
         code: reason === 'API_KEY_INVALID' ? 'AUTH_ERROR' : 'INVALID_ARGUMENT',
         httpStatus: 400,
         isApiKeyError: reason === 'API_KEY_INVALID',
-<<<<<<< HEAD
         status: 'INVALID_ARGUMENT',
         details: reason
           ? [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason }]
           : [{ '@type': 'type.googleapis.com/google.rpc.BadRequest', fieldViolations: [{ field: 'config.unknown' }] }],
-=======
-        googleStatus: 'INVALID_ARGUMENT',
-        googleReason: reason || null,
-        googleFields: reason ? [] : ['config.unknown'],
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
         message: 'API error (400): [INVALID_ARGUMENT] Request contains an invalid argument.'
       }
     }),
@@ -117,10 +106,7 @@ async function setup({ fetchResponse = () => provider(), asyncSave = false, onSa
   const source = sourceState || fixture();
   if (sourceState) serial++;
   const env = installReportTestEnvironment(source);
-<<<<<<< HEAD
   env.storage.setItem('pjok_gemini_api_key', 'synthetic-key');
-=======
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
   const app = await import(`../src/app.js?batch-test=${serial}`);
   const ui = {
     selectedClassId: source.classes[0].id,
@@ -140,22 +126,14 @@ async function setup({ fetchResponse = () => provider(), asyncSave = false, onSa
   let maxConcurrency = 0;
   const saved = [];
   globalThis.fetch = async (endpoint, options) => {
-<<<<<<< HEAD
     assert.equal(endpoint, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent');
     assert.equal(options.headers['x-goog-api-key'], 'synthetic-key');
-=======
-    assert.equal(endpoint, '/api/gemini/report');
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
     active++;
     maxConcurrency = Math.max(maxConcurrency, active);
     try {
       const body = JSON.parse(options.body);
-<<<<<<< HEAD
       const prompt = body.contents[0].parts[0].text;
       const context = JSON.parse(prompt.split('Data ReportContext siswa:\n')[1].split('\n\nPRINSIP SINTESIS')[0]);
-=======
-      const context = body.reportContext;
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
       requests.push(context);
       return await fetchResponse(context, requests.length, { env, state, ui });
     } finally {
@@ -372,11 +350,7 @@ test('429 stops immediately; three consecutive server failures halt and preserve
                 error: {
                   code: status === 429 ? 'RATE_LIMIT_EXCEEDED' : 'AI_SERVER_ERROR',
                   httpStatus: status,
-<<<<<<< HEAD
                   status: status === 429 ? 'RESOURCE_EXHAUSTED' : 'UNAVAILABLE',
-=======
-                  googleStatus: status === 429 ? 'RESOURCE_EXHAUSTED' : 'UNAVAILABLE',
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
                   message: 'Synthetic provider limit'
                 }
               }),
@@ -406,17 +380,11 @@ test('404 model failure retains Google metadata and never masquerades as authent
           error: {
             code: 'MODEL_NOT_FOUND',
             httpStatus: 404,
-<<<<<<< HEAD
             status: 'NOT_FOUND',
             details: [
               { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'MODEL_NOT_FOUND' },
               { '@type': 'type.googleapis.com/google.rpc.BadRequest', fieldViolations: [{ field: 'model' }] }
             ],
-=======
-            googleStatus: 'NOT_FOUND',
-            googleReason: 'MODEL_NOT_FOUND',
-            googleFields: ['model'],
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
             message: 'Model unavailable'
           }
         }),
@@ -458,11 +426,7 @@ test('external backup: isolated class batch preserves settings, halts, resumes a
                 error: {
                   code: status === 429 ? 'RATE_LIMIT_EXCEEDED' : 'AI_SERVER_ERROR',
                   httpStatus: status,
-<<<<<<< HEAD
                   status: status === 429 ? 'RESOURCE_EXHAUSTED' : 'UNAVAILABLE',
-=======
-                  googleStatus: status === 429 ? 'RESOURCE_EXHAUSTED' : 'UNAVAILABLE',
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
                   message: 'Synthetic provider failure'
                 }
               }),
@@ -540,11 +504,7 @@ test('a successful response resets the consecutive server failure counter', asyn
               error: {
                 code: 'AI_SERVER_ERROR',
                 httpStatus: 503,
-<<<<<<< HEAD
                 status: 'UNAVAILABLE',
-=======
-                googleStatus: 'UNAVAILABLE',
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
                 message: 'Synthetic server error'
               }
             }),
@@ -557,7 +517,6 @@ test('a successful response resets the consecutive server failure counter', asyn
   assert.equal(h.ui.batchState.successCount, 2);
   assert.equal(h.ui.batchState.failedCount, 4);
   assert.equal(h.ui.batchState.unprocessedCount, 0);
-<<<<<<< HEAD
 });
 
 test('single student draft is saved with growth through the personal Gemini key', async () => {
@@ -604,6 +563,4 @@ test('single student draft is saved with growth through the personal Gemini key'
   const [saved] = env.read().studentReports;
   assert.equal(saved.studentId, student.id);
   assert.equal(saved.draft.growth, narrative.growth);
-=======
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
 });

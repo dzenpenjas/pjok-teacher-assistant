@@ -16,6 +16,7 @@ import {
   downloadStudentTemplateExcel
 } from "../services/student-xlsx-adapter.js";
 import { exportReportScoresToExcel } from "../services/report-score-xlsx-adapter.js";
+import { getGeminiApiKey } from "../services/gemini-api-key-storage.js";
 import {
   showToast,
   showConfirmModal,
@@ -1469,6 +1470,13 @@ export function renderClassesScreen(state, actions) {
       }
       const isContinuing = isRetry || isResume;
 
+      const apiKey = getGeminiApiKey();
+
+      if (!apiKey) {
+        window.alert("AI belum dikonfigurasi. Atur Gemini API Key di Pengaturan → AI.");
+        return;
+      }
+
       if (classUi.batchState.isBatchGenerating) return;
 
       if (!targetStudents || targetStudents.length === 0) {
@@ -1647,8 +1655,8 @@ export function renderClassesScreen(state, actions) {
         elapsedMs: null,
         httpStatus: null,
         googleStatus: null,
-        apiModel: "gemini-4-hydrogen",
-        apiEndpoint: "/api/gemini/report",
+        apiModel: "gemini-3.8-flash",
+        apiEndpoint: "v1beta/models/gemini-3.8-flash:generateContent",
         requestBytes: null,
         requestChars: null,
         failureStage: null,
@@ -1813,6 +1821,7 @@ export function renderClassesScreen(state, actions) {
           try {
             let reqStartTime = null;
             const draft = await generateStudentReportWithAI({
+              apiKey,
               reportContext,
               onDiagnosticStage: (stageName, meta = {}) => {
                 if (stageName === "API_REQUEST_START") {
@@ -1825,8 +1834,8 @@ export function renderClassesScreen(state, actions) {
                     googleStatus: null,
                     requestBytes: meta?.requestBytes ?? null,
                     requestChars: meta?.requestChars ?? null,
-                    apiModel: meta?.apiModel || "gemini-4-hydrogen",
-                    apiEndpoint: meta?.apiEndpoint || "/api/gemini/report"
+                    apiModel: meta?.apiModel || "gemini-3.8-flash",
+                    apiEndpoint: meta?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent"
                   });
                 } else if (stageName === "API_WAITING") {
                   updateDiag(BATCH_STAGES.API_WAITING);
@@ -1836,8 +1845,8 @@ export function renderClassesScreen(state, actions) {
                     responseReceivedAt: new Date(now).toISOString(),
                     elapsedMs: reqStartTime ? (now - reqStartTime) : null,
                     httpStatus: meta?.httpStatus ?? null,
-                    apiModel: meta?.apiModel || "gemini-4-hydrogen",
-                    apiEndpoint: meta?.apiEndpoint || "/api/gemini/report"
+                    apiModel: meta?.apiModel || "gemini-3.8-flash",
+                    apiEndpoint: meta?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent"
                   });
                 } else if (stageName === "RESPONSE_PARSING") {
                   updateDiag(BATCH_STAGES.RESPONSE_PARSING);
@@ -1904,8 +1913,8 @@ export function renderClassesScreen(state, actions) {
                   googleStatus: null,
                   failureStage: BATCH_STAGES.REPORT_SAVING,
                   consecutiveHttp400Count: 0,
-                  apiModel: "gemini-4-hydrogen",
-                  apiEndpoint: "/api/gemini/report",
+                  apiModel: "gemini-3.8-flash",
+                  apiEndpoint: "v1beta/models/gemini-3.8-flash:generateContent",
                   requestBytes: classUi.batchState.diagnostic.requestBytes,
                   requestChars: classUi.batchState.diagnostic.requestChars,
                   requestStartedAt: classUi.batchState.diagnostic.requestStartedAt,
@@ -1936,8 +1945,8 @@ export function renderClassesScreen(state, actions) {
                 googleStatus: null,
                 failureStage: BATCH_STAGES.RESPONSE_PARSING,
                 consecutiveHttp400Count: 0,
-                apiModel: "gemini-4-hydrogen",
-                apiEndpoint: "/api/gemini/report",
+                apiModel: "gemini-3.8-flash",
+                apiEndpoint: "v1beta/models/gemini-3.8-flash:generateContent",
                 requestBytes: classUi.batchState.diagnostic.requestBytes,
                 requestChars: classUi.batchState.diagnostic.requestChars,
                 requestStartedAt: classUi.batchState.diagnostic.requestStartedAt,
@@ -1995,8 +2004,8 @@ export function renderClassesScreen(state, actions) {
               googleFields,
               failureStage,
               consecutiveHttp400Count,
-              apiModel: err?.apiModel || "gemini-4-hydrogen",
-              apiEndpoint: err?.apiEndpoint || "/api/gemini/report",
+              apiModel: err?.apiModel || "gemini-3.8-flash",
+              apiEndpoint: err?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent",
               requestBytes: err?.requestBytes ?? classUi.batchState.diagnostic?.requestBytes,
               requestChars: err?.requestChars ?? classUi.batchState.diagnostic?.requestChars
             });
@@ -2015,8 +2024,8 @@ export function renderClassesScreen(state, actions) {
               googleFields,
               failureStage,
               consecutiveHttp400Count,
-              apiModel: err?.apiModel || "gemini-4-hydrogen",
-              apiEndpoint: err?.apiEndpoint || "/api/gemini/report",
+              apiModel: err?.apiModel || "gemini-3.8-flash",
+              apiEndpoint: err?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent",
               requestBytes: err?.requestBytes ?? classUi.batchState.diagnostic?.requestBytes,
               requestChars: err?.requestChars ?? classUi.batchState.diagnostic?.requestChars,
               requestStartedAt: classUi.batchState.diagnostic.requestStartedAt,
@@ -2027,7 +2036,7 @@ export function renderClassesScreen(state, actions) {
             classUi.batchState.studentStatuses[student.id] = `Gagal — ${errorCode === "INVALID_ARGUMENT" ? "Permintaan AI ditolak (HTTP 400 — INVALID_ARGUMENT)" : errorMessage}`;
             syncBatchStateCounts();
 
-            if (isKeyError || err?.code === "AI_NOT_CONFIGURED") {
+            if (isKeyError) {
               clearBatchTimer();
               const remainingStudents = targetStudents.slice(i + 1);
               for (const rem of remainingStudents) {
@@ -2037,9 +2046,8 @@ export function renderClassesScreen(state, actions) {
               }
               syncBatchStateCounts();
               classUi.batchState.isBatchGenerating = false;
-              const authMsg = "Izin akses layanan AI server tidak valid atau belum dikonfigurasi.";
-              classUi.batchState.statusSummary = authMsg;
-              window.alert(authMsg);
+              classUi.batchState.statusSummary = "API key tidak valid. Periksa di Pengaturan → AI.";
+              window.alert("API key tidak valid. Periksa di Pengaturan → AI.");
               render();
               if (actions?.requestAppRender) {
                 actions.requestAppRender();
@@ -2924,11 +2932,14 @@ export function renderClassesScreen(state, actions) {
       const oCount = (classUi.reportSelection.observationIds || []).length;
       const totalCount = aCount + gCount + oCount;
 
+      const storedApiKey = getGeminiApiKey();
+      const hasApiKey = Boolean(storedApiKey);
+
       if (val.isValid) {
         singleValidationErrorEl.style.display = "none";
         singleValidationErrorEl.textContent = "";
         
-        const canGenerate = totalCount > 0 && !isAiDraftLoading;
+        const canGenerate = totalCount > 0 && hasApiKey && !isAiDraftLoading;
         aiReportBtn.disabled = !canGenerate;
         if (canGenerate) {
           aiReportBtn.classList.remove("opacity-60", "cursor-not-allowed");
@@ -2998,6 +3009,8 @@ export function renderClassesScreen(state, actions) {
     aiDraftContainer.style.display = "none";
 
     function updateSummaryAndPreview() {
+      const storedApiKey = getGeminiApiKey();
+
       const aCount = (classUi.reportSelection.assessmentSessionIds || []).length;
       const gCount = (classUi.reportSelection.growthRecordIds || []).length;
       const oCount = (classUi.reportSelection.observationIds || []).length;
@@ -3021,7 +3034,9 @@ export function renderClassesScreen(state, actions) {
       previewToggleBtn.textContent = isPreviewOpen ? "Tutup Preview Data Terpilih" : "Lihat Data Terpilih";
       renderPreviewContent();
 
-      const canGenerate = totalCount > 0 && !isAiDraftLoading;
+      const hasApiKey = Boolean(storedApiKey && storedApiKey.trim());
+
+      const canGenerate = totalCount > 0 && hasApiKey && !isAiDraftLoading;
 
       aiReportBtn.disabled = !canGenerate;
       if (canGenerate) {
@@ -3033,6 +3048,9 @@ export function renderClassesScreen(state, actions) {
       if (isAiDraftLoading) {
         aiHelperText.textContent = "✨ AI sedang menyusun draf narasi laporan...";
         aiHelperText.className = "text-primary text-xs mt-2 font-medium";
+      } else if (!hasApiKey) {
+        aiHelperText.textContent = "AI belum dikonfigurasi. Atur Gemini API Key di Pengaturan → AI.";
+        aiHelperText.className = "text-amber-600 dark:text-amber-400 text-xs mt-2";
       } else if (totalCount === 0) {
         aiHelperText.textContent = "Pilih minimal satu sumber data untuk membuat laporan AI.";
         aiHelperText.className = "text-subtle text-xs mt-2";
@@ -3593,6 +3611,13 @@ export function renderClassesScreen(state, actions) {
     }
 
     aiReportBtn.addEventListener("click", async () => {
+      const currentApiKey = getGeminiApiKey();
+
+      if (!currentApiKey) {
+        updateSummaryAndPreview();
+        return;
+      }
+
       const selectedAssessments = studentAssessments.filter(({ assessmentSession: sess }) =>
         (classUi.reportSelection.assessmentSessionIds || []).includes(sess.id)
       );
@@ -3644,6 +3669,7 @@ export function renderClassesScreen(state, actions) {
 
       try {
         const draft = await generateStudentReportWithAI({
+          apiKey: currentApiKey,
           reportContext
         });
         reportAiDraft = draft;
@@ -3671,8 +3697,12 @@ export function renderClassesScreen(state, actions) {
         }
       } catch (err) {
         console.error("[AI REPORT GENERATION ERROR]", err);
-        const message = err?.message || "Gagal membuat laporan AI";
-        window.alert(`Pembuatan laporan AI gagal.\n\nDetail: ${message}`);
+        if (err?.isApiKeyError || (err?.message && (err.message.includes("API key") || err.message.includes("API_KEY")))) {
+          window.alert("Periksa Gemini API Key di Pengaturan → AI.");
+        } else {
+          const message = err?.message || "Gagal membuat laporan AI";
+          window.alert(`Pembuatan laporan AI gagal.\n\nDetail: ${message}`);
+        }
       } finally {
         isAiDraftLoading = false;
         aiReportBtn.textContent = "✨ Buat Laporan AI";
@@ -5002,6 +5032,8 @@ export function renderClassesScreen(state, actions) {
     form.append(nameField, materialField, purposeField, typeField, scaleField);
 
     // AI Config Panel
+    const rubricAiApiKey = getGeminiApiKey();
+
     const aiConfigPanel = createElement("div", "ai-rubric-config");
     const aiConfigHeader = createElement("div", "ai-rubric-config-header");
     aiConfigHeader.append(
@@ -5012,7 +5044,9 @@ export function renderClassesScreen(state, actions) {
     const aiStatus = createElement(
       "p",
       "ai-rubric-status",
-      "AI siap digunakan."
+      rubricAiApiKey.trim()
+        ? "AI siap digunakan."
+        : "AI belum dikonfigurasi. Atur Gemini API Key di Pengaturan → AI."
     );
 
     aiConfigPanel.append(aiConfigHeader, aiStatus);
@@ -5127,6 +5161,14 @@ export function renderClassesScreen(state, actions) {
             return;
           }
 
+          const apiKey = getGeminiApiKey();
+
+          if (!apiKey) {
+            aiStatus.textContent = "AI belum dikonfigurasi. Atur Gemini API Key di Pengaturan → AI.";
+            window.alert("AI belum dikonfigurasi. Atur Gemini API Key di Pengaturan → AI.");
+            return;
+          }
+
           aiBusy = true;
           aiBtn.classList.add("is-ai-loading");
           aiBtn.textContent = "Membuat Rubrik...";
@@ -5134,6 +5176,7 @@ export function renderClassesScreen(state, actions) {
 
           try {
             const result = await generateRubricWithAI({
+              apiKey,
               gradeLevel,
               phase,
               material,
@@ -5155,8 +5198,13 @@ export function renderClassesScreen(state, actions) {
           } catch (err) {
             console.error("[AI RUBRIC GENERATION ERROR]", err);
             const message = err?.message || "Unknown AI error";
-            aiStatus.textContent = `AI gagal: ${message}`;
-            window.alert(`Rubrik AI gagal dibuat.\n\nDetail: ${message}`);
+            if (err?.isApiKeyError || (message && (message.includes("API key") || message.includes("API_KEY")))) {
+              aiStatus.textContent = "Periksa Gemini API Key di Pengaturan → AI.";
+              window.alert("Periksa Gemini API Key di Pengaturan → AI.");
+            } else {
+              aiStatus.textContent = `AI gagal: ${message}`;
+              window.alert(`Rubrik AI gagal dibuat.\n\nDetail: ${message}`);
+            }
           } finally {
             aiBusy = false;
             aiBtn.classList.remove("is-ai-loading");

@@ -1,6 +1,5 @@
-const RUBRIC_API_ENDPOINT = "/api/gemini/rubric";
-
 export async function generateRubricWithAI({
+  apiKey,
   gradeLevel,
   phase,
   material,
@@ -8,7 +7,6 @@ export async function generateRubricWithAI({
   assessmentType,
   question,
   rubricScale
-<<<<<<< HEAD
 }) {
   if (!apiKey || !apiKey.trim()) {
     const error = new Error("API key is required");
@@ -103,35 +101,15 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
   let data;
   try {
     const response = await fetch(endpoint, {
-=======
-} = {}) {
-  const scale = Number(rubricScale) || 5;
-
-  let response;
-  try {
-    response = await fetch(RUBRIC_API_ENDPOINT, {
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
       method: "POST",
       headers: {
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey.trim()
       },
-<<<<<<< HEAD
       body: JSON.stringify(requestBody),
       signal
-=======
-      body: JSON.stringify({
-        gradeLevel,
-        phase,
-        material,
-        purpose,
-        assessmentType,
-        question,
-        rubricScale: scale
-      })
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
     });
 
-<<<<<<< HEAD
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
       const status = response.status;
@@ -160,74 +138,34 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
 
   if (!rawText) {
     throw new Error("Empty response received from AI model");
-=======
-  if (!response.ok) {
-    const errorBody = await response.text().catch(() => "");
-    let parsedError = null;
-    try {
-      parsedError = JSON.parse(errorBody);
-    } catch {
-      parsedError = null;
-    }
-
-    const serverErr = parsedError?.error && typeof parsedError.error === "object"
-      ? parsedError.error
-      : null;
-
-    const message = serverErr?.message || errorBody || `HTTP ${response.status}`;
-    const effectiveStatus = Number.isInteger(Number(serverErr?.httpStatus))
-      ? Number(serverErr.httpStatus)
-      : response.status;
-    const error = new Error(message);
-    error.httpStatus = effectiveStatus;
-    if (serverErr?.code) {
-      error.code = serverErr.code;
-    }
-    if (
-      serverErr?.isApiKeyError ||
-      effectiveStatus === 401 ||
-      effectiveStatus === 403 ||
-      /API_KEY_INVALID|API key not valid|INVALID_API_KEY/i.test(errorBody)
-    ) {
-      error.isApiKeyError = true;
-    }
-    throw error;
   }
 
-  let data;
-  const rawResponseText = await response.text().catch(() => "");
-  if (
-    rawResponseText.trim().startsWith("<") ||
-    /text\/html/i.test(response.headers?.get?.("content-type") || "")
-  ) {
-    const isAuthHtml = /Cookie check|__cookie_check|403 Forbidden/i.test(rawResponseText);
-    throw new Error(
-      isAuthHtml
-        ? "Sesi halaman perlu dimuat ulang sebelum menghubungi layanan AI. Muat ulang halaman lalu coba kembali."
-        : "Server aplikasi sedang memulai ulang atau sementara tidak tersedia. Tunggu sebentar lalu coba kembali."
-    );
->>>>>>> 38931209ba16bfdc35282b887508f4687b113bd9
-  }
-
+  let parsed;
   try {
-    data = JSON.parse(rawResponseText);
+    // Sanitize in case of markdown wrapping
+    let cleaned = rawText.trim();
+    if (cleaned.startsWith("```json")) {
+      cleaned = cleaned.replace(/^```json\s*/, "").replace(/\s*```$/, "");
+    } else if (cleaned.startsWith("```")) {
+      cleaned = cleaned.replace(/^```\s*/, "").replace(/\s*```$/, "");
+    }
+    parsed = JSON.parse(cleaned);
   } catch (parseErr) {
     throw new Error("Rubrik Gemini bukan JSON yang valid.");
   }
 
-  const levels = data?.rubricLevels;
-  if (!Array.isArray(levels)) {
+  if (!parsed || !Array.isArray(parsed.rubricLevels)) {
     throw new Error("Invalid response format: rubricLevels array missing");
   }
 
-  if (levels.length !== scale) {
-    throw new Error(`Invalid rubricLevels count: expected ${scale}, got ${levels.length}`);
+  if (parsed.rubricLevels.length !== scale) {
+    throw new Error(`Invalid rubricLevels count: expected ${scale}, got ${parsed.rubricLevels.length}`);
   }
 
   const validatedLevels = [];
   for (let i = 0; i < scale; i++) {
     const expectedLevel = i + 1;
-    const item = levels[i];
+    const item = parsed.rubricLevels[i];
     if (!item) {
       throw new Error(`Missing level ${expectedLevel} in AI response`);
     }
@@ -241,7 +179,10 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
       typeof item.label === "string" && item.label.trim()
         ? item.label.trim()
         : `Level ${expectedLevel}`;
-    const desc = typeof item.desc === "string" ? item.desc.trim() : "";
+    const desc =
+      typeof item.desc === "string"
+        ? item.desc.trim()
+        : "";
     if (!desc) {
       throw new Error(`Empty description for level ${expectedLevel}`);
     }
