@@ -1,4 +1,5 @@
 /www
+/node_modules/
 /android/app/src/main/assets/public
 /android/app/build
 /android/app/debug.keystore
