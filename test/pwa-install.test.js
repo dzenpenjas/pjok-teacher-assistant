@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import {
   isStandaloneMode,
   detectDevicePlatform,
@@ -26,6 +27,62 @@ test('PWA install service detects default browser environment without throwing',
   assert.equal(typeof state.platform.isIOS, 'boolean');
   assert.equal(typeof state.platform.isAndroid, 'boolean');
   assert.equal(typeof state.platform.isDesktop, 'boolean');
+});
+
+test('PWA update retains old cache until precache succeeds and serves offline modules', async () => {
+  const handlers = {};
+  const modulePath = './src/services/gemini-api-key-storage.js';
+  const index = new Response('<!doctype html>', { headers: { 'Content-Type': 'text/html' } });
+  const script = new Response('export {};', { headers: { 'Content-Type': 'text/javascript' } });
+  const cached = new Map([['./index.html', index]]);
+  const transitions = [];
+  let failInstall = true;
+  let offline = true;
+  vm.runInNewContext(fs.readFileSync(new URL('../service-worker.js', import.meta.url), 'utf8'), {
+    URL,
+    Response,
+    self: {
+      addEventListener: (type, handler) => { handlers[type] = handler; },
+      skipWaiting: () => transitions.push('waiting'),
+      clients: { claim: () => transitions.push('claimed') }
+    },
+    fetch: async () => {
+      if (offline) throw new Error('offline');
+      return index;
+    },
+    caches: {
+      open: async () => ({ addAll: async assets => {
+        if (failInstall) throw new Error('precache failed');
+        assert.ok(assets.includes(modulePath));
+        cached.set(modulePath, script);
+        transitions.push('ready');
+      } }),
+      keys: async () => ['pjok-teacher-assistant-v52', 'pjok-teacher-assistant-v53', 'unrelated'],
+      delete: async name => transitions.push(name),
+      match: async request => cached.get(typeof request === 'string' ? request : request.path)
+    }
+  });
+  function dispatch(type, request) {
+    let result;
+    const capture = promise => { result = promise; };
+    handlers[type]({ request, waitUntil: capture, respondWith: capture });
+    return result;
+  }
+  await assert.rejects(dispatch('install'), /precache failed/);
+  assert.deepEqual(transitions, []);
+  failInstall = false;
+  await dispatch('install');
+  await dispatch('activate');
+  assert.deepEqual(transitions, ['ready', 'waiting', 'pjok-teacher-assistant-v52', 'claimed']);
+
+  const request = (path, mode) => dispatch('fetch', {
+    path, mode, method: 'GET', url: new URL(path, 'https://pjok.test/').href
+  });
+  assert.equal(await request(modulePath, 'cors'), script);
+  assert.equal((await request('./missing.js', 'cors')).type, 'error');
+  assert.equal(await request('./offline-page', 'navigate'), index);
+  offline = false;
+  assert.equal(await request(modulePath, 'cors'), script);
 });
 
 test('detectDevicePlatform identifies platform attributes cleanly', () => {
@@ -267,7 +324,7 @@ test('Targeted Test: Manifest dan daftar aset offline mencakup modul yang diperl
     'service-worker.js APP_ASSETS must include ./icons/icon-512.png'
   );
   assert.ok(
-    swContent.includes('pjok-teacher-assistant-v52'),
+    swContent.includes('pjok-teacher-assistant-v53'),
     'service-worker.js must have cache version bumped'
   );
 });

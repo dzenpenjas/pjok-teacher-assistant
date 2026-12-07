@@ -1,4 +1,4 @@
-const CACHE_NAME = "pjok-teacher-assistant-v52";
+const CACHE_NAME = "pjok-teacher-assistant-v53";
 
 const APP_ASSETS = [
   "./",
@@ -52,6 +52,7 @@ const APP_ASSETS = [
   "./src/services/who-growth-reference-service.js",
   "./src/services/rubric-ai-service.js",
   "./src/services/report-ai-service.js",
+  "./src/services/gemini-api-key-storage.js",
   "./src/services/ai-diagnostic-service.js",
   "./src/services/assessment-package-service.js",
   "./src/services/assessment-xlsx-adapter.js",
@@ -87,9 +88,10 @@ const APP_ASSETS = [
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_ASSETS))
+    caches.open(CACHE_NAME)
+      .then((cache) => cache.addAll(APP_ASSETS))
+      .then(() => self.skipWaiting())
   );
-  self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
@@ -97,12 +99,13 @@ self.addEventListener("activate", (event) => {
     caches.keys().then((cacheNames) =>
       Promise.all(
         cacheNames
-          .filter((cacheName) => cacheName !== CACHE_NAME)
+          .filter((cacheName) =>
+            cacheName.startsWith("pjok-teacher-assistant-") && cacheName !== CACHE_NAME
+          )
           .map((cacheName) => caches.delete(cacheName))
       )
-    )
+    ).then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener("fetch", (event) => {
@@ -120,9 +123,16 @@ self.addEventListener("fetch", (event) => {
   }
 
   // Network-First, falling back to Cache
+  const isNavigation = event.request.mode === "navigate";
+  const isUnexpectedHtml = (response) =>
+    !isNavigation && response.headers.get("content-type")?.includes("text/html");
+
   event.respondWith(
     fetch(event.request)
       .then((networkResponse) => {
+        if (isUnexpectedHtml(networkResponse)) {
+          throw new Error("HTML received for an asset request");
+        }
         // Cache the successful network response for offline availability
         if (networkResponse && networkResponse.status === 200) {
           const responseClone = networkResponse.clone();
@@ -135,7 +145,10 @@ self.addEventListener("fetch", (event) => {
       .catch(() => {
         // If network request fails, fall back to cached copy
         return caches.match(event.request).then((cachedResponse) => {
-          return cachedResponse || caches.match("./index.html");
+          if (cachedResponse && !isUnexpectedHtml(cachedResponse)) {
+            return cachedResponse;
+          }
+          return isNavigation ? caches.match("./index.html") : Response.error();
         });
       })
   );
