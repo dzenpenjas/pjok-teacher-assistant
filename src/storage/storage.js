@@ -28,11 +28,15 @@ function migrateState(rawState) {
     if (Array.isArray(state.students) && state.growthRecords.length === 0) {
       const initialGrowth = [];
       state.students.forEach((student) => {
+        if (!isPlainObject(student)) return;
         if (student.heightCm || student.weightKg) {
+          const createdDate = typeof student.createdAt === "string" && student.createdAt.length >= 10
+            ? student.createdAt.slice(0, 10)
+            : new Date().toISOString().slice(0, 10);
           initialGrowth.push({
-            id: `growth-migrated-${student.id}`,
-            studentId: student.id,
-            date: student.createdAt ? student.createdAt.slice(0, 10) : new Date().toISOString().slice(0, 10),
+            id: `growth-migrated-${student.id || initialGrowth.length + 1}`,
+            studentId: student.id || "",
+            date: createdDate,
             heightCm: String(student.heightCm || ""),
             weightKg: String(student.weightKg || ""),
             bmi: null,
@@ -54,22 +58,26 @@ function migrateState(rawState) {
   if (currentVersion < 5) {
     state.schedules = Array.isArray(state.schedules) ? state.schedules : [];
     if (!state.activeAcademicYearId && Array.isArray(state.academicYears)) {
-      const activeYear = state.academicYears.find((y) => y.isActive);
-      state.activeAcademicYearId = activeYear ? activeYear.id : (state.academicYears[0]?.id || null);
+      const activeYear = state.academicYears.find((y) => isPlainObject(y) && y.isActive);
+      const firstYear = state.academicYears.find((y) => isPlainObject(y));
+      state.activeAcademicYearId = activeYear ? activeYear.id : (firstYear?.id || null);
     }
     if (!state.activeSemesterId && Array.isArray(state.semesters)) {
-      const activeSem = state.semesters.find((s) => s.isActive);
-      state.activeSemesterId = activeSem ? activeSem.id : (state.semesters[0]?.id || null);
+      const activeSem = state.semesters.find((s) => isPlainObject(s) && s.isActive);
+      const firstSem = state.semesters.find((s) => isPlainObject(s));
+      state.activeSemesterId = activeSem ? activeSem.id : (firstSem?.id || null);
     }
     state.schemaVersion = 5;
   }
 
   if (currentVersion < 6) {
     if (Array.isArray(state.assessmentDefinitions)) {
-      state.assessmentDefinitions = state.assessmentDefinitions.map((def) => ({
-        ...def,
-        assessmentType: def.assessmentType || "unspecified"
-      }));
+      state.assessmentDefinitions = state.assessmentDefinitions
+        .filter((def) => isPlainObject(def))
+        .map((def) => ({
+          ...def,
+          assessmentType: def.assessmentType || "unspecified"
+        }));
     }
 
     if (Array.isArray(state.assessmentResults)) {
@@ -81,19 +89,21 @@ function migrateState(rawState) {
         }
       });
 
-      state.assessmentResults = state.assessmentResults.map((res) => {
-        if (res.definitionId) {
-          return res;
-        }
-        let recoveredDefId = "";
-        if (res.assessmentSessionId && sessionDefMap.has(res.assessmentSessionId)) {
-          recoveredDefId = sessionDefMap.get(res.assessmentSessionId);
-        }
-        return {
-          ...res,
-          definitionId: recoveredDefId
-        };
-      });
+      state.assessmentResults = state.assessmentResults
+        .filter((res) => isPlainObject(res))
+        .map((res) => {
+          if (res.definitionId) {
+            return res;
+          }
+          let recoveredDefId = "";
+          if (res.assessmentSessionId && sessionDefMap.has(res.assessmentSessionId)) {
+            recoveredDefId = sessionDefMap.get(res.assessmentSessionId);
+          }
+          return {
+            ...res,
+            definitionId: recoveredDefId
+          };
+        });
     }
 
     state.schemaVersion = 6;
@@ -101,31 +111,33 @@ function migrateState(rawState) {
 
   if (currentVersion < 7) {
     if (Array.isArray(state.assessmentDefinitions)) {
-      state.assessmentDefinitions = state.assessmentDefinitions.map((def) => {
-        if (Array.isArray(def.items) && def.items.length > 0) {
-          return def;
-        }
+      state.assessmentDefinitions = state.assessmentDefinitions
+        .filter((def) => isPlainObject(def))
+        .map((def) => {
+          if (Array.isArray(def.items) && def.items.length > 0) {
+            return def;
+          }
 
-        const items = Array.isArray(def.questions)
-          ? def.questions.map((question, index) => ({
-              id: `${def.id}-item-${index + 1}`,
-              prompt: question,
-              rubricScale: Number(def.rubricScale) || 5,
-              rubricLevels: Array.isArray(def.rubricLevels)
-                ? def.rubricLevels.map((level) => ({
-                    level: Number(level.level),
-                    label: level.label || "",
-                    desc: level.desc || ""
-                  }))
-                : []
-            }))
-          : [];
+          const items = Array.isArray(def.questions)
+            ? def.questions.map((question, index) => ({
+                id: `${def.id || "def"}-item-${index + 1}`,
+                prompt: question,
+                rubricScale: Number(def.rubricScale) || 5,
+                rubricLevels: Array.isArray(def.rubricLevels)
+                  ? def.rubricLevels.filter((level) => isPlainObject(level)).map((level) => ({
+                      level: Number(level.level),
+                      label: level.label || "",
+                      desc: level.desc || ""
+                    }))
+                  : []
+              }))
+            : [];
 
-        return {
-          ...def,
-          items
-        };
-      });
+          return {
+            ...def,
+            items
+          };
+        });
     }
 
     const defMap = new Map();
@@ -138,76 +150,80 @@ function migrateState(rawState) {
     }
 
     if (Array.isArray(state.assessmentSessions)) {
-      state.assessmentSessions = state.assessmentSessions.map((session) => {
-        if (Array.isArray(session.itemsSnapshot) && session.itemsSnapshot.length > 0) {
-          return session;
-        }
+      state.assessmentSessions = state.assessmentSessions
+        .filter((session) => isPlainObject(session))
+        .map((session) => {
+          if (Array.isArray(session.itemsSnapshot) && session.itemsSnapshot.length > 0) {
+            return session;
+          }
 
-        if (Array.isArray(session.questions) && session.questions.length > 0) {
+          if (Array.isArray(session.questions) && session.questions.length > 0) {
+            return {
+              ...session,
+              itemsSnapshot: session.questions.map((question, index) => ({
+                id: `${session.id || "sess"}-item-${index + 1}`,
+                prompt: question,
+                rubricScale: Number(session.rubricSnapshot?.scale) || 5,
+                rubricLevels: Array.isArray(session.rubricSnapshot?.levels)
+                  ? session.rubricSnapshot.levels.filter((level) => isPlainObject(level)).map((level) => ({
+                      level: Number(level.level),
+                      label: level.label || "",
+                      desc: level.desc || ""
+                    }))
+                  : []
+              }))
+            };
+          }
+
+          const parentDef = session.definitionId ? defMap.get(session.definitionId) : null;
+          if (parentDef && Array.isArray(parentDef.items) && parentDef.items.length > 0) {
+            return {
+              ...session,
+              itemsSnapshot: parentDef.items.filter((item) => isPlainObject(item)).map((item) => ({
+                id: item.id || "",
+                prompt: item.prompt || "",
+                rubricScale: Number(item.rubricScale) || 5,
+                rubricLevels: Array.isArray(item.rubricLevels)
+                  ? item.rubricLevels.filter((level) => isPlainObject(level)).map((level) => ({
+                      level: Number(level.level),
+                      label: level.label || "",
+                      desc: level.desc || ""
+                    }))
+                  : []
+              }))
+            };
+          }
+
           return {
             ...session,
-            itemsSnapshot: session.questions.map((question, index) => ({
-              id: `${session.id}-item-${index + 1}`,
-              prompt: question,
-              rubricScale: Number(session.rubricSnapshot?.scale) || 5,
-              rubricLevels: Array.isArray(session.rubricSnapshot?.levels)
-                ? session.rubricSnapshot.levels.map((level) => ({
-                    level: Number(level.level),
-                    label: level.label || "",
-                    desc: level.desc || ""
-                  }))
-                : []
-            }))
+            itemsSnapshot: []
           };
-        }
-
-        const parentDef = session.definitionId ? defMap.get(session.definitionId) : null;
-        if (parentDef && Array.isArray(parentDef.items) && parentDef.items.length > 0) {
-          return {
-            ...session,
-            itemsSnapshot: parentDef.items.map((item) => ({
-              id: item.id || "",
-              prompt: item.prompt || "",
-              rubricScale: Number(item.rubricScale) || 5,
-              rubricLevels: Array.isArray(item.rubricLevels)
-                ? item.rubricLevels.map((level) => ({
-                    level: Number(level.level),
-                    label: level.label || "",
-                    desc: level.desc || ""
-                  }))
-                : []
-            }))
-          };
-        }
-
-        return {
-          ...session,
-          itemsSnapshot: []
-        };
-      });
+        });
     }
 
     if (Array.isArray(state.assessmentResults)) {
-      state.assessmentResults = state.assessmentResults.map((res) => {
-        const numericScore =
-          res.numericScore !== undefined &&
-          res.numericScore !== null &&
-          !Number.isNaN(Number(res.numericScore))
-            ? Number(res.numericScore)
-            : null;
+      state.assessmentResults = state.assessmentResults
+        .filter((res) => isPlainObject(res))
+        .map((res) => {
+          const numericScore =
+            res.numericScore !== undefined &&
+            res.numericScore !== null &&
+            !Number.isNaN(Number(res.numericScore))
+              ? Number(res.numericScore)
+              : null;
 
-        return {
-          ...res,
-          itemResults: Array.isArray(res.itemResults) ? res.itemResults : [],
-          averageRubricScore:
-            res.averageRubricScore !== undefined &&
-            res.averageRubricScore !== null &&
-            !Number.isNaN(Number(res.averageRubricScore))
-              ? Number(res.averageRubricScore)
-              : null,
-          numericScore
-        };
-      });
+          return {
+            ...res,
+            itemResults: Array.isArray(res.itemResults) ? res.itemResults : [],
+            averageRubricScore:
+              res.averageRubricScore !== undefined &&
+              res.averageRubricScore !== null &&
+              !Number.isNaN(Number(res.averageRubricScore))
+                ? Number(res.averageRubricScore)
+                : null,
+            numericScore
+          };
+        });
     }
 
     state.schemaVersion = 7;
@@ -252,11 +268,11 @@ export function normalizeState(state) {
   }
 
   // Invariant 3: Single Active Session - at most 1 active session
-  const activeSessions = (nextState.sessions || []).filter((s) => s.status === "active");
+  const activeSessions = (nextState.sessions || []).filter((s) => s && s.status === "active");
   if (activeSessions.length > 1) {
     const keepActiveId = activeSessions[activeSessions.length - 1].id;
     nextState.sessions = nextState.sessions.map((s) => {
-      if (s.status === "active" && s.id !== keepActiveId) {
+      if (s && s.status === "active" && s.id !== keepActiveId) {
         return { ...s, status: "paused" };
       }
       return s;
@@ -269,6 +285,51 @@ export function normalizeState(state) {
   }
 
   return nextState;
+}
+
+export function loadStateWithStatus() {
+  let rawState = null;
+  try {
+    rawState = window.localStorage.getItem(STORAGE_KEY);
+  } catch (error) {
+    console.warn("Penyimpanan lokal tidak dapat diakses saat startup.", error);
+    return {
+      status: "storage_unavailable",
+      state: createInitialState(),
+      rawState: null,
+      error
+    };
+  }
+
+  if (!rawState) {
+    return {
+      status: "empty",
+      state: createInitialState(),
+      rawState: null,
+      error: null
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(rawState);
+    if (!isPlainObject(parsed)) {
+      throw new Error("Format root data lokal bukan objek JSON yang valid.");
+    }
+    return {
+      status: "ok",
+      state: normalizeState(parsed),
+      rawState,
+      error: null
+    };
+  } catch (error) {
+    console.warn("Data lokal tersimpan tidak dapat dibaca atau diproses saat startup.", error);
+    return {
+      status: "corrupt",
+      state: createInitialState(),
+      rawState,
+      error
+    };
+  }
 }
 
 export function loadState() {

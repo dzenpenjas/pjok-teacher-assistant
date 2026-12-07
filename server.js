@@ -56,8 +56,17 @@ export function createApp(options = {}) {
     })
   );
 
-  // Fallback to index.html for SPA routing
-  app.get("*", (_req, res) => {
+  // Return 404 for missing static/module assets so browsers and SW do not receive HTML
+  app.get(["/src/*", "/vendor/*", "/icons/*", "/manifest.webmanifest", "/service-worker.js"], (_req, res) => {
+    res.status(404).type("text/plain").send("Asset not found");
+  });
+
+  app.get("*", (req, res) => {
+    const ext = path.extname(req.path || "");
+    if (ext && ext !== ".html") {
+      res.status(404).type("text/plain").send("Not found");
+      return;
+    }
     res.sendFile(path.join(__dirname, "index.html"));
   });
 
