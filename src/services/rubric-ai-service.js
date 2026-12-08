@@ -1,3 +1,13 @@
+import {
+  executeGeminiWithRetry,
+  createGeminiMissingApiKeyError,
+  createGeminiInvalidResponseError
+} from "./ai-diagnostic-service.js";
+
+const API_MODEL = "gemini-3.8-flash";
+const API_ENDPOINT = "v1beta/models/gemini-3.8-flash:generateContent";
+const GEMINI_ENDPOINT = `https://generativelanguage.googleapis.com/${API_ENDPOINT}`;
+
 export async function generateRubricWithAI({
   apiKey,
   gradeLevel,
@@ -6,12 +16,17 @@ export async function generateRubricWithAI({
   purpose,
   assessmentType,
   question,
-  rubricScale
+  rubricScale,
+  onDiagnosticStage,
+  signal,
+  retryOptions
 }) {
   if (!apiKey || !apiKey.trim()) {
-    const error = new Error("API key is required");
-    error.isApiKeyError = true;
-    throw error;
+    throw createGeminiMissingApiKeyError({
+      feature: "Pembuatan Rubrik AI",
+      apiModel: API_MODEL,
+      apiEndpoint: API_ENDPOINT
+    });
   }
 
   const scale = Number(rubricScale ?? 5);
@@ -61,7 +76,7 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
   ]
 }`;
 
-  const endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent";
+  const endpoint = GEMINI_ENDPOINT;
 
   const requestBody = {
     contents: [
@@ -97,47 +112,65 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
     }
   };
 
-  const signal = AbortSignal.timeout(60000);
+  const serializedBody = JSON.stringify(requestBody);
+  const requestByteLength = typeof TextEncoder !== "undefined"
+    ? new TextEncoder().encode(serializedBody).length
+    : serializedBody.length;
+  const requestCharLength = serializedBody.length;
+  const apiModel = API_MODEL;
+  const apiEndpoint = API_ENDPOINT;
+
+  const {
+    response,
+    responseText,
+    elapsedMs,
+    totalElapsedMs,
+    attemptCount,
+    retryCount,
+    attemptHistory
+  } = await executeGeminiWithRetry({
+    endpoint,
+    apiKey,
+    serializedBody,
+    requestBytes: requestByteLength,
+    requestChars: requestCharLength,
+    apiModel,
+    apiEndpoint,
+    feature: "Pembuatan Rubrik AI",
+    onDiagnosticStage,
+    signal,
+    retryOptions
+  });
+
+  if (typeof onDiagnosticStage === "function") {
+    onDiagnosticStage("RESPONSE_PARSING");
+  }
+
+  const invalidResponse = (message) => createGeminiInvalidResponseError(message, {
+    httpStatus: response.status,
+    feature: "Pembuatan Rubrik AI",
+    apiModel,
+    apiEndpoint,
+    requestBytes: requestByteLength,
+    requestChars: requestCharLength,
+    elapsedMs,
+    totalElapsedMs,
+    attemptCount,
+    retryCount,
+    attemptHistory
+  });
+
   let data;
   try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey.trim()
-      },
-      body: JSON.stringify(requestBody),
-      signal
-    });
-
-    if (!response.ok) {
-      const payload = await response.json().catch(() => null);
-      const status = response.status;
-      const isApiKeyError = status === 401 || status === 403 ||
-        payload?.error?.details?.some?.(detail => detail?.reason === "API_KEY_INVALID") ||
-        /API_KEY_INVALID|API key not valid|INVALID_API_KEY/i.test(payload?.error?.message || "");
-      throw Object.assign(new Error(`Gemini menolak permintaan rubrik (HTTP ${status}).`), {
-        httpStatus: status,
-        isApiKeyError: Boolean(isApiKeyError)
-      });
-    }
-
-    data = await response.json().catch(() => {
-      throw new Error("Format respons HTTP Gemini bukan JSON yang valid.");
-    });
-  } catch (err) {
-    if (signal.aborted || err?.name === "AbortError" || err?.name === "TimeoutError") {
-      throw Object.assign(new Error("Gemini tidak merespons dalam 60 detik."), {
-        code: "AI_REQUEST_TIMEOUT"
-      });
-    }
-    if (err instanceof TypeError) throw new Error("Koneksi ke Gemini gagal.");
-    throw err;
+    data = JSON.parse(responseText);
+  } catch {
+    throw invalidResponse("Format respons HTTP Gemini bukan JSON yang valid.");
   }
+
   const rawText = data?.candidates?.[0]?.content?.parts?.find(part => !part.thought && typeof part.text === "string")?.text;
 
   if (!rawText) {
-    throw new Error("Empty response received from AI model");
+    throw invalidResponse("Empty response received from AI model");
   }
 
   let parsed;
@@ -150,16 +183,16 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
       cleaned = cleaned.replace(/^```\s*/, "").replace(/\s*```$/, "");
     }
     parsed = JSON.parse(cleaned);
-  } catch (parseErr) {
-    throw new Error("Rubrik Gemini bukan JSON yang valid.");
+  } catch {
+    throw invalidResponse("Rubrik Gemini bukan JSON yang valid.");
   }
 
   if (!parsed || !Array.isArray(parsed.rubricLevels)) {
-    throw new Error("Invalid response format: rubricLevels array missing");
+    throw invalidResponse("Invalid response format: rubricLevels array missing");
   }
 
   if (parsed.rubricLevels.length !== scale) {
-    throw new Error(`Invalid rubricLevels count: expected ${scale}, got ${parsed.rubricLevels.length}`);
+    throw invalidResponse(`Invalid rubricLevels count: expected ${scale}, got ${parsed.rubricLevels.length}`);
   }
 
   const validatedLevels = [];
@@ -167,11 +200,11 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
     const expectedLevel = i + 1;
     const item = parsed.rubricLevels[i];
     if (!item) {
-      throw new Error(`Missing level ${expectedLevel} in AI response`);
+      throw invalidResponse(`Missing level ${expectedLevel} in AI response`);
     }
     const levelNum = Number(item.level);
     if (levelNum !== expectedLevel) {
-      throw new Error(
+      throw invalidResponse(
         `Urutan level rubrik tidak valid pada level ${expectedLevel}.`
       );
     }
@@ -184,7 +217,7 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
         ? item.desc.trim()
         : "";
     if (!desc) {
-      throw new Error(`Empty description for level ${expectedLevel}`);
+      throw invalidResponse(`Empty description for level ${expectedLevel}`);
     }
     validatedLevels.push({
       level: levelNum,

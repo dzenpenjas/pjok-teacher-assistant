@@ -2,15 +2,125 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BATCH_STAGES,
+  DEFAULT_RETRY_BACKOFF_MS,
   getDiagnosticStageLabel,
   getFriendlyErrorMessage,
-  formatAiDiagnosticText
+  formatAiDiagnosticText,
+  isRetryableGeminiHttpStatus,
+  calculateRetryDelayMs,
+  executeGeminiWithRetry
 } from '../src/services/ai-diagnostic-service.js';
 
 test('getDiagnosticStageLabel returns appropriate Indonesian labels', () => {
   assert.equal(getDiagnosticStageLabel(BATCH_STAGES.BATCH_HALTED), 'Batch dihentikan sementara');
   assert.equal(getDiagnosticStageLabel(BATCH_STAGES.API_WAITING), 'Menunggu respons AI...');
+  assert.equal(getDiagnosticStageLabel(BATCH_STAGES.API_RETRY_WAITING), 'Menunggu percobaan ulang AI...');
   assert.equal(getDiagnosticStageLabel(BATCH_STAGES.RESPONSE_PARSING), 'Memproses hasil AI...');
+});
+
+test('isRetryableGeminiHttpStatus retries strictly for 502, 503, and 504', () => {
+  for (const s of [502, 503, 504]) {
+    assert.equal(isRetryableGeminiHttpStatus(s), true);
+  }
+  for (const s of [200, 400, 401, 403, 404, 429, 500]) {
+    assert.equal(isRetryableGeminiHttpStatus(s), false);
+  }
+});
+
+test('calculateRetryDelayMs uses 2s, 4s, 8s exponential backoff plus bounded jitter', () => {
+  assert.deepEqual(DEFAULT_RETRY_BACKOFF_MS, [2000, 4000, 8000]);
+  assert.equal(calculateRetryDelayMs(0, { maxJitterMs: 250, random: () => 0 }), 2000);
+  assert.equal(calculateRetryDelayMs(1, { maxJitterMs: 250, random: () => 0.5 }), 4125);
+  assert.equal(calculateRetryDelayMs(2, { maxJitterMs: 250, random: () => 1 }), 8250);
+});
+
+test('executeGeminiWithRetry retries 502/503/504 up to 3 times and skips retry on 400/401/403/404/429', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // Recovers on 3rd attempt (2nd retry) for 503
+    let calls = 0;
+    const stages = [];
+    globalThis.fetch = async () => {
+      calls++;
+      if (calls < 3) {
+        return Response.json({ error: { status: 'UNAVAILABLE', message: 'Busy' } }, { status: 503 });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    };
+    const res = await executeGeminiWithRetry({
+      endpoint: 'https://example.test/gemini',
+      apiKey: 'synthetic-key',
+      serializedBody: '{}',
+      retryOptions: { backoffMs: [1, 2, 3], maxJitterMs: 0 },
+      onDiagnosticStage: (stage, meta) => stages.push({ stage, meta })
+    });
+    assert.equal(res.attemptCount, 3);
+    assert.equal(res.retryCount, 2);
+    assert.equal(res.attemptHistory.length, 3);
+    assert.equal(stages.filter(s => s.stage === 'API_RETRY_WAITING').length, 2);
+
+    // Exhausts max 3 retries (4 total attempts) on persistent 504
+    let persistCalls = 0;
+    globalThis.fetch = async () => {
+      persistCalls++;
+      return Response.json({ error: { status: 'DEADLINE_EXCEEDED', message: 'Gateway timeout' } }, { status: 504 });
+    };
+    await assert.rejects(
+      executeGeminiWithRetry({
+        endpoint: 'https://example.test/gemini',
+        apiKey: 'synthetic-key',
+        serializedBody: '{}',
+        retryOptions: { backoffMs: [1, 2, 3], maxJitterMs: 0 }
+      }),
+      err => err.httpStatus === 504 && err.attemptCount === 4 && err.retryCount === 3 && err.retryExhausted === true
+    );
+    assert.equal(persistCalls, 4);
+
+    // Zero retries for non-retryable HTTP codes
+    for (const status of [400, 401, 403, 404, 429]) {
+      let nrCalls = 0;
+      globalThis.fetch = async () => {
+        nrCalls++;
+        return Response.json({ error: { message: 'No retry' } }, { status });
+      };
+      await assert.rejects(
+        executeGeminiWithRetry({
+          endpoint: 'https://example.test/gemini',
+          apiKey: 'synthetic-key',
+          serializedBody: '{}',
+          retryOptions: { backoffMs: [1, 2, 3], maxJitterMs: 0 }
+        }),
+        err => err.httpStatus === status && err.attemptCount === 1 && err.retryCount === 0 && err.retryExhausted === false
+      );
+      assert.equal(nrCalls, 1);
+    }
+
+    // AbortSignal immediately cancels pending retry wait
+    const controller = new AbortController();
+    let abortCalls = 0;
+    globalThis.fetch = async () => {
+      abortCalls++;
+      return Response.json({ error: { status: 'UNAVAILABLE', message: 'Busy' } }, { status: 503 });
+    };
+    const started = Date.now();
+    await assert.rejects(
+      executeGeminiWithRetry({
+        endpoint: 'https://example.test/gemini',
+        apiKey: 'synthetic-key',
+        serializedBody: '{}',
+        signal: controller.signal,
+        retryOptions: { backoffMs: [5000, 5000, 5000], maxJitterMs: 0 },
+        onDiagnosticStage: (stage) => {
+          if (stage === 'API_RETRY_WAITING') controller.abort();
+        }
+      }),
+      err => err.code === 'BATCH_CANCELLED' && err.isCancelled === true
+    );
+    assert.equal(abortCalls, 1);
+    assert.ok(Date.now() - started < 1000);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('getFriendlyErrorMessage classifies HTTP 400 INVALID_ARGUMENT accurately', () => {
@@ -26,7 +136,7 @@ test('getFriendlyErrorMessage distinguishes 401/403, 404, 429, timeout, network'
   assert.match(getFriendlyErrorMessage('NETWORK_ERROR', 'Network error'), /koneksi internet/);
 });
 
-test('formatAiDiagnosticText formats safe metadata without leaking API keys or full prompts', () => {
+test('formatAiDiagnosticText formats safe metadata and retry history without leaking keys or student names', () => {
   const diag = {
     runId: 'run-123',
     stage: BATCH_STAGES.BATCH_HALTED,
@@ -39,29 +149,45 @@ test('formatAiDiagnosticText formats safe metadata without leaking API keys or f
     apiEndpoint: 'v1beta/models/gemini-3.8-flash:generateContent',
     requestBytes: 1540,
     requestChars: 1540,
-    elapsedMs: 240,
+    elapsedMs: 14240,
+    attemptCount: 4,
+    retryCount: 3,
+    attemptHistory: [
+      { attempt: 1, httpStatus: 503, durationMs: 210, retryWaitMs: 2000 },
+      { attempt: 2, httpStatus: 503, durationMs: 180, retryWaitMs: 4000 },
+      { attempt: 3, httpStatus: 503, durationMs: 190, retryWaitMs: 8000 },
+      { attempt: 4, httpStatus: 503, durationMs: 200, retryWaitMs: null }
+    ],
+    stopReason: 'Seluruh 3 percobaan ulang gagal (HTTP 503)',
     assessmentCount: 2,
     growthCount: 1,
     observationCount: 0,
-    httpStatus: 400,
-    googleStatus: 'INVALID_ARGUMENT',
-    consecutiveHttp400Count: 3,
-    errorCode: 'INVALID_ARGUMENT',
-    errorMessage: 'Request contains an invalid argument',
+    httpStatus: 503,
+    googleStatus: 'UNAVAILABLE',
+    consecutiveHttp400Count: 0,
+    errorCode: 'AI_SERVER_ERROR',
+    errorMessage: 'Service unavailable',
     lastFailure: {
       studentName: 'Ahmad Siswa',
       studentIndex: 3,
       stage: BATCH_STAGES.ERROR,
-      errorCode: 'INVALID_ARGUMENT',
-      errorMessage: 'Request contains an invalid argument',
-      httpStatus: 400,
-      googleStatus: 'INVALID_ARGUMENT',
-      consecutiveHttp400Count: 3,
+      errorCode: 'AI_SERVER_ERROR',
+      errorMessage: 'Service unavailable',
+      httpStatus: 503,
+      googleStatus: 'UNAVAILABLE',
+      consecutiveHttp400Count: 0,
+      attemptCount: 4,
+      retryCount: 3,
+      attemptHistory: [
+        { attempt: 1, httpStatus: 503, durationMs: 210, retryWaitMs: 2000 },
+        { attempt: 4, httpStatus: 503, durationMs: 200, retryWaitMs: null }
+      ],
+      stopReason: 'Seluruh 3 percobaan ulang gagal (HTTP 503)',
       apiModel: 'gemini-3.8-flash',
       apiEndpoint: 'v1beta/models/gemini-3.8-flash:generateContent',
       requestBytes: 1540,
       requestChars: 1540,
-      elapsedMs: 240
+      elapsedMs: 14240
     }
   };
 
@@ -71,12 +197,15 @@ test('formatAiDiagnosticText formats safe metadata without leaking API keys or f
   assert.match(text, /Tahap: Batch dihentikan sementara/);
   assert.match(text, /Model API: gemini-3.8-flash/);
   assert.match(text, /Ukuran Request: 1540 bytes/);
-  assert.match(text, /HTTP Status: 400/);
-  assert.match(text, /Google Error Status: INVALID_ARGUMENT/);
-  assert.match(text, /Kegagalan HTTP 400 Berturut-turut: 3/);
+  assert.match(text, /Jumlah Percobaan: 4 \(3 percobaan ulang\)/);
+  assert.match(text, /Riwayat Status HTTP & Durasi: #1 HTTP 503/);
+  assert.match(text, /Alasan Penghentian: Seluruh 3 percobaan ulang gagal \(HTTP 503\)/);
+  assert.match(text, /HTTP Status: 503/);
+  assert.match(text, /Google Error Status: UNAVAILABLE/);
   assert.match(text, /LAST FAILURE/);
 
-  // Security checks: no API keys or private headers
+  // Security & anonymization checks: no student PII, API keys, or private headers
+  assert.doesNotMatch(text, /Ahmad Siswa/);
   assert.doesNotMatch(text, /AIza/i);
   assert.doesNotMatch(text, /x-goog-api-key/i);
   assert.doesNotMatch(text, /Bearer/i);
@@ -89,3 +218,4 @@ test('diagnostic export retains safe rejection metadata and redacts modern key f
  assert.match(output,/Google Error Fields: generationConfig.syntheticField/);
  assert.doesNotMatch(output,/AQ\.synthetic/);
 });
+

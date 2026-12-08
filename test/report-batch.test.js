@@ -102,7 +102,7 @@ function reject400(reason) {
   );
 }
 
-async function setup({ fetchResponse = () => provider(), asyncSave = false, onSave, sourceState } = {}) {
+async function setup({ fetchResponse = () => provider(), asyncSave = false, onSave, sourceState, aiRetryOptions } = {}) {
   const source = sourceState || fixture();
   if (sourceState) serial++;
   const env = installReportTestEnvironment(source);
@@ -151,6 +151,7 @@ async function setup({ fetchResponse = () => provider(), asyncSave = false, onSa
   };
   const screen = renderClassesScreen(state, {
     ...app.actions,
+    aiRetryOptions: aiRetryOptions || { backoffMs: [5, 10, 15], maxJitterMs: 0 },
     saveStudentReport: asyncSave
       ? async (report) => {
           await new Promise((resolve) => setTimeout(resolve, 1));
@@ -332,14 +333,14 @@ test('continuation rejects a changed active period without another API request',
   h.state.activeSemesterId = 'different-semester';
   await h.click('Coba Lagi yang Gagal');
   assert.equal(h.requests.length, 3);
-  assert.ok(h.env.alerts.some((message) => message.includes('periode telah berubah')));
+  assert.ok(globalThis.document.body.textContent.includes('periode telah berubah'));
 });
 
-test('429 stops immediately; three consecutive server failures halt and preserve remaining students', async () => {
+test('429 stops immediately; exhausted 503 retries pause batch and preserve remaining students', async () => {
   console.error = () => {};
-  for (const [status, limit] of [
+  for (const [status, expectedRequests] of [
     [429, 1],
-    [503, 3]
+    [503, 4]
   ]) {
     let fail = true;
     const h = await setup({
@@ -359,10 +360,15 @@ test('429 stops immediately; three consecutive server failures halt and preserve
           : provider()
     });
     await h.click('Generate Semua Laporan');
-    assert.equal(h.requests.length, limit);
-    assert.equal(h.ui.batchState.failedCount, limit);
-    assert.equal(h.ui.batchState.unprocessedCount, 6 - limit);
+    assert.equal(h.requests.length, expectedRequests);
+    assert.equal(h.ui.batchState.failedCount, 1);
+    assert.equal(h.ui.batchState.unprocessedCount, 5);
     assert.equal(h.ui.batchState.diagnostic.stage, 'BATCH_HALTED');
+    if (status === 503) {
+      assert.equal(h.ui.batchState.diagnostic.lastFailure.retryCount, 3);
+      assert.equal(h.ui.batchState.diagnostic.lastFailure.attemptCount, 4);
+      assert.equal(h.ui.batchState.diagnostic.lastFailure.retryExhausted, true);
+    }
     fail = false;
     await h.click('Lanjutkan Belum Diproses');
     await h.click('Coba Lagi yang Gagal');
@@ -414,7 +420,7 @@ test('external backup: isolated class batch preserves settings, halts, resumes a
   assert.ok(source.students.length > 3);
   for (const [status, limit] of [
     [429, 1],
-    [503, 3]
+    [503, 1]
   ]) {
     let fail = true;
     const h = await setup({
@@ -494,7 +500,7 @@ test('external backup: isolated class batch preserves settings, halts, resumes a
   }
 });
 
-test('a successful response resets the consecutive server failure counter', async () => {
+test('a successful response resets the consecutive non-retryable 500 server failure counter', async () => {
   console.error = () => {};
   const h = await setup({
     fetchResponse: (_, index) =>
@@ -503,12 +509,12 @@ test('a successful response resets the consecutive server failure counter', asyn
             JSON.stringify({
               error: {
                 code: 'AI_SERVER_ERROR',
-                httpStatus: 503,
-                status: 'UNAVAILABLE',
+                httpStatus: 500,
+                status: 'INTERNAL',
                 message: 'Synthetic server error'
               }
             }),
-            { status: 503 }
+            { status: 500 }
           )
         : provider()
   });
@@ -517,6 +523,126 @@ test('a successful response resets the consecutive server failure counter', asyn
   assert.equal(h.ui.batchState.successCount, 2);
   assert.equal(h.ui.batchState.failedCount, 4);
   assert.equal(h.ui.batchState.unprocessedCount, 0);
+});
+
+test('transient 503 recovers on retry mid-batch and saves once without duplicating reports', async () => {
+  console.error = () => {};
+  let student2Attempts = 0;
+  const h = await setup({
+    fetchResponse: (context) => {
+      if (context.student.id.endsWith('-1')) {
+        student2Attempts++;
+        if (student2Attempts <= 2) {
+          return Response.json(
+            { error: { code: 'AI_SERVER_ERROR', status: 'UNAVAILABLE', message: 'Transient 503' } },
+            { status: 503 }
+          );
+        }
+      }
+      return provider();
+    }
+  });
+  await h.click('Generate Semua Laporan');
+  assert.equal(student2Attempts, 3);
+  assert.equal(h.ui.batchState.successCount, 6);
+  assert.equal(h.ui.batchState.failedCount, 0);
+  assert.equal(h.saved.length, 6);
+  assert.equal(h.env.read().studentReports.length, 6);
+});
+
+test('failing regeneration after retry exhaustion preserves previously saved report intact', async () => {
+  console.error = () => {};
+  const source = fixture();
+  const student0 = source.students[0];
+  const existingDraft = { ...narrative, strengths: 'Laporan tersimpan sebelumnya.' };
+  source.studentReports = [
+    {
+      id: 'existing-rep-0',
+      studentId: student0.id,
+      classId: source.classes[0].id,
+      academicYearId: 'year-test',
+      semesterId: 'semester-test',
+      draft: existingDraft,
+      reportContext: { student: { id: student0.id }, selectedSections: { learning: true, growth: true } }
+    }
+  ];
+  const h = await setup({
+    sourceState: source,
+    fetchResponse: () =>
+      Response.json({ error: { status: 'UNAVAILABLE', message: 'Outage' } }, { status: 503 })
+  });
+  await h.click('Generate Semua Laporan');
+  assert.equal(h.ui.batchState.failedCount, 1);
+  assert.equal(h.ui.batchState.diagnostic.stage, 'BATCH_HALTED');
+  const stored = h.env.read().studentReports;
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].draft.strengths, 'Laporan tersimpan sebelumnya.');
+});
+
+test('corrupt student context data fails in isolation without halting remaining students', async () => {
+  console.error = () => {};
+  const source = fixture();
+  Object.defineProperty(source.students[1], 'gender', {
+    get() {
+      throw new Error('Corrupt gender field');
+    }
+  });
+  const h = await setup({ sourceState: source });
+  await h.click('Generate Semua Laporan');
+  assert.equal(h.ui.batchState.successCount, 5);
+  assert.equal(h.ui.batchState.failedCount, 1);
+  assert.equal(h.ui.batchState.unprocessedCount, 0);
+  assert.equal(h.ui.batchState.diagnostic.lastFailure.errorCode, 'CONTEXT_BUILD_ERROR');
+  assert.equal(h.env.read().studentReports.length, 5);
+});
+
+test('resume and retry never re-process already succeeded students, and cancel aborts retry wait cleanly', async () => {
+  console.error = () => {};
+  const h = await setup({
+    aiRetryOptions: { backoffMs: [200, 200, 200], maxJitterMs: 0 },
+    fetchResponse: (context) => {
+      if (context.student.id.endsWith('-1')) {
+        return Response.json({ error: { status: 'UNAVAILABLE', message: 'Busy' } }, { status: 503 });
+      }
+      return provider();
+    }
+  });
+  let retryWaitCount = 0;
+  globalThis.fetch = async (endpoint, options) => {
+    const body = JSON.parse(options.body);
+    const context = JSON.parse(body.contents[0].parts[0].text.split('Data ReportContext siswa:\n')[1].split('\n\nPRINSIP SINTESIS')[0]);
+    h.requests.push(context);
+    if (context.student.id.endsWith('-1')) {
+      retryWaitCount++;
+      if (retryWaitCount === 1) {
+        setTimeout(() => {
+          const cancelBtn = findReportButton(h.screen, 'Batalkan Batch');
+          if (cancelBtn) cancelBtn.click();
+        }, 10);
+      }
+      return Response.json({ error: { status: 'UNAVAILABLE', message: 'Busy' } }, { status: 503 });
+    }
+    return provider();
+  };
+
+  await h.click('Generate Semua Laporan');
+  assert.equal(h.ui.batchState.successCount, 1);
+  assert.equal(h.ui.batchState.unprocessedCount, 5);
+  assert.equal(h.ui.batchState.diagnostic.errorCode, 'BATCH_CANCELLED');
+
+  // Switch fetch to healthy and resume; student 1 must never be re-requested
+  const requestsBeforeResume = h.requests.length;
+  globalThis.fetch = async (endpoint, options) => {
+    const body = JSON.parse(options.body);
+    const context = JSON.parse(body.contents[0].parts[0].text.split('Data ReportContext siswa:\n')[1].split('\n\nPRINSIP SINTESIS')[0]);
+    h.requests.push(context);
+    return provider();
+  };
+  await h.click('Lanjutkan Belum Diproses');
+  const resumedIds = h.requests.slice(requestsBeforeResume).map((c) => c.student.id);
+  assert.equal(resumedIds.includes(h.source.students[0].id), false);
+  assert.equal(h.ui.batchState.successCount, 6);
+  assert.equal(h.env.read().studentReports.length, 6);
 });
 
 test('single student draft is saved with growth through the personal Gemini key', async () => {

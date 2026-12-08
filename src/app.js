@@ -7,7 +7,7 @@ import {
   generateBackupFilename,
   recordManualExport
 } from "./storage/backup.js";
-import { loadState, saveState } from "./storage/storage.js";
+import { loadState, loadStateWithStatus, saveState } from "./storage/storage.js";
 import { createRepositoryContext } from "./repositories/repository-context.js";
 import { SessionManager } from "./services/session-manager.js";
 import { createNavigation } from "./ui/navigation.js";
@@ -20,16 +20,46 @@ import { initPwaInstallService, isNativeAndroid } from "./services/pwa-install-s
 
 // Initialize PWA installation listeners early
 if (typeof window !== "undefined" && !isNativeAndroid()) {
-  initPwaInstallService();
-  window.addEventListener("appinstalled", () => {
-    showToast("Aplikasi PJOK berhasil dipasang di perangkat!", 3000);
-  });
+  try {
+    initPwaInstallService();
+    window.addEventListener("appinstalled", () => {
+      showToast("Aplikasi PJOK berhasil dipasang di perangkat!", 3000);
+    });
+  } catch (pwaErr) {
+    console.warn("PWA install listener gagal diinisialisasi:", pwaErr);
+  }
 }
 
 const appRoot = typeof document !== "undefined" && typeof document.querySelector === "function" ? document.querySelector("#app") : null;
-let appState = loadState();
-const repositories = createRepositoryContext();
-const sessionManager = new SessionManager(repositories.sessions);
+
+let startupIssue = null;
+const initialStorageLoad = loadStateWithStatus();
+let appState = initialStorageLoad.state;
+if (initialStorageLoad.status === "corrupt" || initialStorageLoad.status === "storage_unavailable") {
+  startupIssue = {
+    stage: "storage-init",
+    status: initialStorageLoad.status,
+    rawState: initialStorageLoad.rawState,
+    error: initialStorageLoad.error
+  };
+}
+
+let repositories = null;
+let sessionManager = null;
+try {
+  repositories = createRepositoryContext();
+  sessionManager = new SessionManager(repositories.sessions);
+} catch (initError) {
+  console.error("[STARTUP ERROR] Gagal menginisialisasi repository/session:", initError);
+  if (!startupIssue) {
+    startupIssue = {
+      stage: "storage-init",
+      status: "repository_error",
+      rawState: initialStorageLoad.rawState,
+      error: initError
+    };
+  }
+}
 
 let activeModalStudentId = null;
 let explicitSessionId = null;
@@ -1344,7 +1374,165 @@ Object.assign(actions, {
   importData
 }, createCrudActions());
 
-function renderApp() {
+function formatSafeStartupError(error) {
+  if (!error) {
+    return "Terjadi gangguan teknis yang tidak terduga.";
+  }
+  const raw = typeof error === "string" ? error : (error.message || String(error));
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (!clean) {
+    return "Terjadi gangguan teknis yang tidak terduga.";
+  }
+  return clean.length > 240 ? `${clean.slice(0, 237)}...` : clean;
+}
+
+function setBootDiagnosticState(stage, ok, message = "") {
+  if (typeof window !== "undefined") {
+    window.__pjokBootState = { stage, ok: Boolean(ok), message };
+  }
+}
+
+function hasExistingValidUi(root) {
+  if (!root || !Array.isArray(root.children) && typeof root.childElementCount !== "number" && !root.children?.length) {
+    return false;
+  }
+  const children = root.children ? Array.from(root.children) : [];
+  if (children.length === 0) {
+    return Boolean(root.childElementCount && root.childElementCount > 0);
+  }
+  return children.some((el) => {
+    const cls = typeof el?.className === "string" ? el.className : "";
+    return !cls.includes("startup-diagnostic-screen");
+  });
+}
+
+function renderStartupDiagnostic(root, issue, { onOpenDashboard } = {}) {
+  if (!root || typeof document === "undefined" || typeof document.createElement !== "function") {
+    return null;
+  }
+
+  const stage = issue?.stage || "render";
+  const isStorageFailure = stage === "storage-init";
+  const headingText = isStorageFailure
+    ? "Gagal Memuat Data Lokal"
+    : "Gagal Menampilkan Antarmuka";
+  const detailCopy = isStorageFailure
+    ? "Aplikasi mendeteksi gangguan saat membaca data penyimpanan lokal. Data yang tersimpan tidak dihapus atau direset otomatis agar tetap aman."
+    : "Terjadi kesalahan saat menyusun tampilan layar. Data lokal Anda tetap aman dan tidak diubah.";
+  const safeReason = formatSafeStartupError(issue?.error);
+
+  const screen = document.createElement("main");
+  screen.className = "screen wide-screen startup-diagnostic-screen";
+  if (screen.style) {
+    screen.style.padding = "24px 16px";
+    screen.style.maxWidth = "640px";
+    screen.style.margin = "24px auto";
+  }
+
+  const card = document.createElement("section");
+  card.className = "settings-card startup-diagnostic-card";
+  if (card.style) {
+    card.style.padding = "20px";
+    card.style.borderRadius = "14px";
+    card.style.border = "1px solid #fca5a5";
+    card.style.background = "#fff";
+  }
+
+  const badge = document.createElement("p");
+  badge.className = "eyebrow";
+  badge.textContent = `Diagnostik Startup (${stage})`;
+
+  const heading = document.createElement("h1");
+  heading.className = "screen-title";
+  heading.textContent = headingText;
+
+  const copy = document.createElement("p");
+  copy.className = "screen-copy";
+  copy.textContent = detailCopy;
+
+  const detailBox = document.createElement("p");
+  detailBox.className = "startup-diagnostic-detail";
+  detailBox.textContent = `Detail: ${safeReason}`;
+  if (detailBox.style) {
+    detailBox.style.padding = "10px 12px";
+    detailBox.style.borderRadius = "8px";
+    detailBox.style.background = "#fef2f2";
+    detailBox.style.color = "#991b1b";
+    detailBox.style.fontSize = "0.9rem";
+    detailBox.style.wordBreak = "break-word";
+  }
+
+  const actionRow = document.createElement("div");
+  actionRow.className = "startup-diagnostic-actions";
+  if (actionRow.style) {
+    actionRow.style.display = "flex";
+    actionRow.style.flexWrap = "wrap";
+    actionRow.style.gap = "10px";
+    actionRow.style.marginTop = "16px";
+  }
+
+  const reloadBtn = document.createElement("button");
+  reloadBtn.type = "button";
+  reloadBtn.className = "primary-action compact-action";
+  reloadBtn.textContent = "Muat Ulang Halaman";
+  if (typeof reloadBtn.addEventListener === "function") {
+    reloadBtn.addEventListener("click", () => {
+      if (typeof window !== "undefined" && window.location && typeof window.location.reload === "function") {
+        window.location.reload();
+      }
+    });
+  }
+  actionRow.append(reloadBtn);
+
+  if (stage === "render" && typeof onOpenDashboard === "function") {
+    const homeBtn = document.createElement("button");
+    homeBtn.type = "button";
+    homeBtn.className = "btn-tool compact-action";
+    homeBtn.textContent = "Buka Beranda";
+    if (typeof homeBtn.addEventListener === "function") {
+      homeBtn.addEventListener("click", onOpenDashboard);
+    }
+    actionRow.append(homeBtn);
+  }
+
+  if (isStorageFailure && typeof issue?.rawState === "string" && issue.rawState.length > 0 && typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+    const rescueBtn = document.createElement("button");
+    rescueBtn.type = "button";
+    rescueBtn.className = "btn-tool compact-action";
+    rescueBtn.textContent = "Unduh Salinan Data Mentah";
+    if (typeof rescueBtn.addEventListener === "function") {
+      rescueBtn.addEventListener("click", () => {
+        try {
+          const blob = new Blob([issue.rawState], { type: "application/json" });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = `GuruPJOK_RawBackup_${new Date().toISOString().slice(0, 10)}.json`;
+          if (typeof link.click === "function") link.click();
+          URL.revokeObjectURL(url);
+        } catch (dlErr) {
+          console.warn("Gagal mengunduh salinan data mentah:", dlErr);
+        }
+      });
+    }
+    actionRow.append(rescueBtn);
+  }
+
+  card.append(badge, heading, copy, detailBox, actionRow);
+  screen.append(card);
+  root.replaceChildren(screen);
+  return screen;
+}
+
+export function renderApp(options = {}) {
+  if (startupIssue) {
+    setBootDiagnosticState(startupIssue.stage, false, formatSafeStartupError(startupIssue.error));
+    if (appRoot) {
+      renderStartupDiagnostic(appRoot, startupIssue);
+    }
+    return { ok: false, stage: startupIssue.stage, preserved: false, error: startupIssue.error };
+  }
+
   const sessionContext = getSessionContext();
 
   const appActions = {
@@ -1363,40 +1551,36 @@ function renderApp() {
     globalThis.actions = appActions;
   }
 
-  if (!appRoot) {
-    return;
+  const targetRoot = options.root !== undefined ? options.root : appRoot;
+  if (!targetRoot) {
+    return { ok: true, stage: "headless", skippedDom: true };
   }
 
-  appRoot.replaceChildren();
+  const screenRenderer = typeof options.renderScreenFn === "function" ? options.renderScreenFn : renderScreen;
+  const navRenderer = typeof options.createNavigationFn === "function" ? options.createNavigationFn : createNavigation;
 
-  const header = document.createElement("header");
-  header.className = "app-header";
+  let nextNodes;
+  try {
+    const header = document.createElement("header");
+    header.className = "app-header";
 
-  const title = document.createElement("span");
-  title.className = "app-name";
-  title.textContent = "PJOK Assistant";
+    const title = document.createElement("span");
+    title.className = "app-name";
+    title.textContent = "PJOK Assistant";
 
-  const status = document.createElement("span");
-  status.className = "offline-status";
-  status.textContent = (typeof navigator !== "undefined" && navigator.onLine) ? "Siap" : "Offline";
+    const status = document.createElement("span");
+    status.className = "offline-status";
+    status.textContent = (typeof navigator !== "undefined" && navigator.onLine) ? "Siap" : "Offline";
 
-  header.append(title, status);
+    header.append(title, status);
 
-  const sessionNotice = sessionContext.resumeAvailable && appState.currentScreen !== SCREENS.session
-    ? createResumeBanner(sessionContext.session)
-    : null;
+    const sessionNotice = sessionContext.resumeAvailable && appState.currentScreen !== SCREENS.session
+      ? createResumeBanner(sessionContext.session)
+      : null;
 
-  const globalAiBanner = createGlobalAiBanner(uiState?.classes?.batchState, appActions);
+    const globalAiBanner = createGlobalAiBanner(uiState?.classes?.batchState, appActions);
 
-  appRoot.append(header);
-  if (sessionNotice) {
-    appRoot.append(sessionNotice);
-  }
-  if (globalAiBanner) {
-    appRoot.append(globalAiBanner);
-  }
-  appRoot.append(
-    renderScreen(
+    const screenNode = screenRenderer(
       {
         ...appState,
         session: sessionContext.session,
@@ -1405,14 +1589,52 @@ function renderApp() {
         uiState
       },
       appActions
-    ),
-    createNavigation(appState.currentScreen, setScreen)
-  );
+    );
+
+    const navNode = navRenderer(appState.currentScreen, setScreen);
+
+    if (!screenNode || !navNode) {
+      throw new Error("Komponen layar atau navigasi mengembalikan elemen kosong.");
+    }
+
+    nextNodes = [header];
+    if (sessionNotice) {
+      nextNodes.push(sessionNotice);
+    }
+    if (globalAiBanner) {
+      nextNodes.push(globalAiBanner);
+    }
+    nextNodes.push(screenNode, navNode);
+  } catch (renderError) {
+    console.error("[RENDER ERROR] Gagal merender tampilan utama:", renderError);
+    setBootDiagnosticState("render", false, formatSafeStartupError(renderError));
+
+    if (hasExistingValidUi(targetRoot)) {
+      try {
+        showToast("Gagal memperbarui tampilan. Tampilan terakhir dipertahankan.", 3500);
+      } catch (_) {}
+      return { ok: false, stage: "render", preserved: true, error: renderError };
+    }
+
+    renderStartupDiagnostic(targetRoot, { stage: "render", error: renderError }, {
+      onOpenDashboard: () => {
+        appState = {
+          ...appState,
+          currentScreen: SCREENS.dashboard
+        };
+        renderApp({ root: targetRoot });
+      }
+    });
+    return { ok: false, stage: "render", preserved: false, error: renderError };
+  }
+
+  targetRoot.replaceChildren(...nextNodes);
+  setBootDiagnosticState("ready", true);
 
   // Render modal on top if active
   if (activeModalStudentId) {
     try {
-      appRoot.append(
+      targetRoot.append(
         renderStudentDetailModal(
           activeModalStudentId,
           {
@@ -1440,6 +1662,8 @@ function renderApp() {
       console.error("[RUNTIME ERROR] Failed to render student detail modal:", modalErr);
     }
   }
+
+  return { ok: true, stage: "ready" };
 }
 
 function createResumeBanner(session) {
@@ -1471,6 +1695,11 @@ function createGlobalAiBanner(batchState, actions) {
   banner.className = "global-ai-banner";
 
   const isRunning = Boolean(batchState.isBatchGenerating);
+  const isPausedOrHalted = Boolean(
+    !isRunning &&
+    batchState.statusSummary &&
+    /(dijeda|dihentikan|dibatalkan)/i.test(batchState.statusSummary)
+  );
 
   // Top Row (Title / Status & Action Button)
   const topRow = document.createElement("div");
@@ -1485,6 +1714,8 @@ function createGlobalAiBanner(batchState, actions) {
 
   if (isRunning) {
     titleGroup.append(document.createTextNode("✨ AI sedang membuat laporan "), classSpan);
+  } else if (isPausedOrHalted) {
+    titleGroup.append(document.createTextNode("⚠️ Laporan AI dijeda "), classSpan);
   } else {
     titleGroup.append(document.createTextNode("✓ Laporan AI selesai "), classSpan);
   }
@@ -1529,14 +1760,24 @@ function createGlobalAiBanner(batchState, actions) {
   metaRow.className = "global-ai-banner-meta";
 
   if (isRunning) {
-    const stageLabel = getDiagnosticStageLabel(batchState.diagnostic?.stage);
+    const diag = batchState.diagnostic;
     const activeStudentSpan = document.createElement("span");
-    activeStudentSpan.textContent = `Sedang diproses: ${batchState.currentStudentName || "-"} (${stageLabel}) • ${ (batchState.successCount || 0) + (batchState.failedCount || 0) + (batchState.skippedCount || 0) } / ${totalStudents} selesai`;
-    
+    if (diag?.stage === BATCH_STAGES.API_RETRY_WAITING) {
+      const retryAttempt = diag.retryAttempt || 1;
+      const maxRetries = diag.maxRetries || 3;
+      const reasonText = diag.retryReasonText || "Layanan AI sedang tidak tersedia.";
+      activeStudentSpan.textContent = `Siswa ${batchState.currentStudentIndex || 0} dari ${totalStudents} (${batchState.currentStudentName || "-"}) • ${reasonText} Percobaan ulang ${retryAttempt} dari ${maxRetries}`;
+    } else {
+      const stageLabel = getDiagnosticStageLabel(diag?.stage);
+      activeStudentSpan.textContent = `Siswa ${batchState.currentStudentIndex || 0} dari ${totalStudents}: ${batchState.currentStudentName || "-"} (${stageLabel}) • ${completedCount} / ${totalStudents} selesai`;
+    }
     metaRow.append(activeStudentSpan);
   } else {
     const statsSpan = document.createElement("span");
-    statsSpan.textContent = `${batchState.successCount || 0} berhasil • ${batchState.failedCount || 0} gagal • ${batchState.skippedCount || 0} dilewati`;
+    const unprocessed = batchState.unprocessedCount || 0;
+    statsSpan.textContent = unprocessed > 0
+      ? `${batchState.successCount || 0} berhasil • ${batchState.failedCount || 0} gagal • ${batchState.skippedCount || 0} dilewati • ${unprocessed} belum diproses`
+      : `${batchState.successCount || 0} berhasil • ${batchState.failedCount || 0} gagal • ${batchState.skippedCount || 0} dilewati`;
     metaRow.append(statsSpan);
   }
 
@@ -1570,10 +1811,12 @@ function registerServiceWorker() {
 }
 
 if (typeof window !== "undefined") {
-  window.addEventListener("online", renderApp);
-  window.addEventListener("offline", renderApp);
+  window.addEventListener("online", () => renderApp());
+  window.addEventListener("offline", () => renderApp());
 
-  appState = saveState(appState);
+  if (!startupIssue) {
+    appState = saveState(appState);
+  }
   renderApp();
   if (!isNativeAndroid()) {
     registerServiceWorker();

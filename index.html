@@ -29,6 +29,66 @@
   <body>
     <noscript>Aplikasi ini membutuhkan JavaScript untuk berjalan.</noscript>
     <div id="app" class="app-shell"></div>
-    <script type="module" src="src/app.js"></script>
+    <script>
+      (function () {
+        window.__pjokBootState = window.__pjokBootState || { stage: "module-loading", ok: false, message: "" };
+        function showModuleImportFallback(reason) {
+          var appEl = document.getElementById("app");
+          if (!appEl || appEl.children.length > 0) return;
+          if (window.__pjokBootState && window.__pjokBootState.stage !== "module-loading") return;
+          window.__pjokBootState = { stage: "module-import", ok: false, message: reason || "Gagal memuat modul aplikasi." };
+          var main = document.createElement("main");
+          main.className = "screen wide-screen startup-diagnostic-screen";
+          main.style.padding = "24px 16px";
+          main.style.maxWidth = "640px";
+          main.style.margin = "24px auto";
+          var card = document.createElement("section");
+          card.className = "settings-card startup-diagnostic-card";
+          card.style.padding = "20px";
+          card.style.borderRadius = "14px";
+          card.style.border = "1px solid #fca5a5";
+          card.style.background = "#fff";
+          var badge = document.createElement("p");
+          badge.className = "eyebrow";
+          badge.textContent = "Diagnostik Startup (module-import)";
+          var title = document.createElement("h1");
+          title.className = "screen-title";
+          title.textContent = "Gagal Memuat Modul Aplikasi";
+          var desc = document.createElement("p");
+          desc.className = "screen-copy";
+          desc.textContent = "Salah satu modul JavaScript aplikasi gagal dimuat atau belum tersedia di cache offline. Data lokal Anda tetap aman.";
+          var detail = document.createElement("p");
+          detail.style.padding = "10px 12px";
+          detail.style.borderRadius = "8px";
+          detail.style.background = "#fef2f2";
+          detail.style.color = "#991b1b";
+          detail.style.fontSize = "0.9rem";
+          detail.textContent = "Detail: " + String(reason || "Modul src/app.js gagal dimuat.");
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "primary-action compact-action";
+          btn.textContent = "Muat Ulang Halaman";
+          btn.addEventListener("click", function () { window.location.reload(); });
+          card.append(badge, title, desc, detail, btn);
+          main.append(card);
+          appEl.replaceChildren(main);
+        }
+        window.__pjokShowModuleImportFallback = showModuleImportFallback;
+        window.addEventListener("error", function (event) {
+          if (window.__pjokBootState && window.__pjokBootState.stage === "module-loading") {
+            var msg = event && (event.message || (event.target && event.target.src ? "Gagal memuat " + event.target.src : ""));
+            setTimeout(function () { showModuleImportFallback(msg); }, 0);
+          }
+        }, true);
+        window.addEventListener("load", function () {
+          setTimeout(function () {
+            if (window.__pjokBootState && window.__pjokBootState.stage === "module-loading") {
+              showModuleImportFallback(navigator.onLine ? "Modul startup tidak selesai dijalankan." : "Mode offline: sebagian modul aplikasi belum tersimpan di cache.");
+            }
+          }, 50);
+        });
+      })();
+    </script>
+    <script type="module" src="src/app.js" onerror="window.__pjokShowModuleImportFallback && window.__pjokShowModuleImportFallback('Gagal mengunduh atau mengeksekusi src/app.js')"></script>
   </body>
 </html>

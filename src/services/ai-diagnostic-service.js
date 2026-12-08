@@ -1,7 +1,13 @@
 /**
- * AI Diagnostic Service for Batch Report Generation.
- * Provides stage constants, user-facing stage labels, and human-readable diagnostic text formatting.
+ * AI Diagnostic Service for Report & Rubric Generation.
+ * Provides stage constants, shared Gemini error extraction, user-facing stage labels,
+ * and anonymized human-readable diagnostic text formatting.
  */
+
+export const RETRYABLE_HTTP_STATUSES = [502, 503, 504];
+export const DEFAULT_RETRY_BACKOFF_MS = [2000, 4000, 8000];
+export const DEFAULT_RETRY_JITTER_MS = 250;
+export const PER_ATTEMPT_TIMEOUT_MS = 60000;
 
 export const BATCH_STAGES = {
   BATCH_STARTED: "BATCH_STARTED",
@@ -10,6 +16,7 @@ export const BATCH_STAGES = {
   CONTEXT_READY: "CONTEXT_READY",
   API_REQUEST_START: "API_REQUEST_START",
   API_WAITING: "API_WAITING",
+  API_RETRY_WAITING: "API_RETRY_WAITING",
   API_RESPONSE_RECEIVED: "API_RESPONSE_RECEIVED",
   RESPONSE_PARSING: "RESPONSE_PARSING",
   REPORT_SAVING: "REPORT_SAVING",
@@ -28,6 +35,8 @@ export function getDiagnosticStageLabel(stage) {
       return "Menyiapkan data siswa...";
     case BATCH_STAGES.API_WAITING:
       return "Menunggu respons AI...";
+    case BATCH_STAGES.API_RETRY_WAITING:
+      return "Menunggu percobaan ulang AI...";
     case BATCH_STAGES.RESPONSE_PARSING:
       return "Memproses hasil AI...";
     case BATCH_STAGES.REPORT_SAVING:
@@ -55,32 +64,77 @@ export function getDiagnosticStageLabel(stage) {
   }
 }
 
+export function isRetryableGeminiHttpStatus(httpStatus) {
+  return RETRYABLE_HTTP_STATUSES.includes(Number(httpStatus));
+}
+
+export function getRetryReasonText(httpStatus) {
+  const status = Number(httpStatus);
+  if (status === 503) return "Layanan AI sedang tidak tersedia.";
+  if (status === 502) return "Koneksi ke server AI bermasalah sementara.";
+  if (status === 504) return "Gateway layanan AI lambat merespons.";
+  return "Gangguan sementara pada layanan AI.";
+}
+
+export function calculateRetryDelayMs(retryIndex, options = {}) {
+  const backoffList = Array.isArray(options.backoffMs) && options.backoffMs.length
+    ? options.backoffMs
+    : DEFAULT_RETRY_BACKOFF_MS;
+  const clampedIdx = Math.max(0, Math.min(Number(retryIndex) || 0, backoffList.length - 1));
+  const baseMs = Math.max(0, Number(backoffList[clampedIdx] ?? 0));
+  const maxJitter = Number.isFinite(Number(options.maxJitterMs))
+    ? Math.max(0, Number(options.maxJitterMs))
+    : DEFAULT_RETRY_JITTER_MS;
+  const randomFn = typeof options.random === "function" ? options.random : Math.random;
+  const jitterMs = maxJitter > 0 ? Math.round(randomFn() * maxJitter) : 0;
+  return baseMs + jitterMs;
+}
+
 /**
  * Categorizes AI diagnostic errors into teacher-friendly labels.
  */
-export function getFriendlyErrorMessage(errorCode, originalError, httpStatus, googleStatus) {
+export function getFriendlyErrorMessage(errorCode, originalError, httpStatus, googleStatus, googleMessage) {
+  const safeGoogleMsg = typeof googleMessage === "string" && googleMessage.trim() && googleMessage.trim() !== "-"
+    ? googleMessage.trim()
+    : "";
+
   if (httpStatus === 401 || httpStatus === 403 || errorCode === "AUTH_ERROR") {
-    return "Izin akses AI tidak valid (Periksa API Key).";
+    return safeGoogleMsg
+      ? `Izin akses AI tidak valid (Periksa API Key). Detail Google: ${safeGoogleMsg}`
+      : "Izin akses AI tidak valid (Periksa API Key).";
   }
   if (httpStatus === 404 || errorCode === "MODEL_NOT_FOUND") {
-    return "Model AI tidak tersedia untuk project/kunci ini.";
+    return safeGoogleMsg
+      ? `Model AI tidak tersedia untuk project/kunci ini. Detail Google: ${safeGoogleMsg}`
+      : "Model AI tidak tersedia untuk project/kunci ini.";
   }
   if (httpStatus === 429 || errorCode === "RATE_LIMIT_EXCEEDED") {
-    return "Terlalu banyak permintaan (Rate limit). Tunggu sebentar.";
+    return safeGoogleMsg
+      ? `Terlalu banyak permintaan (Rate limit). Tunggu sebentar. Detail Google: ${safeGoogleMsg}`
+      : "Terlalu banyak permintaan (Rate limit). Tunggu sebentar.";
   }
   if (
     httpStatus === 400 ||
     errorCode === "INVALID_ARGUMENT" ||
+    errorCode === "HTTP_400_ERROR" ||
     googleStatus === "INVALID_ARGUMENT" ||
     (typeof originalError === "string" && originalError.includes("INVALID_ARGUMENT"))
   ) {
-    return "Permintaan AI ditolak (HTTP 400 — INVALID_ARGUMENT). Periksa alasan dan field penolakan Google pada detail diagnostik.";
+    return safeGoogleMsg
+      ? `Permintaan AI ditolak (HTTP 400 — ${googleStatus || "INVALID_ARGUMENT"}). Alasan Google: ${safeGoogleMsg}`
+      : "Permintaan AI ditolak (HTTP 400 — INVALID_ARGUMENT). Periksa alasan dan field penolakan Google pada detail diagnostik.";
   }
   if (httpStatus >= 500 || errorCode === "AI_SERVER_ERROR") {
-    return "Kendala teknis pada server AI.";
+    return safeGoogleMsg
+      ? `Kendala teknis pada server AI. Detail Google: ${safeGoogleMsg}`
+      : "Kendala teknis pada server AI.";
   }
 
   switch (errorCode) {
+    case "BATCH_CANCELLED":
+      return "Proses batch dibatalkan oleh pengguna.";
+    case "CONTEXT_BUILD_ERROR":
+      return "Gagal menyusun konteks data siswa.";
     case "AI_REQUEST_TIMEOUT":
       return "Permintaan AI terlalu lama (Timeout).";
     case "INVALID_AI_RESPONSE":
@@ -88,7 +142,9 @@ export function getFriendlyErrorMessage(errorCode, originalError, httpStatus, go
     case "SAVE_ERROR":
       return "Gagal menyimpan laporan ke penyimpanan.";
     case "AI_REQUEST_ERROR":
-      return "Kendala teknis pada layanan AI.";
+      return safeGoogleMsg
+        ? `Kendala teknis pada layanan AI. Detail Google: ${safeGoogleMsg}`
+        : "Kendala teknis pada layanan AI.";
     case "NETWORK_ERROR":
       return "Kendala jaringan. Pastikan koneksi internet stabil.";
     default:
@@ -100,12 +156,28 @@ export function getFriendlyErrorMessage(errorCode, originalError, httpStatus, go
 }
 
 /**
- * Sanitizes error messages for clipboard diagnostic export.
- * Strips API keys, auth headers, raw payload echoes, raw HTML responses, and oversized text.
+ * Sanitizes error messages for UI & clipboard diagnostic export.
+ * Strips API keys, auth headers, student identifiers, raw payload echoes, HTML, and oversized text.
  */
-export function sanitizeDiagnosticErrorMessage(rawMsg) {
+export function sanitizeDiagnosticErrorMessage(rawMsg, options = {}) {
   if (!rawMsg || typeof rawMsg !== "string") return "-";
   let str = rawMsg;
+
+  const secretToRedact = typeof options === "string"
+    ? options
+    : (typeof options?.secretToRedact === "string" ? options.secretToRedact : "");
+  const redactStrings = Array.isArray(options?.redactStrings) ? options.redactStrings : [];
+
+  if (secretToRedact && secretToRedact.trim()) {
+    str = str.split(secretToRedact.trim()).join("[REDACTED_API_KEY]");
+  }
+
+  for (const sensitive of redactStrings) {
+    if (typeof sensitive !== "string") continue;
+    const trimmed = sensitive.trim();
+    if (trimmed.length < 3) continue;
+    str = str.split(trimmed).join("[REDACTED]");
+  }
 
   // Redact API keys and authorization headers
   str = str.replace(/AIza[0-9A-Za-z_-]{35}/g, "[REDACTED_API_KEY]");
@@ -130,7 +202,7 @@ export function sanitizeDiagnosticErrorMessage(rawMsg) {
     try {
       const parsed = JSON.parse(str);
       if (parsed?.error?.message) {
-        str = parsed.error.message;
+        str = sanitizeDiagnosticErrorMessage(String(parsed.error.message), options);
       } else {
         str = "[FILTERED_RAW_RESPONSE]";
       }
@@ -139,25 +211,722 @@ export function sanitizeDiagnosticErrorMessage(rawMsg) {
     }
   }
 
-  // Ensure message is trimmed and not excessively long (max 180 chars) to prevent prompt leakage
+  // Ensure message is trimmed and not excessively long (max 220 chars) to prevent prompt leakage
   str = str.trim();
-  if (str.length > 180) {
-    str = str.slice(0, 180) + "...";
+  if (str.length > 220) {
+    str = str.slice(0, 220) + "...";
   }
 
   return str || "-";
 }
 
 /**
+ * Extracts structured Google Gemini REST error metadata without leaking keys or payload PII.
+ */
+export function extractGoogleErrorMetadata(responseText, { httpStatus = null, secretToRedact = "", redactStrings = [] } = {}) {
+  let parsedError = null;
+  try {
+    parsedError = typeof responseText === "string" ? JSON.parse(responseText) : null;
+  } catch {
+    parsedError = null;
+  }
+
+  const details = Array.isArray(parsedError?.error?.details) ? parsedError.error.details : [];
+  const reason = details.find(detail => detail?.["@type"] === "type.googleapis.com/google.rpc.ErrorInfo")?.reason;
+  const googleReason = typeof reason === "string" && /^[A-Z0-9_]{1,80}$/.test(reason) ? reason : null;
+  const googleFields = details
+    .filter(detail => detail?.["@type"] === "type.googleapis.com/google.rpc.BadRequest")
+    .flatMap(detail => Array.isArray(detail.fieldViolations) ? detail.fieldViolations : [])
+    .map(violation => violation?.field)
+    .filter(field => typeof field === "string" && /^[A-Za-z][A-Za-z0-9_.\[\]]{0,119}$/.test(field))
+    .slice(0, 10);
+
+  const rawStatus = parsedError?.error?.status;
+  const googleStatus = typeof rawStatus === "string" && /^[A-Z_]{1,80}$/.test(rawStatus)
+    ? rawStatus
+    : (httpStatus === 404 ? "NOT_FOUND" : null);
+
+  const rawMessage = typeof parsedError?.error?.message === "string" ? parsedError.error.message : "";
+  const sanitizedMessage = rawMessage
+    ? sanitizeDiagnosticErrorMessage(rawMessage, { secretToRedact, redactStrings })
+    : "";
+  const googleMessage = sanitizedMessage && sanitizedMessage !== "-" && sanitizedMessage !== "[RAW_HTML_RESPONSE_FILTERED]"
+    ? sanitizedMessage
+    : null;
+
+  return {
+    googleStatus,
+    googleMessage,
+    googleReason,
+    googleFields,
+    rawMessage
+  };
+}
+
+/**
+ * Classifies Gemini HTTP errors before constructing the final Error object.
+ * Shared consistently across report-ai-service.js and rubric-ai-service.js.
+ */
+export function createGeminiHttpError({
+  httpStatus,
+  responseText = "",
+  apiModel = "gemini-3.8-flash",
+  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+  requestBytes = null,
+  requestChars = null,
+  apiKey = "",
+  feature = "AI",
+  elapsedMs = null,
+  redactStrings = []
+}) {
+  const {
+    googleStatus,
+    googleMessage,
+    googleReason,
+    googleFields,
+    rawMessage
+  } = extractGoogleErrorMetadata(responseText, {
+    httpStatus,
+    secretToRedact: apiKey,
+    redactStrings
+  });
+
+  const combinedText = `${rawMessage} ${googleReason || ""} ${googleStatus || ""} ${String(responseText || "").slice(0, 500)}`;
+
+  let code = "AI_REQUEST_ERROR";
+  let isApiKeyError = false;
+
+  if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    googleReason === "API_KEY_INVALID" ||
+    /API_KEY_INVALID|API key not valid|INVALID_API_KEY|PERMISSION_DENIED/i.test(combinedText)
+  ) {
+    isApiKeyError = true;
+    code = "AUTH_ERROR";
+  } else if (httpStatus === 404) {
+    code = "MODEL_NOT_FOUND";
+  } else if (httpStatus === 400) {
+    if (googleStatus === "INVALID_ARGUMENT" || /INVALID_ARGUMENT/i.test(combinedText)) {
+      code = "INVALID_ARGUMENT";
+    } else {
+      code = "HTTP_400_ERROR";
+    }
+  } else if (httpStatus === 429) {
+    code = "RATE_LIMIT_EXCEEDED";
+  } else if (httpStatus >= 500) {
+    code = "AI_SERVER_ERROR";
+  }
+
+  let message;
+  if (code === "AUTH_ERROR") {
+    const authStatus = googleReason || googleStatus || "AUTH_ERROR";
+    message = googleMessage
+      ? `API key tidak valid (${httpStatus} ${authStatus}): ${googleMessage}`
+      : `API key tidak valid (${httpStatus} ${authStatus}). Periksa Gemini API Key di Pengaturan → AI.`;
+  } else if (code === "MODEL_NOT_FOUND") {
+    const detail = googleMessage || googleStatus || "NOT_FOUND";
+    message = `Model Gemini tidak tersedia untuk API key/project ini. API error (404): ${detail}`;
+  } else if (httpStatus === 400) {
+    const metaParts = [
+      googleReason ? `reason: ${googleReason}` : "",
+      googleFields.length ? `fields: ${googleFields.join(", ")}` : ""
+    ].filter(Boolean).join("; ");
+    const baseStatus = googleStatus || "INVALID_ARGUMENT";
+    if (googleMessage && googleMessage !== baseStatus) {
+      message = `API error (400): ${baseStatus}${metaParts ? ` (${metaParts})` : ""} — ${googleMessage}`;
+    } else if (metaParts) {
+      message = `API error (400): ${baseStatus} (${metaParts})`;
+    } else {
+      message = `API error (400): ${googleStatus || "Request contains an invalid argument."}`;
+    }
+  } else {
+    const detail = googleMessage
+      ? `${googleStatus ? `[${googleStatus}] ` : ""}${googleMessage}`
+      : (googleStatus || "Gemini menolak permintaan.");
+    message = `API error (${httpStatus}): ${detail}`;
+  }
+
+  const error = new Error(message);
+  error.httpStatus = httpStatus;
+  error.status = httpStatus;
+  error.code = code;
+  error.isApiKeyError = isApiKeyError;
+  error.googleStatus = googleStatus;
+  error.googleMessage = googleMessage;
+  error.googleReason = googleReason;
+  error.googleFields = googleFields;
+  error.apiModel = apiModel;
+  error.apiEndpoint = apiEndpoint;
+  error.requestBytes = requestBytes;
+  error.requestChars = requestChars;
+  error.elapsedMs = elapsedMs;
+  error.feature = feature;
+  return error;
+}
+
+export function createGeminiMissingApiKeyError({
+  feature = "AI",
+  apiModel = "gemini-3.8-flash",
+  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent"
+} = {}) {
+  const error = new Error("API key is required");
+  error.code = "AUTH_ERROR";
+  error.isApiKeyError = true;
+  error.feature = feature;
+  error.apiModel = apiModel;
+  error.apiEndpoint = apiEndpoint;
+  return error;
+}
+
+export function createGeminiTransportError({
+  aborted = false,
+  feature = "AI",
+  apiModel = "gemini-3.8-flash",
+  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+  requestBytes = null,
+  requestChars = null,
+  elapsedMs = null
+} = {}) {
+  const error = new Error(
+    aborted
+      ? "AI request timed out after 60 seconds"
+      : "Koneksi ke Gemini gagal."
+  );
+  error.code = aborted ? "AI_REQUEST_TIMEOUT" : "NETWORK_ERROR";
+  error.apiModel = apiModel;
+  error.apiEndpoint = apiEndpoint;
+  error.requestBytes = requestBytes;
+  error.requestChars = requestChars;
+  error.elapsedMs = elapsedMs;
+  error.feature = feature;
+  return error;
+}
+
+export function createBatchCancelledError({
+  feature = "AI",
+  apiModel = "gemini-3.8-flash",
+  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+  requestBytes = null,
+  requestChars = null,
+  attemptCount = 0,
+  retryCount = 0,
+  attemptHistory = [],
+  elapsedMs = null
+} = {}) {
+  const error = new Error("Proses batch dibatalkan oleh pengguna.");
+  error.code = "BATCH_CANCELLED";
+  error.isCancelled = true;
+  error.feature = feature;
+  error.apiModel = apiModel;
+  error.apiEndpoint = apiEndpoint;
+  error.requestBytes = requestBytes;
+  error.requestChars = requestChars;
+  error.attemptCount = attemptCount;
+  error.retryCount = retryCount;
+  error.attemptHistory = attemptHistory;
+  error.elapsedMs = elapsedMs;
+  error.totalElapsedMs = elapsedMs;
+  error.stopReason = "Batch dibatalkan oleh pengguna";
+  return error;
+}
+
+function waitWithAbortSignal(delayMs, signal, onCancel) {
+  if (signal?.aborted) {
+    return Promise.reject(onCancel());
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timerId);
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      reject(onCancel());
+    };
+    const timerId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve();
+    }, delayMs);
+
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+/**
+ * Shared sequential retry runner for Gemini REST calls.
+ * Retries strictly for HTTP 502, 503, and 504 up to 3 times with exponential backoff (2s, 4s, 8s + small jitter).
+ * Maintains a fresh 60s per-attempt timeout and immediately aborts retries when external signal cancels.
+ */
+export async function executeGeminiWithRetry({
+  endpoint,
+  apiKey,
+  serializedBody,
+  requestBytes = null,
+  requestChars = null,
+  apiModel = "gemini-3.8-flash",
+  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+  feature = "AI",
+  redactStrings = [],
+  onDiagnosticStage,
+  signal,
+  retryOptions = {}
+}) {
+  const backoffMs = Array.isArray(retryOptions?.backoffMs) && retryOptions.backoffMs.length
+    ? retryOptions.backoffMs
+    : DEFAULT_RETRY_BACKOFF_MS;
+  const maxRetries = Number.isInteger(retryOptions?.maxRetries)
+    ? Math.max(0, retryOptions.maxRetries)
+    : Math.min(3, backoffMs.length);
+  const timeoutMs = Number(retryOptions?.timeoutMs) > 0
+    ? Number(retryOptions.timeoutMs)
+    : PER_ATTEMPT_TIMEOUT_MS;
+
+  const attemptHistory = [];
+  const overallStartedAt = Date.now();
+
+  if (signal?.aborted) {
+    throw createBatchCancelledError({
+      feature,
+      apiModel,
+      apiEndpoint,
+      requestBytes,
+      requestChars,
+      attemptCount: 0,
+      retryCount: 0,
+      attemptHistory: [],
+      elapsedMs: 0
+    });
+  }
+
+  for (let attemptIdx = 0; attemptIdx <= maxRetries; attemptIdx++) {
+    const attemptNumber = attemptIdx + 1;
+
+    if (signal?.aborted) {
+      throw createBatchCancelledError({
+        feature,
+        apiModel,
+        apiEndpoint,
+        requestBytes,
+        requestChars,
+        attemptCount: attemptIdx,
+        retryCount: Math.max(0, attemptIdx - 1),
+        attemptHistory: [...attemptHistory],
+        elapsedMs: Date.now() - overallStartedAt
+      });
+    }
+
+    if (typeof onDiagnosticStage === "function") {
+      onDiagnosticStage("API_REQUEST_START", {
+        attempt: attemptNumber,
+        maxAttempts: maxRetries + 1,
+        retryAttempt: attemptIdx,
+        maxRetries,
+        attemptHistory: [...attemptHistory],
+        requestBytes,
+        requestChars,
+        apiModel,
+        apiEndpoint
+      });
+      onDiagnosticStage("API_WAITING", {
+        attempt: attemptNumber,
+        maxAttempts: maxRetries + 1,
+        retryAttempt: attemptIdx,
+        maxRetries,
+        attemptHistory: [...attemptHistory],
+        requestBytes,
+        requestChars,
+        apiModel,
+        apiEndpoint
+      });
+    }
+
+    const attemptController = new AbortController();
+    let abortReason = null;
+    const onExternalAbort = () => {
+      abortReason = "cancelled";
+      attemptController.abort();
+    };
+    if (signal && typeof signal.addEventListener === "function") {
+      if (signal.aborted) {
+        onExternalAbort();
+      } else {
+        signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+    const timeoutId = setTimeout(() => {
+      if (!abortReason) abortReason = "timeout";
+      attemptController.abort();
+    }, timeoutMs);
+
+    const attemptStartedAt = Date.now();
+    let response;
+    let responseText;
+
+    try {
+      response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey.trim()
+        },
+        body: serializedBody,
+        signal: attemptController.signal
+      });
+      responseText = await response.text();
+    } catch (networkErr) {
+      const attemptDurationMs = Date.now() - attemptStartedAt;
+
+      if (signal?.aborted || abortReason === "cancelled") {
+        attemptHistory.push({
+          attempt: attemptNumber,
+          httpStatus: null,
+          errorCode: "BATCH_CANCELLED",
+          googleStatus: null,
+          durationMs: attemptDurationMs,
+          retryWaitMs: null
+        });
+        throw createBatchCancelledError({
+          feature,
+          apiModel,
+          apiEndpoint,
+          requestBytes,
+          requestChars,
+          attemptCount: attemptNumber,
+          retryCount: attemptIdx,
+          attemptHistory: [...attemptHistory],
+          elapsedMs: Date.now() - overallStartedAt
+        });
+      }
+
+      const isAborted = abortReason === "timeout" ||
+        networkErr?.name === "AbortError" ||
+        networkErr?.name === "TimeoutError" ||
+        attemptController.signal.aborted;
+
+      const transportErr = createGeminiTransportError({
+        aborted: isAborted,
+        feature,
+        apiModel,
+        apiEndpoint,
+        requestBytes,
+        requestChars,
+        elapsedMs: attemptDurationMs
+      });
+
+      attemptHistory.push({
+        attempt: attemptNumber,
+        httpStatus: null,
+        errorCode: transportErr.code,
+        googleStatus: null,
+        durationMs: attemptDurationMs,
+        retryWaitMs: null
+      });
+
+      transportErr.attemptCount = attemptNumber;
+      transportErr.retryCount = attemptIdx;
+      transportErr.retryExhausted = false;
+      transportErr.attemptHistory = [...attemptHistory];
+      transportErr.totalElapsedMs = Date.now() - overallStartedAt;
+      transportErr.stopReason = transportErr.code === "AI_REQUEST_TIMEOUT"
+        ? "Batas waktu permintaan (60 detik) tercapai"
+        : "Kendala koneksi jaringan";
+      throw transportErr;
+    } finally {
+      clearTimeout(timeoutId);
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+
+    const attemptDurationMs = Date.now() - attemptStartedAt;
+
+    if (typeof onDiagnosticStage === "function") {
+      onDiagnosticStage("API_RESPONSE_RECEIVED", {
+        httpStatus: response.status,
+        elapsedMs: attemptDurationMs,
+        attempt: attemptNumber,
+        maxAttempts: maxRetries + 1,
+        retryAttempt: attemptIdx,
+        maxRetries,
+        apiModel,
+        apiEndpoint,
+        requestBytes,
+        requestChars
+      });
+    }
+
+    if (response.ok) {
+      attemptHistory.push({
+        attempt: attemptNumber,
+        httpStatus: response.status,
+        errorCode: null,
+        googleStatus: "OK",
+        durationMs: attemptDurationMs,
+        retryWaitMs: null
+      });
+      return {
+        response,
+        responseText,
+        elapsedMs: attemptDurationMs,
+        totalElapsedMs: Date.now() - overallStartedAt,
+        attemptCount: attemptNumber,
+        retryCount: attemptIdx,
+        attemptHistory: [...attemptHistory]
+      };
+    }
+
+    const httpError = createGeminiHttpError({
+      httpStatus: response.status,
+      responseText,
+      apiModel,
+      apiEndpoint,
+      requestBytes,
+      requestChars,
+      apiKey,
+      feature,
+      elapsedMs: attemptDurationMs,
+      redactStrings
+    });
+
+    const canRetry = isRetryableGeminiHttpStatus(response.status) &&
+      attemptIdx < maxRetries &&
+      !signal?.aborted;
+
+    if (canRetry) {
+      const waitMs = calculateRetryDelayMs(attemptIdx, {
+        backoffMs,
+        maxJitterMs: retryOptions?.maxJitterMs,
+        random: retryOptions?.random
+      });
+      const waitSeconds = Math.max(1, Math.round(waitMs / 1000));
+      const nextRetryAttempt = attemptIdx + 1;
+      const reasonText = getRetryReasonText(response.status);
+
+      attemptHistory.push({
+        attempt: attemptNumber,
+        httpStatus: response.status,
+        errorCode: httpError.code,
+        googleStatus: httpError.googleStatus,
+        durationMs: attemptDurationMs,
+        retryWaitMs: waitMs
+      });
+
+      if (typeof onDiagnosticStage === "function") {
+        onDiagnosticStage("API_RETRY_WAITING", {
+          retryAttempt: nextRetryAttempt,
+          maxRetries,
+          waitMs,
+          waitSeconds,
+          retryStartedAt: new Date().toISOString(),
+          httpStatus: response.status,
+          googleStatus: httpError.googleStatus,
+          reasonText,
+          attemptHistory: [...attemptHistory],
+          apiModel,
+          apiEndpoint,
+          requestBytes,
+          requestChars
+        });
+      }
+
+      await waitWithAbortSignal(waitMs, signal, () =>
+        createBatchCancelledError({
+          feature,
+          apiModel,
+          apiEndpoint,
+          requestBytes,
+          requestChars,
+          attemptCount: attemptNumber,
+          retryCount: attemptIdx,
+          attemptHistory: [...attemptHistory],
+          elapsedMs: Date.now() - overallStartedAt
+        })
+      );
+      continue;
+    }
+
+    attemptHistory.push({
+      attempt: attemptNumber,
+      httpStatus: response.status,
+      errorCode: httpError.code,
+      googleStatus: httpError.googleStatus,
+      durationMs: attemptDurationMs,
+      retryWaitMs: null
+    });
+
+    const retryExhausted = isRetryableGeminiHttpStatus(response.status) && attemptIdx >= maxRetries;
+    const stopReason = signal?.aborted
+      ? "Batch dibatalkan oleh pengguna"
+      : retryExhausted
+        ? `Seluruh ${maxRetries} percobaan ulang gagal (HTTP ${response.status})`
+        : `HTTP ${response.status} (${httpError.code}) tidak dapat di-retry`;
+
+    httpError.attemptCount = attemptNumber;
+    httpError.retryCount = attemptIdx;
+    httpError.retryExhausted = retryExhausted;
+    httpError.attemptHistory = [...attemptHistory];
+    httpError.totalElapsedMs = Date.now() - overallStartedAt;
+    httpError.stopReason = stopReason;
+    throw httpError;
+  }
+}
+
+export function createGeminiInvalidResponseError(
+  message,
+  {
+    httpStatus = 200,
+    feature = "AI",
+    apiModel = "gemini-3.8-flash",
+    apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+    requestBytes = null,
+    requestChars = null,
+    elapsedMs = null,
+    totalElapsedMs = null,
+    attemptCount = 1,
+    retryCount = 0,
+    attemptHistory = []
+  } = {}
+) {
+  const error = new Error(message);
+  error.code = "INVALID_AI_RESPONSE";
+  error.httpStatus = httpStatus;
+  error.status = httpStatus;
+  error.apiModel = apiModel;
+  error.apiEndpoint = apiEndpoint;
+  error.requestBytes = requestBytes;
+  error.requestChars = requestChars;
+  error.elapsedMs = elapsedMs;
+  error.totalElapsedMs = totalElapsedMs ?? elapsedMs;
+  error.attemptCount = attemptCount;
+  error.retryCount = retryCount;
+  error.attemptHistory = Array.isArray(attemptHistory) ? attemptHistory : [];
+  error.stopReason = "Format respons AI tidak valid (tidak di-retry)";
+  error.feature = feature;
+  return error;
+}
+
+/**
+ * Returns an anonymized student label so diagnostics never expose student PII.
+ */
+export function anonymizeDiagnosticStudent(entry, totalStudents = null) {
+  if (!entry) return "-";
+  if (entry.studentIndex != null && Number(entry.studentIndex) > 0) {
+    const idx = Number(entry.studentIndex);
+    const total = Number(totalStudents);
+    return Number.isFinite(total) && total > 0 ? `Siswa #${idx} dari ${total}` : `Siswa #${idx}`;
+  }
+  if (entry.studentName || entry.studentId) {
+    return "Siswa [Anonim]";
+  }
+  return "-";
+}
+
+/**
+ * Builds a standardized, PII-safe diagnostic snapshot from a failed AI call.
+ */
+export function buildAiDiagnosticSnapshot({
+  feature = "Laporan AI",
+  stage = BATCH_STAGES.ERROR,
+  lastCompletedStage = null,
+  failureStage = null,
+  studentIndex = null,
+  totalStudents = null,
+  assessmentCount = 0,
+  growthCount = 0,
+  observationCount = 0,
+  error = null,
+  requestStartedAt = null,
+  responseReceivedAt = null,
+  elapsedMs = null,
+  totalElapsedMs = null,
+  apiModel = "gemini-3.8-flash",
+  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+  requestBytes = null,
+  requestChars = null,
+  attemptCount = null,
+  retryCount = null,
+  retryExhausted = false,
+  attemptHistory = null,
+  stopReason = null
+} = {}) {
+  const resolvedStage = failureStage || stage || BATCH_STAGES.ERROR;
+  const resolvedElapsed = elapsedMs ?? error?.elapsedMs ?? (requestStartedAt
+    ? Math.max(0, Date.now() - new Date(requestStartedAt).getTime())
+    : null);
+  const resolvedHistory = Array.isArray(attemptHistory)
+    ? attemptHistory
+    : (Array.isArray(error?.attemptHistory) ? error.attemptHistory : []);
+  const resolvedAttemptCount = attemptCount ?? error?.attemptCount ?? (resolvedHistory.length || null);
+  const resolvedRetryCount = retryCount ?? error?.retryCount ?? (resolvedAttemptCount != null ? Math.max(0, resolvedAttemptCount - 1) : null);
+
+  return {
+    feature,
+    stage: resolvedStage,
+    lastCompletedStage: lastCompletedStage || null,
+    failureStage: resolvedStage,
+    studentIndex,
+    totalStudents,
+    assessmentCount,
+    growthCount,
+    observationCount,
+    apiModel: error?.apiModel || apiModel,
+    apiEndpoint: error?.apiEndpoint || apiEndpoint,
+    requestBytes: error?.requestBytes ?? requestBytes,
+    requestChars: error?.requestChars ?? requestChars,
+    requestStartedAt,
+    responseReceivedAt,
+    elapsedMs: resolvedElapsed,
+    totalElapsedMs: totalElapsedMs ?? error?.totalElapsedMs ?? resolvedElapsed,
+    attemptCount: resolvedAttemptCount,
+    retryCount: resolvedRetryCount,
+    retryExhausted: Boolean(retryExhausted || error?.retryExhausted),
+    attemptHistory: resolvedHistory,
+    stopReason: stopReason || error?.stopReason || null,
+    httpStatus: error?.httpStatus ?? error?.status ?? null,
+    googleStatus: error?.googleStatus || null,
+    googleMessage: error?.googleMessage || null,
+    googleReason: error?.googleReason || null,
+    googleFields: Array.isArray(error?.googleFields) ? error.googleFields : [],
+    errorCode: error?.code || (error?.isApiKeyError ? "AUTH_ERROR" : "AI_REQUEST_ERROR"),
+    errorMessage: error?.message || "Kendala tidak dikenal."
+  };
+}
+
+function formatAttemptHistoryText(attemptHistory) {
+  if (!Array.isArray(attemptHistory) || attemptHistory.length === 0) {
+    return "-";
+  }
+  return attemptHistory.map((item, idx) => {
+    const attemptNo = item?.attempt ?? (idx + 1);
+    const statusPart = item?.httpStatus != null
+      ? `HTTP ${item.httpStatus}`
+      : (item?.errorCode || "ERR");
+    const durPart = item?.durationMs != null ? `${item.durationMs}ms` : "-";
+    const waitPart = item?.retryWaitMs != null ? `, tunggu ${Math.round(item.retryWaitMs / 1000)}s` : "";
+    return `#${attemptNo} ${statusPart} (${durPart}${waitPart})`;
+  }).join(" | ");
+}
+
+/**
  * Formats diagnostic state into a clean, human-readable text block for clipboard.
- * Strictly excludes API keys, request headers, full prompt, and full report contents.
+ * Strictly excludes API keys, request headers, full prompt, student PII, and full report contents.
  */
 export function formatAiDiagnosticText(diag) {
   if (!diag) return "AI REPORT DIAGNOSTIC\nNo diagnostic data available.";
 
+  const feature = diag.feature || "Laporan AI";
   const runId = diag.runId || "-";
   const stageLabel = getDiagnosticStageLabel(diag.stage) || "-";
-  const studentName = diag.studentName || "-";
+  const anonymizedStudent = anonymizeDiagnosticStudent(diag, diag.totalStudents);
   const progress = (diag.totalStudents != null && diag.totalStudents > 0)
     ? `${diag.studentIndex || 0} / ${diag.totalStudents}`
     : "-";
@@ -172,9 +941,17 @@ export function formatAiDiagnosticText(diag) {
 
   const httpStatus = diag.httpStatus != null ? String(diag.httpStatus) : "-";
   const googleStatus = diag.googleStatus || (diag.lastFailure?.googleStatus) || "-";
+  const rawGoogleMsg = diag.googleMessage || diag.lastFailure?.googleMessage || "";
+  const googleMessage = rawGoogleMsg ? sanitizeDiagnosticErrorMessage(rawGoogleMsg) : "-";
   const errorCode = diag.errorCode || "-";
   const rawError = diag.errorMessage || "-";
-  const friendlyError = getFriendlyErrorMessage(diag.errorCode, diag.errorMessage, diag.httpStatus, diag.googleStatus);
+  const friendlyError = getFriendlyErrorMessage(
+    diag.errorCode,
+    diag.errorMessage,
+    diag.httpStatus,
+    diag.googleStatus,
+    rawGoogleMsg
+  );
   const sanitizedError = sanitizeDiagnosticErrorMessage(rawError);
 
   const apiModel = diag.apiModel || (diag.lastFailure?.apiModel) || "gemini-3.8-flash";
@@ -189,22 +966,39 @@ export function formatAiDiagnosticText(diag) {
     ? diag.consecutiveHttp400Count
     : (diag.lastFailure?.consecutiveHttp400Count != null ? diag.lastFailure.consecutiveHttp400Count : 0);
 
+  const attemptHistory = (Array.isArray(diag.attemptHistory) && diag.attemptHistory.length)
+    ? diag.attemptHistory
+    : (Array.isArray(diag.lastFailure?.attemptHistory) ? diag.lastFailure.attemptHistory : []);
+  const attemptCount = diag.attemptCount ?? diag.lastFailure?.attemptCount ?? (attemptHistory.length || null);
+  const retryCount = diag.retryCount ?? diag.lastFailure?.retryCount ?? (attemptCount != null ? Math.max(0, attemptCount - 1) : null);
+  const attemptSummary = attemptCount != null
+    ? `${attemptCount} (${retryCount || 0} percobaan ulang)`
+    : "-";
+  const historyText = formatAttemptHistoryText(attemptHistory);
+  const rawStopReason = diag.stopReason || diag.lastFailure?.stopReason || "";
+  const stopReasonText = rawStopReason ? sanitizeDiagnosticErrorMessage(rawStopReason) : "-";
+
   const lines = [
     "AI REPORT DIAGNOSTIC",
+    `Fitur AI: ${feature}`,
     `Run ID: ${runId}`,
     `Tahap: ${stageLabel} (${diag.stage || "-"})`,
     `Tahap Terakhir: ${diag.lastCompletedStage || "-"}`,
     `Tahap Kegagalan: ${failureStage}`,
-    `Siswa: ${studentName}`,
+    `Siswa: ${anonymizedStudent}`,
     `Progres: ${progress}`,
     `Model API: ${apiModel}`,
     `Endpoint API: ${apiEndpoint}`,
     `Ukuran Request: ${requestBytes}`,
-    `Waktu Tunggu: ${elapsed}`,
+    `Durasi Permintaan: ${elapsed}`,
+    `Jumlah Percobaan: ${attemptSummary}`,
+    `Riwayat Status HTTP & Durasi: ${historyText}`,
+    `Alasan Penghentian: ${stopReasonText}`,
     `Waktu Mulai Request: ${diag.requestStartedAt ? new Date(diag.requestStartedAt).toLocaleTimeString() : "-"}`,
     `Data: ${diag.assessmentCount || 0} asesmen, ${diag.growthCount || 0} pertumbuhan, ${diag.observationCount || 0} observasi`,
     `HTTP Status: ${httpStatus}`,
     `Google Error Status: ${googleStatus}`,
+    `Google Error Message: ${googleMessage}`,
     `Google Error Reason: ${diag.googleReason || diag.lastFailure?.googleReason || "-"}`,
     `Google Error Fields: ${(diag.googleFields || diag.lastFailure?.googleFields || []).join(", ") || "-"}`,
     `Kegagalan HTTP 400 Berturut-turut: ${consecutiveCount}`,
@@ -216,6 +1010,7 @@ export function formatAiDiagnosticText(diag) {
 
   if (diag.lastFailure) {
     const lf = diag.lastFailure;
+    const anonymizedLfStudent = anonymizeDiagnosticStudent(lf, diag.totalStudents);
     const lfProgress = (diag.totalStudents != null && diag.totalStudents > 0)
       ? `${lf.studentIndex || 0} / ${diag.totalStudents}`
       : (lf.studentIndex != null ? String(lf.studentIndex) : "-");
@@ -223,13 +1018,27 @@ export function formatAiDiagnosticText(diag) {
     const lfRequestBytes = lf.requestBytes != null
       ? `${lf.requestBytes} bytes (${lf.requestChars || lf.requestBytes} karakter)`
       : "-";
-    const lfFriendlyError = getFriendlyErrorMessage(lf.errorCode, lf.errorMessage, lf.httpStatus, lf.googleStatus);
+    const lfGoogleMessage = lf.googleMessage ? sanitizeDiagnosticErrorMessage(lf.googleMessage) : "-";
+    const lfFriendlyError = getFriendlyErrorMessage(
+      lf.errorCode,
+      lf.errorMessage,
+      lf.httpStatus,
+      lf.googleStatus,
+      lf.googleMessage
+    );
     const sanitizedLfError = sanitizeDiagnosticErrorMessage(lf.errorMessage);
+    const lfHistory = Array.isArray(lf.attemptHistory) ? lf.attemptHistory : [];
+    const lfAttemptCount = lf.attemptCount ?? (lfHistory.length || null);
+    const lfRetryCount = lf.retryCount ?? (lfAttemptCount != null ? Math.max(0, lfAttemptCount - 1) : null);
+    const lfAttemptSummary = lfAttemptCount != null
+      ? `${lfAttemptCount} (${lfRetryCount || 0} percobaan ulang)`
+      : "-";
+    const lfStopReason = lf.stopReason ? sanitizeDiagnosticErrorMessage(lf.stopReason) : "-";
 
     lines.push(
       "",
       "LAST FAILURE",
-      `Siswa: ${lf.studentName || "-"}`,
+      `Siswa: ${anonymizedLfStudent}`,
       `Progres: ${lfProgress}`,
       `Tahap Kegagalan: ${getDiagnosticStageLabel(lf.stage) || lf.stage || "-"}`,
       `Tahap Sebelumnya: ${lf.lastCompletedStage || "-"}`,
@@ -238,10 +1047,14 @@ export function formatAiDiagnosticText(diag) {
       `Ukuran Request: ${lfRequestBytes}`,
       `HTTP Status: ${lf.httpStatus != null ? String(lf.httpStatus) : "-"}`,
       `Google Error Status: ${lf.googleStatus || "-"}`,
+      `Google Error Message: ${lfGoogleMessage}`,
       `Google Error Reason: ${lf.googleReason || "-"}`,
       `Google Error Fields: ${(lf.googleFields || []).join(", ") || "-"}`,
       `Kegagalan HTTP 400 Berturut-turut: ${lf.consecutiveHttp400Count != null ? lf.consecutiveHttp400Count : consecutiveCount}`,
-      `Waktu Tunggu: ${lfElapsed}`,
+      `Durasi Permintaan: ${lfElapsed}`,
+      `Jumlah Percobaan: ${lfAttemptSummary}`,
+      `Riwayat Status HTTP & Durasi: ${formatAttemptHistoryText(lfHistory)}`,
+      `Alasan Penghentian: ${lfStopReason}`,
       `Kode Error: ${lf.errorCode || "-"}`,
       `Kategori Kegagalan: ${lfFriendlyError}`,
       `Deskripsi Error: ${lfFriendlyError}`,
