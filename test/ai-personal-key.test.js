@@ -54,27 +54,65 @@ test("personal Gemini key generates valid rubric levels at scales 3, 4 and 5", a
   }
 });
 
-test("direct Gemini errors never expose the key or trigger a second request", async () => {
+test("non-retryable Gemini errors never expose the key or trigger a retry request", async () => {
   const reportContext = { selectedSections: { learning: false, growth: true } };
-  for (const status of [400, 401, 403, 429, 503]) {
+  const retryOptions = { backoffMs: [1, 2, 3], maxJitterMs: 0 };
+  for (const status of [400, 401, 403, 404, 429]) {
     let calls = 0;
     await withFetch(async () => {
       calls++;
       return Response.json({ error: { message: `Request rejected for ${key}` } }, { status });
     }, async () => {
-      await assert.rejects(generateStudentReportWithAI({ apiKey: key, reportContext }), err =>
-        err.httpStatus === status && !err.message.includes(key));
-      await assert.rejects(generateRubricWithAI({ apiKey: key, rubricScale: 3 }), err =>
-        err.httpStatus === status && !err.message.includes(key));
+      await assert.rejects(generateStudentReportWithAI({ apiKey: key, reportContext, retryOptions }), err =>
+        err.httpStatus === status && !err.message.includes(key) && err.attemptCount === 1);
+      await assert.rejects(generateRubricWithAI({ apiKey: key, rubricScale: 3, retryOptions }), err =>
+        err.httpStatus === status && !err.message.includes(key) && err.attemptCount === 1);
     });
     assert.equal(calls, 2);
   }
   await withFetch(async () => { throw new DOMException("timeout", "AbortError"); }, async () => {
-    await assert.rejects(generateStudentReportWithAI({ apiKey: key, reportContext }), { code: "AI_REQUEST_TIMEOUT" });
-    await assert.rejects(generateRubricWithAI({ apiKey: key, rubricScale: 3 }), { code: "AI_REQUEST_TIMEOUT" });
+    await assert.rejects(generateStudentReportWithAI({ apiKey: key, reportContext, retryOptions }), { code: "AI_REQUEST_TIMEOUT" });
+    await assert.rejects(generateRubricWithAI({ apiKey: key, rubricScale: 3, retryOptions }), { code: "AI_REQUEST_TIMEOUT" });
   });
-  await withFetch(async () => new Response("<html>invalid</html>"), async () => {
-    await assert.rejects(generateStudentReportWithAI({ apiKey: key, reportContext }), { code: "INVALID_AI_RESPONSE" });
-    await assert.rejects(generateRubricWithAI({ apiKey: key, rubricScale: 3 }), /JSON/);
+  let invalidCalls = 0;
+  await withFetch(async () => {
+    invalidCalls++;
+    return new Response("<html>invalid</html>");
+  }, async () => {
+    await assert.rejects(generateStudentReportWithAI({ apiKey: key, reportContext, retryOptions }), { code: "INVALID_AI_RESPONSE" });
+    await assert.rejects(generateRubricWithAI({ apiKey: key, rubricScale: 3, retryOptions }), /JSON/);
   });
+  assert.equal(invalidCalls, 2);
+});
+
+test("transient 502/503/504 errors retry sequentially up to 3 times, recover when cleared, and never expose key", async () => {
+  const reportContext = { selectedSections: { learning: false, growth: true } };
+  const retryOptions = { backoffMs: [1, 2, 3], maxJitterMs: 0 };
+
+  for (const status of [502, 503, 504]) {
+    let calls = 0;
+    await withFetch(async () => {
+      calls++;
+      return Response.json({ error: { status: "UNAVAILABLE", message: `Transient ${status} for ${key}` } }, { status });
+    }, async () => {
+      await assert.rejects(generateStudentReportWithAI({ apiKey: key, reportContext, retryOptions }), err =>
+        err.httpStatus === status && err.attemptCount === 4 && err.retryCount === 3 && err.retryExhausted === true && !err.message.includes(key));
+    });
+    assert.equal(calls, 4);
+  }
+
+  let recoveryCalls = 0;
+  await withFetch(async () => {
+    recoveryCalls++;
+    if (recoveryCalls < 3) {
+      return Response.json({ error: { status: "UNAVAILABLE", message: "Busy" } }, { status: 503 });
+    }
+    return Response.json({
+      candidates: [{ content: { parts: [{ text: JSON.stringify({ growth: "Pertumbuhan terpantau.", nutritionAdvice: "Kebiasaan sehat." }) }] } }]
+    });
+  }, async () => {
+    const result = await generateStudentReportWithAI({ apiKey: key, reportContext, retryOptions });
+    assert.equal(result.growth, "Pertumbuhan terpantau.");
+  });
+  assert.equal(recoveryCalls, 3);
 });

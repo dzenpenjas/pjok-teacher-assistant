@@ -32,12 +32,16 @@ import {
   getDiagnosticStageLabel,
   getFriendlyErrorMessage,
   buildAiDiagnosticSnapshot,
-  formatAiDiagnosticText
+  formatAiDiagnosticText,
+  isRetryableGeminiHttpStatus,
+  getRetryReasonText
 } from "../services/ai-diagnostic-service.js";
 import {
   createFinalReportPage,
   formatClassName
 } from "./final-report-page-builder.js";
+
+const activeBatchControllers = new Map();
 
 function showReportPdfFailure(studentName, stage, cause) {
   const error = reportPdfFailure(studentName, stage, cause);
@@ -106,6 +110,11 @@ function renderAiDiagnosticBanner(containerEl, diag) {
   if (diag.googleReason) detailParts.push(`Reason: ${diag.googleReason}`);
   if (Array.isArray(diag.googleFields) && diag.googleFields.length) {
     detailParts.push(`Fields: ${diag.googleFields.join(", ")}`);
+  }
+  const retryCount = diag.retryCount ?? diag.lastFailure?.retryCount ?? 0;
+  const attemptCount = diag.attemptCount ?? diag.lastFailure?.attemptCount ?? null;
+  if (retryCount > 0 && attemptCount != null) {
+    detailParts.push(`Percobaan ulang: ${retryCount} (${attemptCount} permintaan)`);
   }
   if (detailParts.length > 0) {
     box.append(createElement("p", "text-subtle text-xs", detailParts.join(" • ")));
@@ -1204,6 +1213,20 @@ export function renderClassesScreen(state, actions) {
 
     batchActionRow.append(runBatchBtn);
 
+    if (classUi.batchState.isBatchGenerating) {
+      const cancelBatchBtn = createElement("button", "btn-tool text-xs text-red-700 dark:text-red-300 border-red-300 dark:border-red-800", "⏹ Batalkan Batch");
+      cancelBatchBtn.type = "button";
+      cancelBatchBtn.addEventListener("click", () => {
+        const controller = activeBatchControllers.get(classRoom.id);
+        if (controller) {
+          controller.abort();
+        }
+        cancelBatchBtn.disabled = true;
+        cancelBatchBtn.textContent = "⏹ Membatalkan...";
+      });
+      batchActionRow.append(cancelBatchBtn);
+    }
+
     if (classUi.batchState.failedStudentIds && classUi.batchState.failedStudentIds.length > 0 && !classUi.batchState.isBatchGenerating) {
       const retryBtn = createElement("button", "btn-tool btn-tool-primary text-xs", `🔄 Coba Lagi yang Gagal (${classUi.batchState.failedStudentIds.length})`);
       retryBtn.type = "button";
@@ -1434,7 +1457,7 @@ export function renderClassesScreen(state, actions) {
 
     if (showProgressBox) {
       const isGenerating = Boolean(classUi.batchState.isBatchGenerating);
-      const isHalted = Boolean(classUi.batchState.statusSummary && classUi.batchState.statusSummary.includes("dihentikan"));
+      const isHalted = Boolean(classUi.batchState.statusSummary && /(dijeda|dihentikan|dibatalkan)/i.test(classUi.batchState.statusSummary));
       const progressBox = createElement("div", "p-3 rounded-lg border text-xs space-y-2 mt-2 " +
         (isGenerating
           ? "bg-blue-50 border-blue-200 text-blue-900 dark:bg-blue-950/40 dark:border-blue-800 dark:text-blue-200"
@@ -1444,10 +1467,13 @@ export function renderClassesScreen(state, actions) {
       );
 
       if (isGenerating) {
-        const progressP = createElement("p", "font-bold", `Membuat laporan ${classUi.batchState.currentStudentIndex || 0} dari ${classUi.batchState.totalStudents || 0}`);
+        const diag = classUi.batchState.diagnostic;
+        const progressP = createElement("p", "font-bold", `Siswa ${classUi.batchState.currentStudentIndex || 0} dari ${classUi.batchState.totalStudents || 0}`);
         const currentStudentP = createElement("p", "text-subtle", `Sedang diproses: ${classUi.batchState.currentStudentName || "-"}`);
-        
-        const stageLabel = getDiagnosticStageLabel(classUi.batchState.diagnostic?.stage);
+
+        const stageLabel = diag?.stage === BATCH_STAGES.API_RETRY_WAITING
+          ? (diag.retryReasonText || "Layanan AI sedang tidak tersedia.")
+          : getDiagnosticStageLabel(diag?.stage);
         const stageP = stageLabel ? createElement("p", "font-medium text-xs text-primary flex items-center gap-1", `⏳ ${stageLabel}`) : null;
 
         const progressBarWrap = createElement("div", "w-full bg-slate-200 dark:bg-slate-700 h-2 rounded-full overflow-hidden mt-1");
@@ -1461,36 +1487,43 @@ export function renderClassesScreen(state, actions) {
         progressBox.append(progressP, currentStudentP);
         if (stageP) progressBox.append(stageP);
         progressBox.append(progressBarWrap);
-      const timerEl = createElement("p", "text-xs font-medium mt-2");
-      timerEl.id = "batch-student-timer";
 
-      const diag = classUi.batchState.diagnostic;
-      if (diag?.stage === BATCH_STAGES.API_WAITING && diag.requestStartedAt) {
-        const elapsed = Math.max(
-          0,
-          Math.floor((Date.now() - new Date(diag.requestStartedAt).getTime()) / 1000)
-        );
+        const timerEl = createElement("p", "text-xs font-medium mt-2");
+        timerEl.id = "batch-student-timer";
 
-        const status = elapsed < 20
-          ? "Menunggu respons AI"
-          : elapsed < 40
-            ? "Respons mulai lambat"
-            : "Mendekati batas waktu";
+        if (diag?.stage === BATCH_STAGES.API_RETRY_WAITING && diag.retryStartedAt) {
+          const targetEndMs = new Date(diag.retryStartedAt).getTime() + (diag.retryWaitMs || 0);
+          const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
+          const retryAttempt = diag.retryAttempt || 1;
+          const maxRetries = diag.maxRetries || 3;
+          timerEl.textContent = `Percobaan ulang ${retryAttempt} dari ${maxRetries} dalam ${remainingSec} detik.`;
+          timerEl.className = "text-xs font-medium mt-2 text-amber-700 dark:text-amber-300";
+        } else if (diag?.stage === BATCH_STAGES.API_WAITING && diag.requestStartedAt) {
+          const elapsed = Math.max(
+            0,
+            Math.floor((Date.now() - new Date(diag.requestStartedAt).getTime()) / 1000)
+          );
 
-        const color = elapsed < 20
-          ? "text-slate-500 dark:text-slate-400"
-          : elapsed < 40
-            ? "text-yellow-600 dark:text-yellow-400"
-            : "text-orange-600 dark:text-orange-400";
+          const status = elapsed < 20
+            ? "Menunggu respons AI"
+            : elapsed < 40
+              ? "Respons mulai lambat"
+              : "Mendekati batas waktu";
 
-        timerEl.textContent = `${status} • ${elapsed} detik`;
-        timerEl.className = `text-xs font-medium mt-2 ${color}`;
-      }
+          const color = elapsed < 20
+            ? "text-slate-500 dark:text-slate-400"
+            : elapsed < 40
+              ? "text-yellow-600 dark:text-yellow-400"
+              : "text-orange-600 dark:text-orange-400";
 
-      progressBox.append(timerEl);
+          timerEl.textContent = `${status} • ${elapsed} detik`;
+          timerEl.className = `text-xs font-medium mt-2 ${color}`;
+        }
+
+        progressBox.append(timerEl);
       } else if (classUi.batchState.statusSummary || hasDiagError) {
         if (classUi.batchState.statusSummary) {
-          const isHaltedSummary = classUi.batchState.statusSummary.includes("dihentikan");
+          const isHaltedSummary = /(dijeda|dihentikan|dibatalkan)/i.test(classUi.batchState.statusSummary);
           const summaryP = createElement("p", isHaltedSummary ? "font-bold text-amber-900 dark:text-amber-200" : "font-semibold", classUi.batchState.statusSummary);
           progressBox.append(summaryP);
           if (classUi.batchState.unprocessedCount > 0 && !isHaltedSummary) {
@@ -1555,6 +1588,17 @@ export function renderClassesScreen(state, actions) {
       }
 
       if (classUi.batchState.isBatchGenerating) return;
+
+      if (isContinuing && Array.isArray(targetStudents)) {
+        const statusesSnapshot = classUi.batchState.studentStatuses || {};
+        targetStudents = targetStudents.filter((s) => {
+          if (!s) return false;
+          const st = statusesSnapshot[s.id];
+          if (st === "Berhasil") return false;
+          if (isRetry) return typeof st === "string" && st.startsWith("Gagal");
+          return !st || st === "Belum diproses";
+        });
+      }
 
       if (!targetStudents || targetStudents.length === 0) {
         return;
@@ -1731,6 +1775,17 @@ export function renderClassesScreen(state, actions) {
         : `batch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const startedAt = new Date().toISOString();
 
+      const batchIdsList = Array.isArray(classUi.batchState.batchStudentIds) && classUi.batchState.batchStudentIds.length
+        ? classUi.batchState.batchStudentIds
+        : targetStudents.map((s) => s.id);
+
+      const batchAbortController = new AbortController();
+      const prevController = activeBatchControllers.get(classRoom.id);
+      if (prevController) {
+        prevController.abort();
+      }
+      activeBatchControllers.set(classRoom.id, batchAbortController);
+
       classUi.batchState.isBatchGenerating = true;
       classUi.batchState.currentStudentIndex = 0;
       classUi.batchState.currentStudentName = "";
@@ -1744,13 +1799,24 @@ export function renderClassesScreen(state, actions) {
         studentId: null,
         studentName: null,
         studentIndex: 0,
-        totalStudents: targetStudents.length,
+        totalStudents: batchIdsList.length,
         assessmentCount: 0,
         growthCount: 0,
         observationCount: 0,
         requestStartedAt: null,
         responseReceivedAt: null,
         elapsedMs: null,
+        attemptCount: null,
+        retryCount: null,
+        retryExhausted: false,
+        attemptHistory: [],
+        stopReason: null,
+        retryAttempt: 0,
+        maxRetries: 3,
+        retryWaitMs: null,
+        retryStartedAt: null,
+        retryHttpStatus: null,
+        retryReasonText: null,
         httpStatus: null,
         googleStatus: null,
         googleMessage: null,
@@ -1778,7 +1844,22 @@ export function renderClassesScreen(state, actions) {
         if (!timerEl) return;
 
         const diag = classUi.batchState.diagnostic;
-        if (!diag || diag.stage !== BATCH_STAGES.API_WAITING || !diag.requestStartedAt) {
+        if (!diag) {
+          timerEl.textContent = "";
+          return;
+        }
+
+        if (diag.stage === BATCH_STAGES.API_RETRY_WAITING && diag.retryStartedAt) {
+          const targetEndMs = new Date(diag.retryStartedAt).getTime() + (diag.retryWaitMs || 0);
+          const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
+          const retryAttempt = diag.retryAttempt || 1;
+          const maxRetries = diag.maxRetries || 3;
+          timerEl.textContent = `Percobaan ulang ${retryAttempt} dari ${maxRetries} dalam ${remainingSec} detik.`;
+          timerEl.className = "text-xs font-medium mt-2 text-amber-700 dark:text-amber-300";
+          return;
+        }
+
+        if (diag.stage !== BATCH_STAGES.API_WAITING || !diag.requestStartedAt) {
           timerEl.textContent = "";
           return;
         }
@@ -1821,8 +1902,8 @@ export function renderClassesScreen(state, actions) {
         }
         Object.assign(diag, updates);
         
-        // Reset timer if starting API request
-        if (newStage === BATCH_STAGES.API_WAITING) {
+        // Reset timer if starting API waiting or retry wait
+        if (newStage === BATCH_STAGES.API_WAITING || newStage === BATCH_STAGES.API_RETRY_WAITING) {
           clearBatchTimer();
           updateAiWaitingIndicator();
           batchTimerInterval = setInterval(() => {
@@ -1842,16 +1923,55 @@ export function renderClassesScreen(state, actions) {
 
         for (let i = 0; i < targetStudents.length; i++) {
           const student = targetStudents[i];
-          classUi.batchState.currentStudentIndex = i + 1;
+
+          if (batchAbortController.signal.aborted) {
+            wasBatchHalted = true;
+            const remainingStudents = targetStudents.slice(i);
+            for (const rem of remainingStudents) {
+              if (!classUi.batchState.studentStatuses[rem.id] || classUi.batchState.studentStatuses[rem.id] === "Belum diproses") {
+                classUi.batchState.studentStatuses[rem.id] = "Belum diproses";
+              }
+            }
+            syncBatchStateCounts();
+            const cancelReason = "Batch dibatalkan oleh pengguna.";
+            updateDiag(BATCH_STAGES.BATCH_HALTED, {
+              stage: BATCH_STAGES.BATCH_HALTED,
+              errorCode: "BATCH_CANCELLED",
+              errorMessage: cancelReason,
+              stopReason: "Batch dibatalkan oleh pengguna",
+              consecutiveHttp400Count
+            });
+            classUi.batchState.statusSummary = `${cancelReason} (${classUi.batchState.successCount} berhasil, ${classUi.batchState.failedCount} gagal, ${classUi.batchState.skippedCount} dilewati, ${classUi.batchState.unprocessedCount} belum diproses)`;
+            break;
+          }
+
+          // Safety guard: never re-process already succeeded students
+          if (classUi.batchState.studentStatuses?.[student.id] === "Berhasil") {
+            continue;
+          }
+
+          const mappedIdx = batchIdsList.indexOf(student.id);
+          const studentPosition = mappedIdx >= 0 ? mappedIdx + 1 : i + 1;
+          classUi.batchState.currentStudentIndex = studentPosition;
           classUi.batchState.currentStudentName = student.name;
 
           updateDiag(BATCH_STAGES.STUDENT_SELECTED, {
             studentId: student.id,
             studentName: student.name,
-            studentIndex: i + 1,
+            studentIndex: studentPosition,
             requestStartedAt: null,
             responseReceivedAt: null,
             elapsedMs: null,
+            attemptCount: null,
+            retryCount: null,
+            retryExhausted: false,
+            attemptHistory: [],
+            stopReason: null,
+            retryAttempt: 0,
+            retryWaitMs: null,
+            retryStartedAt: null,
+            retryHttpStatus: null,
+            retryReasonText: null,
             httpStatus: null,
             googleStatus: null,
             googleMessage: null,
@@ -1872,59 +1992,109 @@ export function renderClassesScreen(state, actions) {
             actions.requestAppRender();
           }
 
-          // Build data selections for student
-          const selectedAssessments = (state.assessmentResults || [])
-            .map((r) => {
-              if (r.studentId !== student.id) return null;
-              const sess = (state.assessmentSessions || []).find((as) => as.id === r.assessmentSessionId);
-              if (!sess || sess.classId !== classRoom.id) return null;
-              if (!effectiveSessionIdSet.has(sess.id)) {
-                return null;
-              }
-              const def = (state.assessmentDefinitions || []).find((d) => d.id === (sess.definitionId || r.definitionId));
-              return { result: r, assessmentSession: sess, definition: def, date: sess.date || r.recordedAt || "" };
-            })
-            .filter(Boolean);
+          let reportContext = null;
+          let selectedAssessments = [];
+          let selectedGrowth = [];
+          let selectedObs = [];
+          let totalSources = 0;
 
-          const selectedGrowth = sourceSelection.includeGrowth
-            ? (state.growthRecords || []).filter((g) => g.studentId === student.id)
-            : [];
+          try {
+            // Build data selections for student (isolated per student)
+            selectedAssessments = (state.assessmentResults || [])
+              .map((r) => {
+                if (r.studentId !== student.id) return null;
+                const sess = (state.assessmentSessions || []).find((as) => as.id === r.assessmentSessionId);
+                if (!sess || sess.classId !== classRoom.id) return null;
+                if (!effectiveSessionIdSet.has(sess.id)) {
+                  return null;
+                }
+                const def = (state.assessmentDefinitions || []).find((d) => d.id === (sess.definitionId || r.definitionId));
+                return { result: r, assessmentSession: sess, definition: def, date: sess.date || r.recordedAt || "" };
+              })
+              .filter(Boolean);
 
-          const selectedObs = sourceSelection.includeObservations
-            ? (state.studentObservations || []).filter((o) => o.studentId === student.id)
-            : [];
+            selectedGrowth = sourceSelection.includeGrowth
+              ? (state.growthRecords || []).filter((g) => g.studentId === student.id)
+              : [];
 
-          updateDiag(BATCH_STAGES.CONTEXT_READY, {
-            assessmentCount: selectedAssessments.length,
-            growthCount: selectedGrowth.length,
-            observationCount: selectedObs.length
-          });
+            selectedObs = sourceSelection.includeObservations
+              ? (state.studentObservations || []).filter((o) => o.studentId === student.id)
+              : [];
 
-          const totalSources = selectedAssessments.length + selectedGrowth.length + selectedObs.length;
+            updateDiag(BATCH_STAGES.CONTEXT_READY, {
+              assessmentCount: selectedAssessments.length,
+              growthCount: selectedGrowth.length,
+              observationCount: selectedObs.length
+            });
 
-          if (totalSources === 0) {
-            classUi.batchState.studentStatuses[student.id] = "Dilewati — data tidak tersedia";
+            totalSources = selectedAssessments.length + selectedGrowth.length + selectedObs.length;
+
+            if (totalSources === 0) {
+              classUi.batchState.studentStatuses[student.id] = "Dilewati — data tidak tersedia";
+              syncBatchStateCounts();
+              updateDiag(BATCH_STAGES.STUDENT_DONE);
+              continue;
+            }
+
+            reportContext = buildSelectedReportContext({
+              student,
+              classRoom,
+              assessmentSelections: selectedAssessments,
+              growthSelections: selectedGrowth,
+              observationSelections: selectedObs,
+              allGrowthRecords: state.growthRecords || [],
+              reportDetails: classUi.batchState.frozenReportDetails,
+              scoringConfig: classUi.batchState.frozenScoringConfig || frozenScoringConfig
+            });
+          } catch (ctxErr) {
+            console.error("[BATCH CONTEXT BUILD ERROR for student]", student.name, ctxErr);
+            const ctxMsg = ctxErr?.message || "Gagal menyusun konteks data siswa";
+            updateDiag(BATCH_STAGES.ERROR, {
+              errorCode: "CONTEXT_BUILD_ERROR",
+              errorMessage: ctxMsg,
+              failureStage: BATCH_STAGES.CONTEXT_BUILDING,
+              stopReason: "Kesalahan penyusunan data konteks siswa (terisolasi pada siswa ini)"
+            });
+            classUi.batchState.diagnostic.lastFailure = {
+              studentId: student.id,
+              studentName: student.name,
+              studentIndex: studentPosition,
+              stage: BATCH_STAGES.CONTEXT_BUILDING,
+              lastCompletedStage: classUi.batchState.diagnostic.lastCompletedStage,
+              errorCode: "CONTEXT_BUILD_ERROR",
+              errorMessage: ctxMsg,
+              httpStatus: null,
+              googleStatus: null,
+              googleMessage: null,
+              googleReason: null,
+              googleFields: [],
+              failureStage: BATCH_STAGES.CONTEXT_BUILDING,
+              consecutiveHttp400Count,
+              attemptCount: 0,
+              retryCount: 0,
+              retryExhausted: false,
+              attemptHistory: [],
+              stopReason: "Kesalahan penyusunan data konteks siswa (terisolasi pada siswa ini)",
+              apiModel: "gemini-3.8-flash",
+              apiEndpoint: "v1beta/models/gemini-3.8-flash:generateContent",
+              requestBytes: null,
+              requestChars: null,
+              requestStartedAt: null,
+              responseReceivedAt: null,
+              elapsedMs: null
+            };
+            classUi.batchState.studentStatuses[student.id] = `Gagal — ${getFriendlyErrorMessage("CONTEXT_BUILD_ERROR", ctxMsg)}`;
             syncBatchStateCounts();
-            updateDiag(BATCH_STAGES.STUDENT_DONE);
             continue;
           }
-
-          const reportContext = buildSelectedReportContext({
-            student,
-            classRoom,
-            assessmentSelections: selectedAssessments,
-            growthSelections: selectedGrowth,
-            observationSelections: selectedObs,
-            allGrowthRecords: state.growthRecords || [],
-            reportDetails: classUi.batchState.frozenReportDetails,
-            scoringConfig: classUi.batchState.frozenScoringConfig || frozenScoringConfig
-          });
 
           try {
             let reqStartTime = null;
             const draft = await generateStudentReportWithAI({
               apiKey,
               reportContext,
+              signal: batchAbortController.signal,
+              retryOptions: actions?.aiRetryOptions,
               onDiagnosticStage: (stageName, meta = {}) => {
                 if (stageName === "API_REQUEST_START") {
                   reqStartTime = Date.now();
@@ -1934,19 +2104,43 @@ export function renderClassesScreen(state, actions) {
                     elapsedMs: null,
                     httpStatus: null,
                     googleStatus: null,
+                    retryAttempt: meta?.retryAttempt ?? 0,
+                    maxRetries: meta?.maxRetries ?? 3,
+                    retryWaitMs: null,
+                    retryStartedAt: null,
+                    retryHttpStatus: null,
+                    retryReasonText: null,
+                    attemptCount: meta?.attempt ?? null,
+                    attemptHistory: Array.isArray(meta?.attemptHistory) ? meta.attemptHistory : [],
                     requestBytes: meta?.requestBytes ?? null,
                     requestChars: meta?.requestChars ?? null,
                     apiModel: meta?.apiModel || "gemini-3.8-flash",
                     apiEndpoint: meta?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent"
                   });
                 } else if (stageName === "API_WAITING") {
-                  updateDiag(BATCH_STAGES.API_WAITING);
+                  updateDiag(BATCH_STAGES.API_WAITING, {
+                    attemptCount: meta?.attempt ?? null,
+                    attemptHistory: Array.isArray(meta?.attemptHistory) ? meta.attemptHistory : []
+                  });
+                } else if (stageName === "API_RETRY_WAITING") {
+                  updateDiag(BATCH_STAGES.API_RETRY_WAITING, {
+                    retryAttempt: meta?.retryAttempt ?? 1,
+                    maxRetries: meta?.maxRetries ?? 3,
+                    retryWaitMs: meta?.waitMs ?? null,
+                    retryStartedAt: meta?.retryStartedAt || new Date().toISOString(),
+                    retryHttpStatus: meta?.httpStatus ?? null,
+                    retryReasonText: meta?.reasonText || getRetryReasonText(meta?.httpStatus),
+                    httpStatus: meta?.httpStatus ?? null,
+                    googleStatus: meta?.googleStatus ?? null,
+                    attemptHistory: Array.isArray(meta?.attemptHistory) ? meta.attemptHistory : []
+                  });
                 } else if (stageName === "API_RESPONSE_RECEIVED") {
                   const now = Date.now();
                   updateDiag(BATCH_STAGES.API_RESPONSE_RECEIVED, {
                     responseReceivedAt: new Date(now).toISOString(),
                     elapsedMs: meta?.elapsedMs ?? (reqStartTime ? (now - reqStartTime) : null),
                     httpStatus: meta?.httpStatus ?? null,
+                    attemptCount: meta?.attempt ?? null,
                     apiModel: meta?.apiModel || "gemini-3.8-flash",
                     apiEndpoint: meta?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent"
                   });
@@ -2001,12 +2195,13 @@ export function renderClassesScreen(state, actions) {
                   errorCode: "SAVE_ERROR",
                   errorMessage: saveResult?.error?.message || "Gagal menyimpan laporan ke penyimpanan lokal",
                   failureStage: BATCH_STAGES.REPORT_SAVING,
+                  stopReason: "Gagal menyimpan laporan ke penyimpanan lokal",
                   consecutiveHttp400Count: 0
                 });
                 classUi.batchState.diagnostic.lastFailure = {
                   studentId: student.id,
                   studentName: student.name,
-                  studentIndex: i + 1,
+                  studentIndex: studentPosition,
                   stage: BATCH_STAGES.REPORT_SAVING,
                   lastCompletedStage: BATCH_STAGES.RESPONSE_PARSING,
                   errorCode: "SAVE_ERROR",
@@ -2015,6 +2210,13 @@ export function renderClassesScreen(state, actions) {
                   googleStatus: null,
                   failureStage: BATCH_STAGES.REPORT_SAVING,
                   consecutiveHttp400Count: 0,
+                  attemptCount: classUi.batchState.diagnostic.attemptCount,
+                  retryCount: classUi.batchState.diagnostic.retryCount,
+                  retryExhausted: false,
+                  attemptHistory: Array.isArray(classUi.batchState.diagnostic.attemptHistory)
+                    ? classUi.batchState.diagnostic.attemptHistory
+                    : [],
+                  stopReason: "Gagal menyimpan laporan ke penyimpanan lokal",
                   apiModel: "gemini-3.8-flash",
                   apiEndpoint: "v1beta/models/gemini-3.8-flash:generateContent",
                   requestBytes: classUi.batchState.diagnostic.requestBytes,
@@ -2033,12 +2235,13 @@ export function renderClassesScreen(state, actions) {
                 errorCode: "INVALID_AI_RESPONSE",
                 errorMessage: "Format respon AI tidak valid",
                 failureStage: BATCH_STAGES.RESPONSE_PARSING,
+                stopReason: "Format respon AI tidak valid",
                 consecutiveHttp400Count: 0
               });
               classUi.batchState.diagnostic.lastFailure = {
                 studentId: student.id,
                 studentName: student.name,
-                studentIndex: i + 1,
+                studentIndex: studentPosition,
                 stage: BATCH_STAGES.ERROR,
                 lastCompletedStage: classUi.batchState.diagnostic.lastCompletedStage,
                 errorCode: "INVALID_AI_RESPONSE",
@@ -2047,6 +2250,13 @@ export function renderClassesScreen(state, actions) {
                 googleStatus: null,
                 failureStage: BATCH_STAGES.RESPONSE_PARSING,
                 consecutiveHttp400Count: 0,
+                attemptCount: classUi.batchState.diagnostic.attemptCount,
+                retryCount: classUi.batchState.diagnostic.retryCount,
+                retryExhausted: false,
+                attemptHistory: Array.isArray(classUi.batchState.diagnostic.attemptHistory)
+                  ? classUi.batchState.diagnostic.attemptHistory
+                  : [],
+                stopReason: "Format respon AI tidak valid",
                 apiModel: "gemini-3.8-flash",
                 apiEndpoint: "v1beta/models/gemini-3.8-flash:generateContent",
                 requestBytes: classUi.batchState.diagnostic.requestBytes,
@@ -2057,6 +2267,32 @@ export function renderClassesScreen(state, actions) {
               };
             }
           } catch (err) {
+            if (err?.isCancelled || err?.code === "BATCH_CANCELLED" || batchAbortController.signal.aborted) {
+              wasBatchHalted = true;
+              const remainingStudents = targetStudents.slice(i);
+              for (const rem of remainingStudents) {
+                if (!classUi.batchState.studentStatuses[rem.id] || classUi.batchState.studentStatuses[rem.id] === "Belum diproses") {
+                  classUi.batchState.studentStatuses[rem.id] = "Belum diproses";
+                }
+              }
+              syncBatchStateCounts();
+              const cancelReason = "Batch dibatalkan oleh pengguna.";
+              updateDiag(BATCH_STAGES.BATCH_HALTED, {
+                stage: BATCH_STAGES.BATCH_HALTED,
+                errorCode: "BATCH_CANCELLED",
+                errorMessage: cancelReason,
+                stopReason: err?.stopReason || "Batch dibatalkan oleh pengguna",
+                attemptCount: err?.attemptCount ?? null,
+                retryCount: err?.retryCount ?? null,
+                retryExhausted: false,
+                attemptHistory: Array.isArray(err?.attemptHistory) ? err.attemptHistory : [],
+                elapsedMs: err?.totalElapsedMs ?? err?.elapsedMs ?? classUi.batchState.diagnostic?.elapsedMs ?? null,
+                consecutiveHttp400Count
+              });
+              classUi.batchState.statusSummary = `${cancelReason} (${classUi.batchState.successCount} berhasil, ${classUi.batchState.failedCount} gagal, ${classUi.batchState.skippedCount} dilewati, ${classUi.batchState.unprocessedCount} belum diproses)`;
+              break;
+            }
+
             console.error("[BATCH REPORT AI ERROR for student]", student.name, err);
             const isKeyError = err?.isApiKeyError || err?.code === "AUTH_ERROR";
             const isTimeout = err?.code === "AI_REQUEST_TIMEOUT" || (err?.message && err.message.includes("timed out"));
@@ -2091,7 +2327,14 @@ export function renderClassesScreen(state, actions) {
 
             const errorMessage = err?.message || "Error network/API";
             const failureStage = classUi.batchState.diagnostic?.stage || BATCH_STAGES.ERROR;
-            const resolvedElapsedMs = err?.elapsedMs ?? classUi.batchState.diagnostic?.elapsedMs ?? null;
+            const resolvedElapsedMs = err?.totalElapsedMs ?? err?.elapsedMs ?? classUi.batchState.diagnostic?.elapsedMs ?? null;
+            const attemptCount = err?.attemptCount ?? classUi.batchState.diagnostic?.attemptCount ?? null;
+            const retryCount = err?.retryCount ?? classUi.batchState.diagnostic?.retryCount ?? null;
+            const retryExhausted = Boolean(err?.retryExhausted);
+            const attemptHistory = Array.isArray(err?.attemptHistory)
+              ? err.attemptHistory
+              : (Array.isArray(classUi.batchState.diagnostic?.attemptHistory) ? classUi.batchState.diagnostic.attemptHistory : []);
+            const stopReason = err?.stopReason || null;
 
             if (is400InvalidArgument) {
               consecutiveHttp400Count++;
@@ -2112,6 +2355,11 @@ export function renderClassesScreen(state, actions) {
               failureStage,
               consecutiveHttp400Count,
               elapsedMs: resolvedElapsedMs,
+              attemptCount,
+              retryCount,
+              retryExhausted,
+              attemptHistory,
+              stopReason,
               apiModel: err?.apiModel || "gemini-3.8-flash",
               apiEndpoint: err?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent",
               requestBytes: err?.requestBytes ?? classUi.batchState.diagnostic?.requestBytes,
@@ -2121,7 +2369,7 @@ export function renderClassesScreen(state, actions) {
             classUi.batchState.diagnostic.lastFailure = {
               studentId: student.id,
               studentName: student.name,
-              studentIndex: i + 1,
+              studentIndex: studentPosition,
               stage: failureStage,
               lastCompletedStage: classUi.batchState.diagnostic.lastCompletedStage,
               errorCode,
@@ -2133,6 +2381,11 @@ export function renderClassesScreen(state, actions) {
               googleFields,
               failureStage,
               consecutiveHttp400Count,
+              attemptCount,
+              retryCount,
+              retryExhausted,
+              attemptHistory,
+              stopReason,
               apiModel: err?.apiModel || "gemini-3.8-flash",
               apiEndpoint: err?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent",
               requestBytes: err?.requestBytes ?? classUi.batchState.diagnostic?.requestBytes,
@@ -2169,13 +2422,18 @@ export function renderClassesScreen(state, actions) {
               return;
             }
 
-            if (consecutiveHttp400Count >= 3 || httpStatus === 429 || consecutiveServerErrorCount >= 3) {
+            const isTransientRetryExhausted = isRetryableGeminiHttpStatus(httpStatus) &&
+              (retryExhausted || (retryCount ?? 0) >= 3 || httpStatus === 503);
+
+            if (isTransientRetryExhausted || consecutiveHttp400Count >= 3 || httpStatus === 429 || consecutiveServerErrorCount >= 3) {
               wasBatchHalted = true;
               const haltReason = httpStatus === 429
                 ? "Batch dihentikan: batas layanan AI tercapai (HTTP 429). Tunggu sebelum melanjutkan."
-                : consecutiveServerErrorCount >= 3
-                  ? "Batch dihentikan: layanan AI gagal merespons tiga permintaan berturut-turut. Coba lanjutkan nanti."
-                  : `Batch dihentikan: permintaan AI ditolak berulang (${consecutiveHttp400Count} kegagalan HTTP 400 berturut-turut).`;
+                : isTransientRetryExhausted
+                  ? `Batch dijeda: layanan AI tetap tidak tersedia setelah ${retryCount || 3} percobaan ulang (HTTP ${httpStatus}). Lanjutkan saat layanan kembali normal.`
+                  : consecutiveServerErrorCount >= 3
+                    ? "Batch dihentikan: layanan AI gagal merespons tiga permintaan berturut-turut. Coba lanjutkan nanti."
+                    : `Batch dihentikan: permintaan AI ditolak berulang (${consecutiveHttp400Count} kegagalan HTTP 400 berturut-turut).`;
               const remainingStudents = targetStudents.slice(i + 1);
               for (const rem of remainingStudents) {
                 if (!classUi.batchState.studentStatuses[rem.id] || classUi.batchState.studentStatuses[rem.id] === "Belum diproses") {
@@ -2188,6 +2446,7 @@ export function renderClassesScreen(state, actions) {
                 stage: BATCH_STAGES.BATCH_HALTED,
                 errorCode,
                 errorMessage: haltReason,
+                stopReason: stopReason || haltReason,
                 consecutiveHttp400Count
               });
 
@@ -2235,6 +2494,9 @@ export function renderClassesScreen(state, actions) {
         classUi.batchState.statusSummary = `Terjadi kendala pada proses batch: ${outerErr?.message || "Gagal memproses batch"}`;
       } finally {
         clearBatchTimer();
+        if (activeBatchControllers.get(classRoom.id) === batchAbortController) {
+          activeBatchControllers.delete(classRoom.id);
+        }
         classUi.batchState.isBatchGenerating = false;
         syncBatchStateCounts();
         render();
@@ -3809,22 +4071,54 @@ export function renderClassesScreen(state, actions) {
       let singleLastStage = BATCH_STAGES.CONTEXT_READY;
       let singleFailureStage = BATCH_STAGES.CONTEXT_READY;
       let singleMeta = {};
+      let singleRetryTimer = null;
+
+      function clearSingleRetryTimer() {
+        if (singleRetryTimer) {
+          clearInterval(singleRetryTimer);
+          singleRetryTimer = null;
+        }
+      }
 
       try {
         const draft = await generateStudentReportWithAI({
           apiKey: currentApiKey,
           reportContext,
+          retryOptions: actions?.aiRetryOptions,
           onDiagnosticStage: (stageName, meta = {}) => {
             singleLastStage = singleFailureStage;
             singleFailureStage = stageName;
             singleMeta = { ...singleMeta, ...meta };
             if (stageName === "API_REQUEST_START") {
+              clearSingleRetryTimer();
               singleReqStartedAt = new Date().toISOString();
+              if (meta?.attempt > 1) {
+                aiHelperText.textContent = `✨ Mencoba ulang menyusun laporan AI (percobaan ${meta.attempt} dari ${meta.maxAttempts || 4})...`;
+                aiHelperText.className = "text-primary text-xs mt-2 font-medium";
+              } else {
+                aiHelperText.textContent = "✨ AI sedang menyusun draf narasi laporan...";
+                aiHelperText.className = "text-primary text-xs mt-2 font-medium";
+              }
+            } else if (stageName === "API_RETRY_WAITING") {
+              clearSingleRetryTimer();
+              const targetEndMs = new Date(meta?.retryStartedAt || Date.now()).getTime() + (meta?.waitMs || 0);
+              const reasonText = meta?.reasonText || getRetryReasonText(meta?.httpStatus);
+              const retryAttempt = meta?.retryAttempt || 1;
+              const maxRetries = meta?.maxRetries || 3;
+              const updateRetryHelper = () => {
+                const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
+                aiHelperText.textContent = `⏳ ${reasonText} Percobaan ulang ${retryAttempt} dari ${maxRetries} dalam ${remainingSec} detik.`;
+                aiHelperText.className = "text-amber-700 dark:text-amber-300 text-xs mt-2 font-medium";
+              };
+              updateRetryHelper();
+              singleRetryTimer = setInterval(updateRetryHelper, 1000);
             } else if (stageName === "API_RESPONSE_RECEIVED") {
+              clearSingleRetryTimer();
               singleResponseReceivedAt = new Date().toISOString();
             }
           }
         });
+        clearSingleRetryTimer();
         reportAiDraft = draft;
         activeReportContext = reportContext;
 
@@ -3874,6 +4168,7 @@ export function renderClassesScreen(state, actions) {
           });
         }
       } catch (err) {
+        clearSingleRetryTimer();
         console.error("[AI REPORT GENERATION ERROR]", err);
         singleAiDiag = buildAiDiagnosticSnapshot({
           feature: "Laporan Individual AI",
@@ -3888,7 +4183,7 @@ export function renderClassesScreen(state, actions) {
           error: err,
           requestStartedAt: singleReqStartedAt,
           responseReceivedAt: singleResponseReceivedAt,
-          elapsedMs: err?.elapsedMs ?? singleMeta.elapsedMs ?? null,
+          elapsedMs: err?.totalElapsedMs ?? err?.elapsedMs ?? singleMeta.elapsedMs ?? null,
           requestBytes: singleMeta.requestBytes ?? null,
           requestChars: singleMeta.requestChars ?? null
         });
@@ -3915,6 +4210,7 @@ export function renderClassesScreen(state, actions) {
           });
         }
       } finally {
+        clearSingleRetryTimer();
         isAiDraftLoading = false;
         aiReportBtn.textContent = "✨ Buat Laporan AI";
         updateSummaryAndPreview();
@@ -5412,6 +5708,14 @@ export function renderClassesScreen(state, actions) {
           let rubricLastStage = BATCH_STAGES.CONTEXT_READY;
           let rubricFailureStage = BATCH_STAGES.CONTEXT_READY;
           let rubricMeta = {};
+          let rubricRetryTimer = null;
+
+          function clearRubricRetryTimer() {
+            if (rubricRetryTimer) {
+              clearInterval(rubricRetryTimer);
+              rubricRetryTimer = null;
+            }
+          }
 
           try {
             const result = await generateRubricWithAI({
@@ -5423,17 +5727,38 @@ export function renderClassesScreen(state, actions) {
               assessmentType,
               question,
               rubricScale,
+              retryOptions: actions?.aiRetryOptions,
               onDiagnosticStage: (stageName, meta = {}) => {
                 rubricLastStage = rubricFailureStage;
                 rubricFailureStage = stageName;
                 rubricMeta = { ...rubricMeta, ...meta };
                 if (stageName === "API_REQUEST_START") {
+                  clearRubricRetryTimer();
                   rubricReqStartedAt = new Date().toISOString();
+                  if (meta?.attempt > 1) {
+                    aiStatus.textContent = `Mencoba ulang membuat rubrik untuk Pertanyaan ${itemIdx + 1} (percobaan ${meta.attempt} dari ${meta.maxAttempts || 4})...`;
+                  } else {
+                    aiStatus.textContent = `AI sedang membuat rubrik untuk Pertanyaan ${itemIdx + 1}...`;
+                  }
+                } else if (stageName === "API_RETRY_WAITING") {
+                  clearRubricRetryTimer();
+                  const targetEndMs = new Date(meta?.retryStartedAt || Date.now()).getTime() + (meta?.waitMs || 0);
+                  const reasonText = meta?.reasonText || getRetryReasonText(meta?.httpStatus);
+                  const retryAttempt = meta?.retryAttempt || 1;
+                  const maxRetries = meta?.maxRetries || 3;
+                  const updateRubricRetryText = () => {
+                    const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
+                    aiStatus.textContent = `${reasonText} Percobaan ulang ${retryAttempt} dari ${maxRetries} dalam ${remainingSec} detik.`;
+                  };
+                  updateRubricRetryText();
+                  rubricRetryTimer = setInterval(updateRubricRetryText, 1000);
                 } else if (stageName === "API_RESPONSE_RECEIVED") {
+                  clearRubricRetryTimer();
                   rubricResponseReceivedAt = new Date().toISOString();
                 }
               }
             });
+            clearRubricRetryTimer();
 
             if (result && Array.isArray(result.rubricLevels)) {
               item.rubricLevels = result.rubricLevels.map((level) => ({
@@ -5445,6 +5770,7 @@ export function renderClassesScreen(state, actions) {
               renderItems();
             }
           } catch (err) {
+            clearRubricRetryTimer();
             console.error("[AI RUBRIC GENERATION ERROR]", err);
             rubricAiDiag = buildAiDiagnosticSnapshot({
               feature: "Pembuatan Rubrik AI",
@@ -5454,7 +5780,7 @@ export function renderClassesScreen(state, actions) {
               error: err,
               requestStartedAt: rubricReqStartedAt,
               responseReceivedAt: rubricResponseReceivedAt,
-              elapsedMs: err?.elapsedMs ?? rubricMeta.elapsedMs ?? null,
+              elapsedMs: err?.totalElapsedMs ?? err?.elapsedMs ?? rubricMeta.elapsedMs ?? null,
               requestBytes: rubricMeta.requestBytes ?? null,
               requestChars: rubricMeta.requestChars ?? null
             });
@@ -5485,6 +5811,7 @@ export function renderClassesScreen(state, actions) {
               });
             }
           } finally {
+            clearRubricRetryTimer();
             aiBusy = false;
             aiBtn.classList.remove("is-ai-loading");
             aiBtn.textContent = "✨ Generate Rubrik AI";

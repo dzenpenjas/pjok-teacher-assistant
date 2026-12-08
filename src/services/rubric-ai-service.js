@@ -1,7 +1,6 @@
 import {
-  createGeminiHttpError,
+  executeGeminiWithRetry,
   createGeminiMissingApiKeyError,
-  createGeminiTransportError,
   createGeminiInvalidResponseError
 } from "./ai-diagnostic-service.js";
 
@@ -18,7 +17,9 @@ export async function generateRubricWithAI({
   assessmentType,
   question,
   rubricScale,
-  onDiagnosticStage
+  onDiagnosticStage,
+  signal,
+  retryOptions
 }) {
   if (!apiKey || !apiKey.trim()) {
     throw createGeminiMissingApiKeyError({
@@ -111,11 +112,6 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
     }
   };
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => {
-    controller.abort();
-  }, 60000);
-
   const serializedBody = JSON.stringify(requestBody);
   const requestByteLength = typeof TextEncoder !== "undefined"
     ? new TextEncoder().encode(serializedBody).length
@@ -123,78 +119,28 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
   const requestCharLength = serializedBody.length;
   const apiModel = API_MODEL;
   const apiEndpoint = API_ENDPOINT;
-  const reqStartedAt = Date.now();
 
-  if (typeof onDiagnosticStage === "function") {
-    onDiagnosticStage("API_REQUEST_START", {
-      requestBytes: requestByteLength,
-      requestChars: requestCharLength,
-      apiModel,
-      apiEndpoint
-    });
-    onDiagnosticStage("API_WAITING", {
-      requestBytes: requestByteLength,
-      requestChars: requestCharLength,
-      apiModel,
-      apiEndpoint
-    });
-  }
-
-  let response;
-  let responseText;
-  try {
-    response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey.trim()
-      },
-      body: serializedBody,
-      signal: controller.signal
-    });
-    responseText = await response.text();
-  } catch (err) {
-    const elapsedMs = Date.now() - reqStartedAt;
-    const isAborted = controller.signal.aborted || err?.name === "AbortError" || err?.name === "TimeoutError";
-    throw createGeminiTransportError({
-      aborted: isAborted,
-      feature: "Pembuatan Rubrik AI",
-      apiModel,
-      apiEndpoint,
-      requestBytes: requestByteLength,
-      requestChars: requestCharLength,
-      elapsedMs
-    });
-  } finally {
-    clearTimeout(timeoutId);
-  }
-
-  const elapsedMs = Date.now() - reqStartedAt;
-
-  if (typeof onDiagnosticStage === "function") {
-    onDiagnosticStage("API_RESPONSE_RECEIVED", {
-      httpStatus: response.status,
-      elapsedMs,
-      apiModel,
-      apiEndpoint,
-      requestBytes: requestByteLength,
-      requestChars: requestCharLength
-    });
-  }
-
-  if (!response.ok) {
-    throw createGeminiHttpError({
-      httpStatus: response.status,
-      responseText,
-      apiModel,
-      apiEndpoint,
-      requestBytes: requestByteLength,
-      requestChars: requestCharLength,
-      apiKey,
-      feature: "Pembuatan Rubrik AI",
-      elapsedMs
-    });
-  }
+  const {
+    response,
+    responseText,
+    elapsedMs,
+    totalElapsedMs,
+    attemptCount,
+    retryCount,
+    attemptHistory
+  } = await executeGeminiWithRetry({
+    endpoint,
+    apiKey,
+    serializedBody,
+    requestBytes: requestByteLength,
+    requestChars: requestCharLength,
+    apiModel,
+    apiEndpoint,
+    feature: "Pembuatan Rubrik AI",
+    onDiagnosticStage,
+    signal,
+    retryOptions
+  });
 
   if (typeof onDiagnosticStage === "function") {
     onDiagnosticStage("RESPONSE_PARSING");
@@ -207,7 +153,11 @@ KEMBALIKAN HANYA JSON MURNI DENGAN FORMAT BERIKUT (tanpa markdown atau teks lain
     apiEndpoint,
     requestBytes: requestByteLength,
     requestChars: requestCharLength,
-    elapsedMs
+    elapsedMs,
+    totalElapsedMs,
+    attemptCount,
+    retryCount,
+    attemptHistory
   });
 
   let data;

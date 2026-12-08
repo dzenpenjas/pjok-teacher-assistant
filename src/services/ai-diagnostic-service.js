@@ -4,6 +4,11 @@
  * and anonymized human-readable diagnostic text formatting.
  */
 
+export const RETRYABLE_HTTP_STATUSES = [502, 503, 504];
+export const DEFAULT_RETRY_BACKOFF_MS = [2000, 4000, 8000];
+export const DEFAULT_RETRY_JITTER_MS = 250;
+export const PER_ATTEMPT_TIMEOUT_MS = 60000;
+
 export const BATCH_STAGES = {
   BATCH_STARTED: "BATCH_STARTED",
   STUDENT_SELECTED: "STUDENT_SELECTED",
@@ -11,6 +16,7 @@ export const BATCH_STAGES = {
   CONTEXT_READY: "CONTEXT_READY",
   API_REQUEST_START: "API_REQUEST_START",
   API_WAITING: "API_WAITING",
+  API_RETRY_WAITING: "API_RETRY_WAITING",
   API_RESPONSE_RECEIVED: "API_RESPONSE_RECEIVED",
   RESPONSE_PARSING: "RESPONSE_PARSING",
   REPORT_SAVING: "REPORT_SAVING",
@@ -29,6 +35,8 @@ export function getDiagnosticStageLabel(stage) {
       return "Menyiapkan data siswa...";
     case BATCH_STAGES.API_WAITING:
       return "Menunggu respons AI...";
+    case BATCH_STAGES.API_RETRY_WAITING:
+      return "Menunggu percobaan ulang AI...";
     case BATCH_STAGES.RESPONSE_PARSING:
       return "Memproses hasil AI...";
     case BATCH_STAGES.REPORT_SAVING:
@@ -54,6 +62,32 @@ export function getDiagnosticStageLabel(stage) {
     default:
       return stage || "";
   }
+}
+
+export function isRetryableGeminiHttpStatus(httpStatus) {
+  return RETRYABLE_HTTP_STATUSES.includes(Number(httpStatus));
+}
+
+export function getRetryReasonText(httpStatus) {
+  const status = Number(httpStatus);
+  if (status === 503) return "Layanan AI sedang tidak tersedia.";
+  if (status === 502) return "Koneksi ke server AI bermasalah sementara.";
+  if (status === 504) return "Gateway layanan AI lambat merespons.";
+  return "Gangguan sementara pada layanan AI.";
+}
+
+export function calculateRetryDelayMs(retryIndex, options = {}) {
+  const backoffList = Array.isArray(options.backoffMs) && options.backoffMs.length
+    ? options.backoffMs
+    : DEFAULT_RETRY_BACKOFF_MS;
+  const clampedIdx = Math.max(0, Math.min(Number(retryIndex) || 0, backoffList.length - 1));
+  const baseMs = Math.max(0, Number(backoffList[clampedIdx] ?? 0));
+  const maxJitter = Number.isFinite(Number(options.maxJitterMs))
+    ? Math.max(0, Number(options.maxJitterMs))
+    : DEFAULT_RETRY_JITTER_MS;
+  const randomFn = typeof options.random === "function" ? options.random : Math.random;
+  const jitterMs = maxJitter > 0 ? Math.round(randomFn() * maxJitter) : 0;
+  return baseMs + jitterMs;
 }
 
 /**
@@ -97,6 +131,10 @@ export function getFriendlyErrorMessage(errorCode, originalError, httpStatus, go
   }
 
   switch (errorCode) {
+    case "BATCH_CANCELLED":
+      return "Proses batch dibatalkan oleh pengguna.";
+    case "CONTEXT_BUILD_ERROR":
+      return "Gagal menyusun konteks data siswa.";
     case "AI_REQUEST_TIMEOUT":
       return "Permintaan AI terlalu lama (Timeout).";
     case "INVALID_AI_RESPONSE":
@@ -365,6 +403,383 @@ export function createGeminiTransportError({
   return error;
 }
 
+export function createBatchCancelledError({
+  feature = "AI",
+  apiModel = "gemini-3.8-flash",
+  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+  requestBytes = null,
+  requestChars = null,
+  attemptCount = 0,
+  retryCount = 0,
+  attemptHistory = [],
+  elapsedMs = null
+} = {}) {
+  const error = new Error("Proses batch dibatalkan oleh pengguna.");
+  error.code = "BATCH_CANCELLED";
+  error.isCancelled = true;
+  error.feature = feature;
+  error.apiModel = apiModel;
+  error.apiEndpoint = apiEndpoint;
+  error.requestBytes = requestBytes;
+  error.requestChars = requestChars;
+  error.attemptCount = attemptCount;
+  error.retryCount = retryCount;
+  error.attemptHistory = attemptHistory;
+  error.elapsedMs = elapsedMs;
+  error.totalElapsedMs = elapsedMs;
+  error.stopReason = "Batch dibatalkan oleh pengguna";
+  return error;
+}
+
+function waitWithAbortSignal(delayMs, signal, onCancel) {
+  if (signal?.aborted) {
+    return Promise.reject(onCancel());
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timerId);
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      reject(onCancel());
+    };
+    const timerId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve();
+    }, delayMs);
+
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+/**
+ * Shared sequential retry runner for Gemini REST calls.
+ * Retries strictly for HTTP 502, 503, and 504 up to 3 times with exponential backoff (2s, 4s, 8s + small jitter).
+ * Maintains a fresh 60s per-attempt timeout and immediately aborts retries when external signal cancels.
+ */
+export async function executeGeminiWithRetry({
+  endpoint,
+  apiKey,
+  serializedBody,
+  requestBytes = null,
+  requestChars = null,
+  apiModel = "gemini-3.8-flash",
+  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+  feature = "AI",
+  redactStrings = [],
+  onDiagnosticStage,
+  signal,
+  retryOptions = {}
+}) {
+  const backoffMs = Array.isArray(retryOptions?.backoffMs) && retryOptions.backoffMs.length
+    ? retryOptions.backoffMs
+    : DEFAULT_RETRY_BACKOFF_MS;
+  const maxRetries = Number.isInteger(retryOptions?.maxRetries)
+    ? Math.max(0, retryOptions.maxRetries)
+    : Math.min(3, backoffMs.length);
+  const timeoutMs = Number(retryOptions?.timeoutMs) > 0
+    ? Number(retryOptions.timeoutMs)
+    : PER_ATTEMPT_TIMEOUT_MS;
+
+  const attemptHistory = [];
+  const overallStartedAt = Date.now();
+
+  if (signal?.aborted) {
+    throw createBatchCancelledError({
+      feature,
+      apiModel,
+      apiEndpoint,
+      requestBytes,
+      requestChars,
+      attemptCount: 0,
+      retryCount: 0,
+      attemptHistory: [],
+      elapsedMs: 0
+    });
+  }
+
+  for (let attemptIdx = 0; attemptIdx <= maxRetries; attemptIdx++) {
+    const attemptNumber = attemptIdx + 1;
+
+    if (signal?.aborted) {
+      throw createBatchCancelledError({
+        feature,
+        apiModel,
+        apiEndpoint,
+        requestBytes,
+        requestChars,
+        attemptCount: attemptIdx,
+        retryCount: Math.max(0, attemptIdx - 1),
+        attemptHistory: [...attemptHistory],
+        elapsedMs: Date.now() - overallStartedAt
+      });
+    }
+
+    if (typeof onDiagnosticStage === "function") {
+      onDiagnosticStage("API_REQUEST_START", {
+        attempt: attemptNumber,
+        maxAttempts: maxRetries + 1,
+        retryAttempt: attemptIdx,
+        maxRetries,
+        attemptHistory: [...attemptHistory],
+        requestBytes,
+        requestChars,
+        apiModel,
+        apiEndpoint
+      });
+      onDiagnosticStage("API_WAITING", {
+        attempt: attemptNumber,
+        maxAttempts: maxRetries + 1,
+        retryAttempt: attemptIdx,
+        maxRetries,
+        attemptHistory: [...attemptHistory],
+        requestBytes,
+        requestChars,
+        apiModel,
+        apiEndpoint
+      });
+    }
+
+    const attemptController = new AbortController();
+    let abortReason = null;
+    const onExternalAbort = () => {
+      abortReason = "cancelled";
+      attemptController.abort();
+    };
+    if (signal && typeof signal.addEventListener === "function") {
+      if (signal.aborted) {
+        onExternalAbort();
+      } else {
+        signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+    const timeoutId = setTimeout(() => {
+      if (!abortReason) abortReason = "timeout";
+      attemptController.abort();
+    }, timeoutMs);
+
+    const attemptStartedAt = Date.now();
+    let response;
+    let responseText;
+
+    try {
+      response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey.trim()
+        },
+        body: serializedBody,
+        signal: attemptController.signal
+      });
+      responseText = await response.text();
+    } catch (networkErr) {
+      const attemptDurationMs = Date.now() - attemptStartedAt;
+
+      if (signal?.aborted || abortReason === "cancelled") {
+        attemptHistory.push({
+          attempt: attemptNumber,
+          httpStatus: null,
+          errorCode: "BATCH_CANCELLED",
+          googleStatus: null,
+          durationMs: attemptDurationMs,
+          retryWaitMs: null
+        });
+        throw createBatchCancelledError({
+          feature,
+          apiModel,
+          apiEndpoint,
+          requestBytes,
+          requestChars,
+          attemptCount: attemptNumber,
+          retryCount: attemptIdx,
+          attemptHistory: [...attemptHistory],
+          elapsedMs: Date.now() - overallStartedAt
+        });
+      }
+
+      const isAborted = abortReason === "timeout" ||
+        networkErr?.name === "AbortError" ||
+        networkErr?.name === "TimeoutError" ||
+        attemptController.signal.aborted;
+
+      const transportErr = createGeminiTransportError({
+        aborted: isAborted,
+        feature,
+        apiModel,
+        apiEndpoint,
+        requestBytes,
+        requestChars,
+        elapsedMs: attemptDurationMs
+      });
+
+      attemptHistory.push({
+        attempt: attemptNumber,
+        httpStatus: null,
+        errorCode: transportErr.code,
+        googleStatus: null,
+        durationMs: attemptDurationMs,
+        retryWaitMs: null
+      });
+
+      transportErr.attemptCount = attemptNumber;
+      transportErr.retryCount = attemptIdx;
+      transportErr.retryExhausted = false;
+      transportErr.attemptHistory = [...attemptHistory];
+      transportErr.totalElapsedMs = Date.now() - overallStartedAt;
+      transportErr.stopReason = transportErr.code === "AI_REQUEST_TIMEOUT"
+        ? "Batas waktu permintaan (60 detik) tercapai"
+        : "Kendala koneksi jaringan";
+      throw transportErr;
+    } finally {
+      clearTimeout(timeoutId);
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+
+    const attemptDurationMs = Date.now() - attemptStartedAt;
+
+    if (typeof onDiagnosticStage === "function") {
+      onDiagnosticStage("API_RESPONSE_RECEIVED", {
+        httpStatus: response.status,
+        elapsedMs: attemptDurationMs,
+        attempt: attemptNumber,
+        maxAttempts: maxRetries + 1,
+        retryAttempt: attemptIdx,
+        maxRetries,
+        apiModel,
+        apiEndpoint,
+        requestBytes,
+        requestChars
+      });
+    }
+
+    if (response.ok) {
+      attemptHistory.push({
+        attempt: attemptNumber,
+        httpStatus: response.status,
+        errorCode: null,
+        googleStatus: "OK",
+        durationMs: attemptDurationMs,
+        retryWaitMs: null
+      });
+      return {
+        response,
+        responseText,
+        elapsedMs: attemptDurationMs,
+        totalElapsedMs: Date.now() - overallStartedAt,
+        attemptCount: attemptNumber,
+        retryCount: attemptIdx,
+        attemptHistory: [...attemptHistory]
+      };
+    }
+
+    const httpError = createGeminiHttpError({
+      httpStatus: response.status,
+      responseText,
+      apiModel,
+      apiEndpoint,
+      requestBytes,
+      requestChars,
+      apiKey,
+      feature,
+      elapsedMs: attemptDurationMs,
+      redactStrings
+    });
+
+    const canRetry = isRetryableGeminiHttpStatus(response.status) &&
+      attemptIdx < maxRetries &&
+      !signal?.aborted;
+
+    if (canRetry) {
+      const waitMs = calculateRetryDelayMs(attemptIdx, {
+        backoffMs,
+        maxJitterMs: retryOptions?.maxJitterMs,
+        random: retryOptions?.random
+      });
+      const waitSeconds = Math.max(1, Math.round(waitMs / 1000));
+      const nextRetryAttempt = attemptIdx + 1;
+      const reasonText = getRetryReasonText(response.status);
+
+      attemptHistory.push({
+        attempt: attemptNumber,
+        httpStatus: response.status,
+        errorCode: httpError.code,
+        googleStatus: httpError.googleStatus,
+        durationMs: attemptDurationMs,
+        retryWaitMs: waitMs
+      });
+
+      if (typeof onDiagnosticStage === "function") {
+        onDiagnosticStage("API_RETRY_WAITING", {
+          retryAttempt: nextRetryAttempt,
+          maxRetries,
+          waitMs,
+          waitSeconds,
+          retryStartedAt: new Date().toISOString(),
+          httpStatus: response.status,
+          googleStatus: httpError.googleStatus,
+          reasonText,
+          attemptHistory: [...attemptHistory],
+          apiModel,
+          apiEndpoint,
+          requestBytes,
+          requestChars
+        });
+      }
+
+      await waitWithAbortSignal(waitMs, signal, () =>
+        createBatchCancelledError({
+          feature,
+          apiModel,
+          apiEndpoint,
+          requestBytes,
+          requestChars,
+          attemptCount: attemptNumber,
+          retryCount: attemptIdx,
+          attemptHistory: [...attemptHistory],
+          elapsedMs: Date.now() - overallStartedAt
+        })
+      );
+      continue;
+    }
+
+    attemptHistory.push({
+      attempt: attemptNumber,
+      httpStatus: response.status,
+      errorCode: httpError.code,
+      googleStatus: httpError.googleStatus,
+      durationMs: attemptDurationMs,
+      retryWaitMs: null
+    });
+
+    const retryExhausted = isRetryableGeminiHttpStatus(response.status) && attemptIdx >= maxRetries;
+    const stopReason = signal?.aborted
+      ? "Batch dibatalkan oleh pengguna"
+      : retryExhausted
+        ? `Seluruh ${maxRetries} percobaan ulang gagal (HTTP ${response.status})`
+        : `HTTP ${response.status} (${httpError.code}) tidak dapat di-retry`;
+
+    httpError.attemptCount = attemptNumber;
+    httpError.retryCount = attemptIdx;
+    httpError.retryExhausted = retryExhausted;
+    httpError.attemptHistory = [...attemptHistory];
+    httpError.totalElapsedMs = Date.now() - overallStartedAt;
+    httpError.stopReason = stopReason;
+    throw httpError;
+  }
+}
+
 export function createGeminiInvalidResponseError(
   message,
   {
@@ -374,7 +789,11 @@ export function createGeminiInvalidResponseError(
     apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
     requestBytes = null,
     requestChars = null,
-    elapsedMs = null
+    elapsedMs = null,
+    totalElapsedMs = null,
+    attemptCount = 1,
+    retryCount = 0,
+    attemptHistory = []
   } = {}
 ) {
   const error = new Error(message);
@@ -386,6 +805,11 @@ export function createGeminiInvalidResponseError(
   error.requestBytes = requestBytes;
   error.requestChars = requestChars;
   error.elapsedMs = elapsedMs;
+  error.totalElapsedMs = totalElapsedMs ?? elapsedMs;
+  error.attemptCount = attemptCount;
+  error.retryCount = retryCount;
+  error.attemptHistory = Array.isArray(attemptHistory) ? attemptHistory : [];
+  error.stopReason = "Format respons AI tidak valid (tidak di-retry)";
   error.feature = feature;
   return error;
 }
@@ -423,15 +847,26 @@ export function buildAiDiagnosticSnapshot({
   requestStartedAt = null,
   responseReceivedAt = null,
   elapsedMs = null,
+  totalElapsedMs = null,
   apiModel = "gemini-3.8-flash",
   apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
   requestBytes = null,
-  requestChars = null
+  requestChars = null,
+  attemptCount = null,
+  retryCount = null,
+  retryExhausted = false,
+  attemptHistory = null,
+  stopReason = null
 } = {}) {
   const resolvedStage = failureStage || stage || BATCH_STAGES.ERROR;
   const resolvedElapsed = elapsedMs ?? error?.elapsedMs ?? (requestStartedAt
     ? Math.max(0, Date.now() - new Date(requestStartedAt).getTime())
     : null);
+  const resolvedHistory = Array.isArray(attemptHistory)
+    ? attemptHistory
+    : (Array.isArray(error?.attemptHistory) ? error.attemptHistory : []);
+  const resolvedAttemptCount = attemptCount ?? error?.attemptCount ?? (resolvedHistory.length || null);
+  const resolvedRetryCount = retryCount ?? error?.retryCount ?? (resolvedAttemptCount != null ? Math.max(0, resolvedAttemptCount - 1) : null);
 
   return {
     feature,
@@ -450,6 +885,12 @@ export function buildAiDiagnosticSnapshot({
     requestStartedAt,
     responseReceivedAt,
     elapsedMs: resolvedElapsed,
+    totalElapsedMs: totalElapsedMs ?? error?.totalElapsedMs ?? resolvedElapsed,
+    attemptCount: resolvedAttemptCount,
+    retryCount: resolvedRetryCount,
+    retryExhausted: Boolean(retryExhausted || error?.retryExhausted),
+    attemptHistory: resolvedHistory,
+    stopReason: stopReason || error?.stopReason || null,
     httpStatus: error?.httpStatus ?? error?.status ?? null,
     googleStatus: error?.googleStatus || null,
     googleMessage: error?.googleMessage || null,
@@ -458,6 +899,21 @@ export function buildAiDiagnosticSnapshot({
     errorCode: error?.code || (error?.isApiKeyError ? "AUTH_ERROR" : "AI_REQUEST_ERROR"),
     errorMessage: error?.message || "Kendala tidak dikenal."
   };
+}
+
+function formatAttemptHistoryText(attemptHistory) {
+  if (!Array.isArray(attemptHistory) || attemptHistory.length === 0) {
+    return "-";
+  }
+  return attemptHistory.map((item, idx) => {
+    const attemptNo = item?.attempt ?? (idx + 1);
+    const statusPart = item?.httpStatus != null
+      ? `HTTP ${item.httpStatus}`
+      : (item?.errorCode || "ERR");
+    const durPart = item?.durationMs != null ? `${item.durationMs}ms` : "-";
+    const waitPart = item?.retryWaitMs != null ? `, tunggu ${Math.round(item.retryWaitMs / 1000)}s` : "";
+    return `#${attemptNo} ${statusPart} (${durPart}${waitPart})`;
+  }).join(" | ");
 }
 
 /**
@@ -510,6 +966,18 @@ export function formatAiDiagnosticText(diag) {
     ? diag.consecutiveHttp400Count
     : (diag.lastFailure?.consecutiveHttp400Count != null ? diag.lastFailure.consecutiveHttp400Count : 0);
 
+  const attemptHistory = (Array.isArray(diag.attemptHistory) && diag.attemptHistory.length)
+    ? diag.attemptHistory
+    : (Array.isArray(diag.lastFailure?.attemptHistory) ? diag.lastFailure.attemptHistory : []);
+  const attemptCount = diag.attemptCount ?? diag.lastFailure?.attemptCount ?? (attemptHistory.length || null);
+  const retryCount = diag.retryCount ?? diag.lastFailure?.retryCount ?? (attemptCount != null ? Math.max(0, attemptCount - 1) : null);
+  const attemptSummary = attemptCount != null
+    ? `${attemptCount} (${retryCount || 0} percobaan ulang)`
+    : "-";
+  const historyText = formatAttemptHistoryText(attemptHistory);
+  const rawStopReason = diag.stopReason || diag.lastFailure?.stopReason || "";
+  const stopReasonText = rawStopReason ? sanitizeDiagnosticErrorMessage(rawStopReason) : "-";
+
   const lines = [
     "AI REPORT DIAGNOSTIC",
     `Fitur AI: ${feature}`,
@@ -523,6 +991,9 @@ export function formatAiDiagnosticText(diag) {
     `Endpoint API: ${apiEndpoint}`,
     `Ukuran Request: ${requestBytes}`,
     `Durasi Permintaan: ${elapsed}`,
+    `Jumlah Percobaan: ${attemptSummary}`,
+    `Riwayat Status HTTP & Durasi: ${historyText}`,
+    `Alasan Penghentian: ${stopReasonText}`,
     `Waktu Mulai Request: ${diag.requestStartedAt ? new Date(diag.requestStartedAt).toLocaleTimeString() : "-"}`,
     `Data: ${diag.assessmentCount || 0} asesmen, ${diag.growthCount || 0} pertumbuhan, ${diag.observationCount || 0} observasi`,
     `HTTP Status: ${httpStatus}`,
@@ -556,6 +1027,13 @@ export function formatAiDiagnosticText(diag) {
       lf.googleMessage
     );
     const sanitizedLfError = sanitizeDiagnosticErrorMessage(lf.errorMessage);
+    const lfHistory = Array.isArray(lf.attemptHistory) ? lf.attemptHistory : [];
+    const lfAttemptCount = lf.attemptCount ?? (lfHistory.length || null);
+    const lfRetryCount = lf.retryCount ?? (lfAttemptCount != null ? Math.max(0, lfAttemptCount - 1) : null);
+    const lfAttemptSummary = lfAttemptCount != null
+      ? `${lfAttemptCount} (${lfRetryCount || 0} percobaan ulang)`
+      : "-";
+    const lfStopReason = lf.stopReason ? sanitizeDiagnosticErrorMessage(lf.stopReason) : "-";
 
     lines.push(
       "",
@@ -574,6 +1052,9 @@ export function formatAiDiagnosticText(diag) {
       `Google Error Fields: ${(lf.googleFields || []).join(", ") || "-"}`,
       `Kegagalan HTTP 400 Berturut-turut: ${lf.consecutiveHttp400Count != null ? lf.consecutiveHttp400Count : consecutiveCount}`,
       `Durasi Permintaan: ${lfElapsed}`,
+      `Jumlah Percobaan: ${lfAttemptSummary}`,
+      `Riwayat Status HTTP & Durasi: ${formatAttemptHistoryText(lfHistory)}`,
+      `Alasan Penghentian: ${lfStopReason}`,
       `Kode Error: ${lf.errorCode || "-"}`,
       `Kategori Kegagalan: ${lfFriendlyError}`,
       `Deskripsi Error: ${lfFriendlyError}`,

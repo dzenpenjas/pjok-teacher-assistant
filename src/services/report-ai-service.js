@@ -3,9 +3,8 @@
  * strictly interprets data from ReportContext without inventing facts.
  */
 import {
-  createGeminiHttpError,
+  executeGeminiWithRetry,
   createGeminiMissingApiKeyError,
-  createGeminiTransportError,
   createGeminiInvalidResponseError
 } from "./ai-diagnostic-service.js";
 
@@ -20,7 +19,13 @@ function collectReportRedactStrings(reportContext) {
     .filter((v) => typeof v === "string" && v.trim().length >= 3);
 }
 
-export async function generateStudentReportWithAI({ apiKey, reportContext, onDiagnosticStage }) {
+export async function generateStudentReportWithAI({
+  apiKey,
+  reportContext,
+  onDiagnosticStage,
+  signal,
+  retryOptions
+}) {
   if (!apiKey || !apiKey.trim()) {
     throw createGeminiMissingApiKeyError({
       feature: "Laporan AI",
@@ -203,11 +208,6 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
 
   const endpoint = GEMINI_ENDPOINT;
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => {
-    controller.abort();
-  }, 60000);
-
   const serializedBody = JSON.stringify(requestBody);
   const requestByteLength = typeof TextEncoder !== "undefined"
     ? new TextEncoder().encode(serializedBody).length
@@ -215,79 +215,30 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
   const requestCharLength = serializedBody.length;
   const apiModel = API_MODEL;
   const apiEndpoint = API_ENDPOINT;
-  const reqStartedAt = Date.now();
   const redactStrings = collectReportRedactStrings(reportContext);
 
-  if (typeof onDiagnosticStage === "function") {
-    onDiagnosticStage("API_REQUEST_START", {
-      requestBytes: requestByteLength,
-      requestChars: requestCharLength,
-      apiModel,
-      apiEndpoint
-    });
-    onDiagnosticStage("API_WAITING", {
-      requestBytes: requestByteLength,
-      requestChars: requestCharLength,
-      apiModel,
-      apiEndpoint
-    });
-  }
-
-  let response;
-  let responseText;
-  try {
-    response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey.trim()
-      },
-      body: serializedBody,
-      signal: controller.signal
-    });
-    responseText = await response.text();
-  } catch (networkErr) {
-    const elapsedMs = Date.now() - reqStartedAt;
-    throw createGeminiTransportError({
-      aborted: networkErr?.name === "AbortError" || controller.signal.aborted,
-      feature: "Laporan AI",
-      apiModel,
-      apiEndpoint,
-      requestBytes: requestByteLength,
-      requestChars: requestCharLength,
-      elapsedMs
-    });
-  } finally {
-    clearTimeout(timeoutId);
-  }
-
-  const elapsedMs = Date.now() - reqStartedAt;
-
-  if (typeof onDiagnosticStage === "function") {
-    onDiagnosticStage("API_RESPONSE_RECEIVED", {
-      httpStatus: response.status,
-      elapsedMs,
-      apiModel,
-      apiEndpoint,
-      requestBytes: requestByteLength,
-      requestChars: requestCharLength
-    });
-  }
-
-  if (!response.ok) {
-    throw createGeminiHttpError({
-      httpStatus: response.status,
-      responseText,
-      apiModel,
-      apiEndpoint,
-      requestBytes: requestByteLength,
-      requestChars: requestCharLength,
-      apiKey,
-      feature: "Laporan AI",
-      elapsedMs,
-      redactStrings
-    });
-  }
+  const {
+    response,
+    responseText,
+    elapsedMs,
+    totalElapsedMs,
+    attemptCount,
+    retryCount,
+    attemptHistory
+  } = await executeGeminiWithRetry({
+    endpoint,
+    apiKey,
+    serializedBody,
+    requestBytes: requestByteLength,
+    requestChars: requestCharLength,
+    apiModel,
+    apiEndpoint,
+    feature: "Laporan AI",
+    redactStrings,
+    onDiagnosticStage,
+    signal,
+    retryOptions
+  });
 
   if (typeof onDiagnosticStage === "function") {
     onDiagnosticStage("RESPONSE_PARSING");
@@ -301,7 +252,11 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
       apiEndpoint,
       requestBytes: requestByteLength,
       requestChars: requestCharLength,
-      elapsedMs
+      elapsedMs,
+      totalElapsedMs,
+      attemptCount,
+      retryCount,
+      attemptHistory
     });
   }
 

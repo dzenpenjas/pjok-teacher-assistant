@@ -1695,6 +1695,11 @@ function createGlobalAiBanner(batchState, actions) {
   banner.className = "global-ai-banner";
 
   const isRunning = Boolean(batchState.isBatchGenerating);
+  const isPausedOrHalted = Boolean(
+    !isRunning &&
+    batchState.statusSummary &&
+    /(dijeda|dihentikan|dibatalkan)/i.test(batchState.statusSummary)
+  );
 
   // Top Row (Title / Status & Action Button)
   const topRow = document.createElement("div");
@@ -1709,6 +1714,8 @@ function createGlobalAiBanner(batchState, actions) {
 
   if (isRunning) {
     titleGroup.append(document.createTextNode("✨ AI sedang membuat laporan "), classSpan);
+  } else if (isPausedOrHalted) {
+    titleGroup.append(document.createTextNode("⚠️ Laporan AI dijeda "), classSpan);
   } else {
     titleGroup.append(document.createTextNode("✓ Laporan AI selesai "), classSpan);
   }
@@ -1753,14 +1760,24 @@ function createGlobalAiBanner(batchState, actions) {
   metaRow.className = "global-ai-banner-meta";
 
   if (isRunning) {
-    const stageLabel = getDiagnosticStageLabel(batchState.diagnostic?.stage);
+    const diag = batchState.diagnostic;
     const activeStudentSpan = document.createElement("span");
-    activeStudentSpan.textContent = `Sedang diproses: ${batchState.currentStudentName || "-"} (${stageLabel}) • ${ (batchState.successCount || 0) + (batchState.failedCount || 0) + (batchState.skippedCount || 0) } / ${totalStudents} selesai`;
-    
+    if (diag?.stage === BATCH_STAGES.API_RETRY_WAITING) {
+      const retryAttempt = diag.retryAttempt || 1;
+      const maxRetries = diag.maxRetries || 3;
+      const reasonText = diag.retryReasonText || "Layanan AI sedang tidak tersedia.";
+      activeStudentSpan.textContent = `Siswa ${batchState.currentStudentIndex || 0} dari ${totalStudents} (${batchState.currentStudentName || "-"}) • ${reasonText} Percobaan ulang ${retryAttempt} dari ${maxRetries}`;
+    } else {
+      const stageLabel = getDiagnosticStageLabel(diag?.stage);
+      activeStudentSpan.textContent = `Siswa ${batchState.currentStudentIndex || 0} dari ${totalStudents}: ${batchState.currentStudentName || "-"} (${stageLabel}) • ${completedCount} / ${totalStudents} selesai`;
+    }
     metaRow.append(activeStudentSpan);
   } else {
     const statsSpan = document.createElement("span");
-    statsSpan.textContent = `${batchState.successCount || 0} berhasil • ${batchState.failedCount || 0} gagal • ${batchState.skippedCount || 0} dilewati`;
+    const unprocessed = batchState.unprocessedCount || 0;
+    statsSpan.textContent = unprocessed > 0
+      ? `${batchState.successCount || 0} berhasil • ${batchState.failedCount || 0} gagal • ${batchState.skippedCount || 0} dilewati • ${unprocessed} belum diproses`
+      : `${batchState.successCount || 0} berhasil • ${batchState.failedCount || 0} gagal • ${batchState.skippedCount || 0} dilewati`;
     metaRow.append(statsSpan);
   }
 
