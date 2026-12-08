@@ -19,6 +19,7 @@ import { exportReportScoresToExcel } from "../services/report-score-xlsx-adapter
 import { getGeminiApiKey } from "../services/gemini-api-key-storage.js";
 import {
   showToast,
+  showInfoModal,
   showConfirmModal,
   registerDirtyGuard,
   unregisterDirtyGuard,
@@ -29,6 +30,8 @@ import { loadState } from "../storage/storage.js";
 import {
   BATCH_STAGES,
   getDiagnosticStageLabel,
+  getFriendlyErrorMessage,
+  buildAiDiagnosticSnapshot,
   formatAiDiagnosticText
 } from "../services/ai-diagnostic-service.js";
 import {
@@ -45,6 +48,82 @@ function showReportPdfFailure(studentName, stage, cause) {
     cancelText: "Tutup",
     danger: false
   });
+}
+
+async function copyAiDiagnosticWithFeedback(diag, buttonEl) {
+  const text = formatAiDiagnosticText(diag);
+  try {
+    if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    showToast("Diagnostik AI berhasil disalin");
+    if (buttonEl) {
+      buttonEl.textContent = "✓ Diagnostik Tersalin";
+      setTimeout(() => {
+        buttonEl.textContent = "📋 Salin Diagnostik AI";
+      }, 2500);
+    }
+  } catch (e) {
+    console.error("Gagal menyalin diagnostik:", e);
+    void showInfoModal({
+      title: "Diagnostik AI",
+      message: text,
+      buttonText: "Tutup",
+      tone: "info"
+    });
+  }
+}
+
+function renderAiDiagnosticBanner(containerEl, diag) {
+  if (!containerEl) return;
+  containerEl.replaceChildren();
+  if (!diag) {
+    containerEl.style.display = "none";
+    return;
+  }
+  containerEl.style.display = "block";
+  const box = createElement(
+    "div",
+    "p-3 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 dark:bg-amber-950/40 dark:border-amber-800 dark:text-amber-200 text-xs space-y-2"
+  );
+  const friendlyText = getFriendlyErrorMessage(
+    diag.errorCode,
+    diag.errorMessage,
+    diag.httpStatus,
+    diag.googleStatus,
+    diag.googleMessage
+  );
+  box.append(createElement("p", "font-semibold", friendlyText));
+
+  const detailParts = [];
+  if (diag.googleReason) detailParts.push(`Reason: ${diag.googleReason}`);
+  if (Array.isArray(diag.googleFields) && diag.googleFields.length) {
+    detailParts.push(`Fields: ${diag.googleFields.join(", ")}`);
+  }
+  if (detailParts.length > 0) {
+    box.append(createElement("p", "text-subtle text-xs", detailParts.join(" • ")));
+  }
+
+  const actionRow = createElement("div", "pt-1 flex items-center justify-between gap-2");
+  const copyBtn = createElement(
+    "button",
+    "btn-tool text-xs text-subtle hover:text-foreground flex items-center gap-1",
+    "📋 Salin Diagnostik AI"
+  );
+  copyBtn.type = "button";
+  copyBtn.addEventListener("click", () => {
+    void copyAiDiagnosticWithFeedback(diag, copyBtn);
+  });
+  actionRow.append(copyBtn);
+  box.append(actionRow);
+  containerEl.append(box);
 }
 
 const pendingReports = new Map();
@@ -1409,15 +1488,28 @@ export function renderClassesScreen(state, actions) {
       }
 
       progressBox.append(timerEl);
-      } else if (classUi.batchState.statusSummary) {
-        const isHaltedSummary = classUi.batchState.statusSummary.includes("dihentikan");
-        const summaryP = createElement("p", isHaltedSummary ? "font-bold text-amber-900 dark:text-amber-200" : "font-semibold", classUi.batchState.statusSummary);
-        progressBox.append(summaryP);
-        if (classUi.batchState.unprocessedCount > 0 && !isHaltedSummary) {
-          const detailP = createElement("p", "text-subtle text-xs mt-1",
-            `Siswa berhasil: ${classUi.batchState.successCount} • Gagal: ${classUi.batchState.failedCount} • Dilewati: ${classUi.batchState.skippedCount} • Belum diproses: ${classUi.batchState.unprocessedCount}`
+      } else if (classUi.batchState.statusSummary || hasDiagError) {
+        if (classUi.batchState.statusSummary) {
+          const isHaltedSummary = classUi.batchState.statusSummary.includes("dihentikan");
+          const summaryP = createElement("p", isHaltedSummary ? "font-bold text-amber-900 dark:text-amber-200" : "font-semibold", classUi.batchState.statusSummary);
+          progressBox.append(summaryP);
+          if (classUi.batchState.unprocessedCount > 0 && !isHaltedSummary) {
+            const detailP = createElement("p", "text-subtle text-xs mt-1",
+              `Siswa berhasil: ${classUi.batchState.successCount} • Gagal: ${classUi.batchState.failedCount} • Dilewati: ${classUi.batchState.skippedCount} • Belum diproses: ${classUi.batchState.unprocessedCount}`
+            );
+            progressBox.append(detailP);
+          }
+        }
+        const diagFailure = classUi.batchState.diagnostic?.lastFailure || classUi.batchState.diagnostic;
+        if (hasDiagError && diagFailure && (diagFailure.googleMessage || diagFailure.googleReason || (diagFailure.googleFields && diagFailure.googleFields.length))) {
+          const googleInfo = getFriendlyErrorMessage(
+            diagFailure.errorCode,
+            diagFailure.errorMessage,
+            diagFailure.httpStatus,
+            diagFailure.googleStatus,
+            diagFailure.googleMessage
           );
-          progressBox.append(detailP);
+          progressBox.append(createElement("p", "text-xs text-amber-900 dark:text-amber-200 mt-1", googleInfo));
         }
       }
 
@@ -1426,28 +1518,8 @@ export function renderClassesScreen(state, actions) {
         const copyDiagRow = createElement("div", "pt-1 flex items-center justify-between gap-2");
         const copyDiagBtn = createElement("button", "btn-tool text-xs text-subtle hover:text-foreground flex items-center gap-1", "📋 Salin Diagnostik AI");
         copyDiagBtn.type = "button";
-        copyDiagBtn.addEventListener("click", async () => {
-          const text = formatAiDiagnosticText(classUi.batchState.diagnostic);
-          try {
-            if (navigator?.clipboard?.writeText) {
-              await navigator.clipboard.writeText(text);
-            } else {
-              const ta = document.createElement("textarea");
-              ta.value = text;
-              document.body.appendChild(ta);
-              ta.select();
-              document.execCommand("copy");
-              document.body.removeChild(ta);
-            }
-            showToast("Diagnostik AI berhasil disalin");
-            copyDiagBtn.textContent = "✓ Diagnostik Tersalin";
-            setTimeout(() => {
-              copyDiagBtn.textContent = "📋 Salin Diagnostik AI";
-            }, 2500);
-          } catch (e) {
-            console.error("Gagal menyalin diagnostik:", e);
-            window.alert(text);
-          }
+        copyDiagBtn.addEventListener("click", () => {
+          void copyAiDiagnosticWithFeedback(classUi.batchState.diagnostic, copyDiagBtn);
         });
         copyDiagRow.append(copyDiagBtn);
         progressBox.append(copyDiagRow);
@@ -1473,7 +1545,12 @@ export function renderClassesScreen(state, actions) {
       const apiKey = getGeminiApiKey();
 
       if (!apiKey) {
-        window.alert("AI belum dikonfigurasi. Atur Gemini API Key di Pengaturan → AI.");
+        void showInfoModal({
+          title: "AI Belum Dikonfigurasi",
+          message: "AI belum dikonfigurasi. Atur Gemini API Key di Pengaturan → AI.",
+          buttonText: "Mengerti",
+          tone: "warning"
+        });
         return;
       }
 
@@ -1524,7 +1601,12 @@ export function renderClassesScreen(state, actions) {
 
         if (isSnapshotMissing || isClassMismatch || isPeriodMismatch) {
           const actionLabel = isResume ? "melanjutkan batch" : "mencoba lagi siswa yang gagal";
-          window.alert(`Snapshot konfigurasi batch awal tidak tersedia atau kelas/periode telah berubah. Tidak dapat ${actionLabel}.`);
+          void showInfoModal({
+            title: "Batch Tidak Dapat Dilanjutkan",
+            message: `Snapshot konfigurasi batch awal tidak tersedia atau kelas/periode telah berubah. Tidak dapat ${actionLabel}.`,
+            buttonText: "Mengerti",
+            tone: "warning"
+          });
           return;
         }
 
@@ -1536,13 +1618,23 @@ export function renderClassesScreen(state, actions) {
           const minStr = String(classUi.batchScoringConfig.minScore ?? "").trim();
           const maxStr = String(classUi.batchScoringConfig.maxScore ?? "").trim();
           if (!minStr || !maxStr) {
-            window.alert("Rentang konversi tidak boleh kosong. Masukkan nilai minimum dan maksimum.");
+            void showInfoModal({
+              title: "Rentang Konversi Diperlukan",
+              message: "Rentang konversi tidak boleh kosong. Masukkan nilai minimum dan maksimum.",
+              buttonText: "Mengerti",
+              tone: "warning"
+            });
             return;
           }
           const minNum = Number(minStr);
           const maxNum = Number(maxStr);
           if (!Number.isFinite(minNum) || !Number.isFinite(maxNum) || minNum < 0 || maxNum > 100 || minNum >= maxNum) {
-            window.alert("Rentang konversi tidak valid (0 ≤ minimum < maksimum ≤ 100).");
+            void showInfoModal({
+              title: "Rentang Konversi Tidak Valid",
+              message: "Rentang konversi tidak valid (0 ≤ minimum < maksimum ≤ 100).",
+              buttonText: "Mengerti",
+              tone: "warning"
+            });
             return;
           }
           frozenScoringConfig = { enabled: true, minScore: minNum, maxScore: maxNum };
@@ -1576,7 +1668,12 @@ export function renderClassesScreen(state, actions) {
       const hasAnyDataSource = hasAssessmentData || hasGrowthData || hasObservationData;
 
       if (!hasAnyDataSource) {
-        window.alert("Tidak ada data yang dapat digunakan untuk membuat laporan. Periksa pilihan asesmen atau sumber data.");
+        void showInfoModal({
+          title: "Sumber Data Kosong",
+          message: "Tidak ada data yang dapat digunakan untuk membuat laporan. Periksa pilihan asesmen atau sumber data.",
+          buttonText: "Mengerti",
+          tone: "warning"
+        });
         return;
       }
 
@@ -1640,6 +1737,7 @@ export function renderClassesScreen(state, actions) {
       classUi.batchState.statusSummary = null;
       classUi.batchState.consecutiveHttp400Count = 0;
       classUi.batchState.diagnostic = {
+        feature: "Laporan Batch AI",
         runId,
         startedAt,
         stage: BATCH_STAGES.BATCH_STARTED,
@@ -1655,6 +1753,9 @@ export function renderClassesScreen(state, actions) {
         elapsedMs: null,
         httpStatus: null,
         googleStatus: null,
+        googleMessage: null,
+        googleReason: null,
+        googleFields: [],
         apiModel: "gemini-3.8-flash",
         apiEndpoint: "v1beta/models/gemini-3.8-flash:generateContent",
         requestBytes: null,
@@ -1753,6 +1854,7 @@ export function renderClassesScreen(state, actions) {
             elapsedMs: null,
             httpStatus: null,
             googleStatus: null,
+            googleMessage: null,
             googleReason: null,
             googleFields: [],
             errorCode: null,
@@ -1843,7 +1945,7 @@ export function renderClassesScreen(state, actions) {
                   const now = Date.now();
                   updateDiag(BATCH_STAGES.API_RESPONSE_RECEIVED, {
                     responseReceivedAt: new Date(now).toISOString(),
-                    elapsedMs: reqStartTime ? (now - reqStartTime) : null,
+                    elapsedMs: meta?.elapsedMs ?? (reqStartTime ? (now - reqStartTime) : null),
                     httpStatus: meta?.httpStatus ?? null,
                     apiModel: meta?.apiModel || "gemini-3.8-flash",
                     apiEndpoint: meta?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent"
@@ -1960,8 +2062,9 @@ export function renderClassesScreen(state, actions) {
             const isTimeout = err?.code === "AI_REQUEST_TIMEOUT" || (err?.message && err.message.includes("timed out"));
             const httpStatus = err?.httpStatus || err?.status || (err?.message && err.message.match(/HTTP\s*(\d{3})/i)?.[1] ? Number(err.message.match(/HTTP\s*(\d{3})/i)[1]) : null);
             const googleStatus = err?.googleStatus || null;
+            const googleMessage = err?.googleMessage || null;
             const googleReason = err?.googleReason || null;
-            const googleFields = err?.googleFields || [];
+            const googleFields = Array.isArray(err?.googleFields) ? err.googleFields : [];
             const is400InvalidArgument = (httpStatus === 400 || err?.code === "INVALID_ARGUMENT") &&
               (err?.code === "INVALID_ARGUMENT" || googleStatus === "INVALID_ARGUMENT" || /INVALID_ARGUMENT/i.test(err?.message || ""));
 
@@ -1970,6 +2073,8 @@ export function renderClassesScreen(state, actions) {
               errorCode = "AUTH_ERROR";
             } else if (isTimeout) {
               errorCode = "AI_REQUEST_TIMEOUT";
+            } else if (err?.code === "INVALID_AI_RESPONSE" || err?.code === "NETWORK_ERROR") {
+              errorCode = err.code;
             } else if (is400InvalidArgument) {
               errorCode = "INVALID_ARGUMENT";
             } else if (httpStatus === 400) {
@@ -1986,6 +2091,7 @@ export function renderClassesScreen(state, actions) {
 
             const errorMessage = err?.message || "Error network/API";
             const failureStage = classUi.batchState.diagnostic?.stage || BATCH_STAGES.ERROR;
+            const resolvedElapsedMs = err?.elapsedMs ?? classUi.batchState.diagnostic?.elapsedMs ?? null;
 
             if (is400InvalidArgument) {
               consecutiveHttp400Count++;
@@ -2000,10 +2106,12 @@ export function renderClassesScreen(state, actions) {
               errorMessage,
               httpStatus,
               googleStatus,
+              googleMessage,
               googleReason,
               googleFields,
               failureStage,
               consecutiveHttp400Count,
+              elapsedMs: resolvedElapsedMs,
               apiModel: err?.apiModel || "gemini-3.8-flash",
               apiEndpoint: err?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent",
               requestBytes: err?.requestBytes ?? classUi.batchState.diagnostic?.requestBytes,
@@ -2020,6 +2128,7 @@ export function renderClassesScreen(state, actions) {
               errorMessage,
               httpStatus,
               googleStatus,
+              googleMessage,
               googleReason,
               googleFields,
               failureStage,
@@ -2030,10 +2139,10 @@ export function renderClassesScreen(state, actions) {
               requestChars: err?.requestChars ?? classUi.batchState.diagnostic?.requestChars,
               requestStartedAt: classUi.batchState.diagnostic.requestStartedAt,
               responseReceivedAt: classUi.batchState.diagnostic.responseReceivedAt,
-              elapsedMs: classUi.batchState.diagnostic.elapsedMs
+              elapsedMs: resolvedElapsedMs
             };
 
-            classUi.batchState.studentStatuses[student.id] = `Gagal — ${errorCode === "INVALID_ARGUMENT" ? "Permintaan AI ditolak (HTTP 400 — INVALID_ARGUMENT)" : errorMessage}`;
+            classUi.batchState.studentStatuses[student.id] = `Gagal — ${getFriendlyErrorMessage(errorCode, errorMessage, httpStatus, googleStatus, googleMessage)}`;
             syncBatchStateCounts();
 
             if (isKeyError) {
@@ -2047,7 +2156,12 @@ export function renderClassesScreen(state, actions) {
               syncBatchStateCounts();
               classUi.batchState.isBatchGenerating = false;
               classUi.batchState.statusSummary = "API key tidak valid. Periksa di Pengaturan → AI.";
-              window.alert("API key tidak valid. Periksa di Pengaturan → AI.");
+              void showInfoModal({
+                title: "API Key AI Tidak Valid",
+                message: getFriendlyErrorMessage(errorCode, errorMessage, httpStatus, googleStatus, googleMessage),
+                buttonText: "Mengerti",
+                tone: "danger"
+              });
               render();
               if (actions?.requestAppRender) {
                 actions.requestAppRender();
@@ -3000,6 +3114,11 @@ export function renderClassesScreen(state, actions) {
     const aiHelperText = createElement("p", "text-subtle text-xs mt-2");
     summaryPanel.append(aiHelperText);
 
+    let singleAiDiag = null;
+    const singleAiDiagBox = createElement("div", "mt-3");
+    singleAiDiagBox.style.display = "none";
+    summaryPanel.append(singleAiDiagBox);
+
     // Preview Container
     const previewContainer = createElement("div", "report-preview-container report-preview-panel mt-4 pt-4 border-t border-slate-200 dark:border-slate-800");
     summaryPanel.append(previewContainer);
@@ -3058,6 +3177,8 @@ export function renderClassesScreen(state, actions) {
         aiHelperText.textContent = "Siap membuat draf laporan AI berdasarkan sumber data terpilih.";
         aiHelperText.className = "text-emerald-600 dark:text-emerald-400 text-xs mt-2";
       }
+
+      renderAiDiagnosticBanner(singleAiDiagBox, singleAiDiag);
 
       if (typeof updateSingleValidation === "function") {
         updateSingleValidation();
@@ -3629,7 +3750,12 @@ export function renderClassesScreen(state, actions) {
       );
 
       if (selectedAssessments.length + selectedGrowth.length + selectedObs.length === 0) {
-        window.alert("Pilih minimal satu sumber data (asesmen, pertumbuhan, atau observasi).");
+        void showInfoModal({
+          title: "Sumber Data Kosong",
+          message: "Pilih minimal satu sumber data (asesmen, pertumbuhan, atau observasi).",
+          buttonText: "Mengerti",
+          tone: "warning"
+        });
         return;
       }
 
@@ -3638,13 +3764,23 @@ export function renderClassesScreen(state, actions) {
         const minStr = String(classUi.singleScoringConfig.minScore ?? "").trim();
         const maxStr = String(classUi.singleScoringConfig.maxScore ?? "").trim();
         if (!minStr || !maxStr) {
-          window.alert("Rentang konversi tidak boleh kosong. Masukkan nilai minimum dan maksimum.");
+          void showInfoModal({
+            title: "Rentang Konversi Diperlukan",
+            message: "Rentang konversi tidak boleh kosong. Masukkan nilai minimum dan maksimum.",
+            buttonText: "Mengerti",
+            tone: "warning"
+          });
           return;
         }
         const minNum = Number(minStr);
         const maxNum = Number(maxStr);
         if (!Number.isFinite(minNum) || !Number.isFinite(maxNum) || minNum < 0 || maxNum > 100 || minNum >= maxNum) {
-          window.alert("Rentang konversi tidak valid (0 ≤ minimum < maksimum ≤ 100).");
+          void showInfoModal({
+            title: "Rentang Konversi Tidak Valid",
+            message: "Rentang konversi tidak valid (0 ≤ minimum < maksimum ≤ 100).",
+            buttonText: "Mengerti",
+            tone: "warning"
+          });
           return;
         }
         frozenScoringConfig = { enabled: true, minScore: minNum, maxScore: maxNum };
@@ -3661,16 +3797,33 @@ export function renderClassesScreen(state, actions) {
         scoringConfig: frozenScoringConfig
       });
 
+      singleAiDiag = null;
       isAiDraftLoading = true;
       aiReportBtn.disabled = true;
       aiReportBtn.textContent = "✨ Menyusun Laporan AI...";
       updateSummaryAndPreview();
       renderAiDraftContent();
 
+      let singleReqStartedAt = null;
+      let singleResponseReceivedAt = null;
+      let singleLastStage = BATCH_STAGES.CONTEXT_READY;
+      let singleFailureStage = BATCH_STAGES.CONTEXT_READY;
+      let singleMeta = {};
+
       try {
         const draft = await generateStudentReportWithAI({
           apiKey: currentApiKey,
-          reportContext
+          reportContext,
+          onDiagnosticStage: (stageName, meta = {}) => {
+            singleLastStage = singleFailureStage;
+            singleFailureStage = stageName;
+            singleMeta = { ...singleMeta, ...meta };
+            if (stageName === "API_REQUEST_START") {
+              singleReqStartedAt = new Date().toISOString();
+            } else if (stageName === "API_RESPONSE_RECEIVED") {
+              singleResponseReceivedAt = new Date().toISOString();
+            }
+          }
         });
         reportAiDraft = draft;
         activeReportContext = reportContext;
@@ -3693,15 +3846,73 @@ export function renderClassesScreen(state, actions) {
           pendingReports.delete(key);
         } else {
           console.error("[SINGLE STUDENT REPORT SAVE FAILED]", saveResult?.error);
-          window.alert("Draf AI berhasil dibuat tetapi gagal disimpan ke penyimpanan lokal. Draf masih tampil di layar.");
+          singleAiDiag = buildAiDiagnosticSnapshot({
+            feature: "Laporan Individual AI",
+            stage: BATCH_STAGES.REPORT_SAVING,
+            lastCompletedStage: BATCH_STAGES.RESPONSE_PARSING,
+            failureStage: BATCH_STAGES.REPORT_SAVING,
+            studentIndex: 1,
+            totalStudents: 1,
+            assessmentCount: selectedAssessments.length,
+            growthCount: selectedGrowth.length,
+            observationCount: selectedObs.length,
+            error: Object.assign(
+              new Error(saveResult?.error?.message || "Gagal menyimpan laporan ke penyimpanan lokal."),
+              { code: "SAVE_ERROR" }
+            ),
+            requestStartedAt: singleReqStartedAt,
+            responseReceivedAt: singleResponseReceivedAt,
+            elapsedMs: singleMeta.elapsedMs ?? null,
+            requestBytes: singleMeta.requestBytes ?? null,
+            requestChars: singleMeta.requestChars ?? null
+          });
+          void showInfoModal({
+            title: "Gagal Menyimpan Laporan",
+            message: "Draf AI berhasil dibuat tetapi gagal disimpan ke penyimpanan lokal. Draf masih tampil di layar.",
+            buttonText: "Mengerti",
+            tone: "warning"
+          });
         }
       } catch (err) {
         console.error("[AI REPORT GENERATION ERROR]", err);
-        if (err?.isApiKeyError || (err?.message && (err.message.includes("API key") || err.message.includes("API_KEY")))) {
-          window.alert("Periksa Gemini API Key di Pengaturan → AI.");
+        singleAiDiag = buildAiDiagnosticSnapshot({
+          feature: "Laporan Individual AI",
+          stage: singleFailureStage,
+          lastCompletedStage: singleLastStage,
+          failureStage: singleFailureStage,
+          studentIndex: 1,
+          totalStudents: 1,
+          assessmentCount: selectedAssessments.length,
+          growthCount: selectedGrowth.length,
+          observationCount: selectedObs.length,
+          error: err,
+          requestStartedAt: singleReqStartedAt,
+          responseReceivedAt: singleResponseReceivedAt,
+          elapsedMs: err?.elapsedMs ?? singleMeta.elapsedMs ?? null,
+          requestBytes: singleMeta.requestBytes ?? null,
+          requestChars: singleMeta.requestChars ?? null
+        });
+        const friendlyMsg = getFriendlyErrorMessage(
+          singleAiDiag.errorCode,
+          singleAiDiag.errorMessage,
+          singleAiDiag.httpStatus,
+          singleAiDiag.googleStatus,
+          singleAiDiag.googleMessage
+        );
+        if (err?.isApiKeyError || err?.code === "AUTH_ERROR") {
+          void showInfoModal({
+            title: "API Key AI Tidak Valid",
+            message: friendlyMsg,
+            buttonText: "Mengerti",
+            tone: "danger"
+          });
         } else {
-          const message = err?.message || "Gagal membuat laporan AI";
-          window.alert(`Pembuatan laporan AI gagal.\n\nDetail: ${message}`);
+          void showInfoModal({
+            title: "Pembuatan Laporan AI Gagal",
+            message: `${friendlyMsg}\n\nGunakan tombol "Salin Diagnostik AI" pada panel ringkasan untuk analisis teknis.`,
+            buttonText: "Mengerti",
+            tone: "warning"
+          });
         }
       } finally {
         isAiDraftLoading = false;
@@ -5049,7 +5260,11 @@ export function renderClassesScreen(state, actions) {
         : "AI belum dikonfigurasi. Atur Gemini API Key di Pengaturan → AI."
     );
 
-    aiConfigPanel.append(aiConfigHeader, aiStatus);
+    let rubricAiDiag = null;
+    const aiDiagContainer = createElement("div", "mt-2");
+    aiDiagContainer.style.display = "none";
+
+    aiConfigPanel.append(aiConfigHeader, aiStatus, aiDiagContainer);
     form.append(aiConfigPanel);
 
     let currentScale = 5;
@@ -5152,12 +5367,22 @@ export function renderClassesScreen(state, actions) {
           }
 
           if (!material) {
-            window.alert("Isi materi terlebih dahulu agar AI dapat membuat rubrik yang sesuai.");
+            void showInfoModal({
+              title: "Materi Belum Diisi",
+              message: "Isi materi terlebih dahulu agar AI dapat membuat rubrik yang sesuai.",
+              buttonText: "Mengerti",
+              tone: "warning"
+            });
             return;
           }
 
           if (!question) {
-            window.alert("Tulis pertanyaan atau instrumen terlebih dahulu.");
+            void showInfoModal({
+              title: "Pertanyaan Kosong",
+              message: "Tulis pertanyaan atau instrumen terlebih dahulu.",
+              buttonText: "Mengerti",
+              tone: "warning"
+            });
             return;
           }
 
@@ -5165,14 +5390,28 @@ export function renderClassesScreen(state, actions) {
 
           if (!apiKey) {
             aiStatus.textContent = "AI belum dikonfigurasi. Atur Gemini API Key di Pengaturan → AI.";
-            window.alert("AI belum dikonfigurasi. Atur Gemini API Key di Pengaturan → AI.");
+            void showInfoModal({
+              title: "AI Belum Dikonfigurasi",
+              message: "AI belum dikonfigurasi. Atur Gemini API Key di Pengaturan → AI.",
+              buttonText: "Mengerti",
+              tone: "warning"
+            });
             return;
           }
+
+          rubricAiDiag = null;
+          renderAiDiagnosticBanner(aiDiagContainer, null);
 
           aiBusy = true;
           aiBtn.classList.add("is-ai-loading");
           aiBtn.textContent = "Membuat Rubrik...";
           aiStatus.textContent = `AI sedang membuat rubrik untuk Pertanyaan ${itemIdx + 1}...`;
+
+          let rubricReqStartedAt = null;
+          let rubricResponseReceivedAt = null;
+          let rubricLastStage = BATCH_STAGES.CONTEXT_READY;
+          let rubricFailureStage = BATCH_STAGES.CONTEXT_READY;
+          let rubricMeta = {};
 
           try {
             const result = await generateRubricWithAI({
@@ -5183,7 +5422,17 @@ export function renderClassesScreen(state, actions) {
               purpose,
               assessmentType,
               question,
-              rubricScale
+              rubricScale,
+              onDiagnosticStage: (stageName, meta = {}) => {
+                rubricLastStage = rubricFailureStage;
+                rubricFailureStage = stageName;
+                rubricMeta = { ...rubricMeta, ...meta };
+                if (stageName === "API_REQUEST_START") {
+                  rubricReqStartedAt = new Date().toISOString();
+                } else if (stageName === "API_RESPONSE_RECEIVED") {
+                  rubricResponseReceivedAt = new Date().toISOString();
+                }
+              }
             });
 
             if (result && Array.isArray(result.rubricLevels)) {
@@ -5197,13 +5446,43 @@ export function renderClassesScreen(state, actions) {
             }
           } catch (err) {
             console.error("[AI RUBRIC GENERATION ERROR]", err);
-            const message = err?.message || "Unknown AI error";
-            if (err?.isApiKeyError || (message && (message.includes("API key") || message.includes("API_KEY")))) {
-              aiStatus.textContent = "Periksa Gemini API Key di Pengaturan → AI.";
-              window.alert("Periksa Gemini API Key di Pengaturan → AI.");
+            rubricAiDiag = buildAiDiagnosticSnapshot({
+              feature: "Pembuatan Rubrik AI",
+              stage: rubricFailureStage,
+              lastCompletedStage: rubricLastStage,
+              failureStage: rubricFailureStage,
+              error: err,
+              requestStartedAt: rubricReqStartedAt,
+              responseReceivedAt: rubricResponseReceivedAt,
+              elapsedMs: err?.elapsedMs ?? rubricMeta.elapsedMs ?? null,
+              requestBytes: rubricMeta.requestBytes ?? null,
+              requestChars: rubricMeta.requestChars ?? null
+            });
+            renderAiDiagnosticBanner(aiDiagContainer, rubricAiDiag);
+
+            const friendlyMsg = getFriendlyErrorMessage(
+              rubricAiDiag.errorCode,
+              rubricAiDiag.errorMessage,
+              rubricAiDiag.httpStatus,
+              rubricAiDiag.googleStatus,
+              rubricAiDiag.googleMessage
+            );
+            aiStatus.textContent = `AI gagal: ${friendlyMsg}`;
+
+            if (err?.isApiKeyError || err?.code === "AUTH_ERROR") {
+              void showInfoModal({
+                title: "API Key AI Tidak Valid",
+                message: friendlyMsg,
+                buttonText: "Mengerti",
+                tone: "danger"
+              });
             } else {
-              aiStatus.textContent = `AI gagal: ${message}`;
-              window.alert(`Rubrik AI gagal dibuat.\n\nDetail: ${message}`);
+              void showInfoModal({
+                title: "Pembuatan Rubrik AI Gagal",
+                message: `${friendlyMsg}\n\nGunakan tombol "Salin Diagnostik AI" pada panel AI Pembuat Rubrik untuk analisis teknis.`,
+                buttonText: "Mengerti",
+                tone: "warning"
+              });
             }
           } finally {
             aiBusy = false;

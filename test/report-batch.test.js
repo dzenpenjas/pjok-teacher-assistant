@@ -332,7 +332,7 @@ test('continuation rejects a changed active period without another API request',
   h.state.activeSemesterId = 'different-semester';
   await h.click('Coba Lagi yang Gagal');
   assert.equal(h.requests.length, 3);
-  assert.ok(h.env.alerts.some((message) => message.includes('periode telah berubah')));
+  assert.ok(globalThis.document.body.textContent.includes('periode telah berubah'));
 });
 
 test('429 stops immediately; three consecutive server failures halt and preserve remaining students', async () => {

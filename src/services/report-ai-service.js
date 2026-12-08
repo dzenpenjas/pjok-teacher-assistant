@@ -2,12 +2,31 @@
  * Service for generating student report drafts using Gemini AI.
  * strictly interprets data from ReportContext without inventing facts.
  */
+import {
+  createGeminiHttpError,
+  createGeminiMissingApiKeyError,
+  createGeminiTransportError,
+  createGeminiInvalidResponseError
+} from "./ai-diagnostic-service.js";
+
+const API_MODEL = "gemini-3.8-flash";
+const API_ENDPOINT = "v1beta/models/gemini-3.8-flash:generateContent";
+const GEMINI_ENDPOINT = `https://generativelanguage.googleapis.com/${API_ENDPOINT}`;
+
+function collectReportRedactStrings(reportContext) {
+  const s = reportContext?.student;
+  if (!s || typeof s !== "object") return [];
+  return [s.id, s.name, s.studentNumber, s.birthDate]
+    .filter((v) => typeof v === "string" && v.trim().length >= 3);
+}
 
 export async function generateStudentReportWithAI({ apiKey, reportContext, onDiagnosticStage }) {
   if (!apiKey || !apiKey.trim()) {
-    const error = new Error("API key is required");
-    error.isApiKeyError = true;
-    throw error;
+    throw createGeminiMissingApiKeyError({
+      feature: "Laporan AI",
+      apiModel: API_MODEL,
+      apiEndpoint: API_ENDPOINT
+    });
   }
 
   if (!reportContext || typeof reportContext !== "object") {
@@ -182,7 +201,7 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
     }
   };
 
-  const endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent";
+  const endpoint = GEMINI_ENDPOINT;
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => {
@@ -194,8 +213,10 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
     ? new TextEncoder().encode(serializedBody).length
     : serializedBody.length;
   const requestCharLength = serializedBody.length;
-  const apiModel = "gemini-3.8-flash";
-  const apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent";
+  const apiModel = API_MODEL;
+  const apiEndpoint = API_ENDPOINT;
+  const reqStartedAt = Date.now();
+  const redactStrings = collectReportRedactStrings(reportContext);
 
   if (typeof onDiagnosticStage === "function") {
     onDiagnosticStage("API_REQUEST_START", {
@@ -226,29 +247,26 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
     });
     responseText = await response.text();
   } catch (networkErr) {
-    if (networkErr.name === "AbortError" || controller.signal.aborted) {
-      const timeoutError = new Error("AI request timed out after 60 seconds");
-      timeoutError.code = "AI_REQUEST_TIMEOUT";
-      timeoutError.apiModel = apiModel;
-      timeoutError.apiEndpoint = apiEndpoint;
-      timeoutError.requestBytes = requestByteLength;
-      timeoutError.requestChars = requestCharLength;
-      throw timeoutError;
-    }
-    const netErr = new Error("Koneksi ke Gemini gagal.");
-    netErr.code = "NETWORK_ERROR";
-    netErr.apiModel = apiModel;
-    netErr.apiEndpoint = apiEndpoint;
-    netErr.requestBytes = requestByteLength;
-    netErr.requestChars = requestCharLength;
-    throw netErr;
+    const elapsedMs = Date.now() - reqStartedAt;
+    throw createGeminiTransportError({
+      aborted: networkErr?.name === "AbortError" || controller.signal.aborted,
+      feature: "Laporan AI",
+      apiModel,
+      apiEndpoint,
+      requestBytes: requestByteLength,
+      requestChars: requestCharLength,
+      elapsedMs
+    });
   } finally {
     clearTimeout(timeoutId);
   }
 
+  const elapsedMs = Date.now() - reqStartedAt;
+
   if (typeof onDiagnosticStage === "function") {
     onDiagnosticStage("API_RESPONSE_RECEIVED", {
       httpStatus: response.status,
+      elapsedMs,
       apiModel,
       apiEndpoint,
       requestBytes: requestByteLength,
@@ -257,78 +275,18 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
   }
 
   if (!response.ok) {
-    const errorBody = responseText;
-    let parsedError = null;
-    try {
-      parsedError = JSON.parse(errorBody);
-    } catch {
-      parsedError = null;
-    }
-
-    const details = Array.isArray(parsedError?.error?.details) ? parsedError.error.details : [];
-    const reason = details.find(detail => detail?.["@type"] === "type.googleapis.com/google.rpc.ErrorInfo")?.reason;
-    const googleReason = typeof reason === "string" && /^[A-Z0-9_]{1,80}$/.test(reason) ? reason : null;
-    const googleFields = details
-      .filter(detail => detail?.["@type"] === "type.googleapis.com/google.rpc.BadRequest")
-      .flatMap(detail => Array.isArray(detail.fieldViolations) ? detail.fieldViolations : [])
-      .map(violation => violation?.field)
-      .filter(field => typeof field === "string" && /^[A-Za-z][A-Za-z0-9_.\[\]]{0,119}$/.test(field))
-      .slice(0, 10);
-    const rawStatus = parsedError?.error?.status;
-    const googleStatus = typeof rawStatus === "string" && /^[A-Z_]{1,80}$/.test(rawStatus) ? rawStatus : null;
-    const safeDetail = googleStatus || (response.status === 400
-      ? "Request contains an invalid argument."
-      : "Gemini menolak permintaan.");
-
-    if (response.status === 404) {
-      const notFoundErr = new Error(
-        `Model Gemini tidak tersedia untuk API key/project ini. API error (404): ${safeDetail}`
-      );
-      notFoundErr.httpStatus = 404;
-      notFoundErr.status = 404;
-      notFoundErr.code = "MODEL_NOT_FOUND";
-      notFoundErr.googleStatus = googleStatus || "NOT_FOUND";
-      notFoundErr.googleReason = googleReason;
-      notFoundErr.googleFields = googleFields;
-      notFoundErr.apiModel = apiModel;
-      notFoundErr.apiEndpoint = apiEndpoint;
-      notFoundErr.requestBytes = requestByteLength;
-      notFoundErr.requestChars = requestCharLength;
-      throw notFoundErr;
-    }
-
-    const error = new Error(`API error (${response.status}): ${safeDetail}`);
-    error.httpStatus = response.status;
-    error.status = response.status;
-    error.googleStatus = googleStatus;
-    error.googleReason = googleReason;
-    error.googleFields = googleFields;
-    error.apiModel = apiModel;
-    error.apiEndpoint = apiEndpoint;
-    error.requestBytes = requestByteLength;
-    error.requestChars = requestCharLength;
-
-    if (
-      response.status === 401 || response.status === 403 || googleReason === "API_KEY_INVALID" ||
-      /API_KEY_INVALID|API key not valid|INVALID_API_KEY/i.test(errorBody)
-    ) {
-      error.isApiKeyError = true;
-      error.code = "AUTH_ERROR";
-    } else if (response.status === 400) {
-      if (googleStatus === "INVALID_ARGUMENT" || /INVALID_ARGUMENT/i.test(errorBody)) {
-        error.code = "INVALID_ARGUMENT";
-      } else {
-        error.code = "HTTP_400_ERROR";
-      }
-    } else if (response.status === 429) {
-      error.code = "RATE_LIMIT_EXCEEDED";
-    } else if (response.status >= 500) {
-      error.code = "AI_SERVER_ERROR";
-    } else {
-      error.code = "AI_REQUEST_ERROR";
-    }
-
-    throw error;
+    throw createGeminiHttpError({
+      httpStatus: response.status,
+      responseText,
+      apiModel,
+      apiEndpoint,
+      requestBytes: requestByteLength,
+      requestChars: requestCharLength,
+      apiKey,
+      feature: "Laporan AI",
+      elapsedMs,
+      redactStrings
+    });
   }
 
   if (typeof onDiagnosticStage === "function") {
@@ -336,9 +294,15 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
   }
 
   function createInvalidAiResponseError(message) {
-    const err = new Error(message);
-    err.code = "INVALID_AI_RESPONSE";
-    return err;
+    return createGeminiInvalidResponseError(message, {
+      httpStatus: response.status,
+      feature: "Laporan AI",
+      apiModel,
+      apiEndpoint,
+      requestBytes: requestByteLength,
+      requestChars: requestCharLength,
+      elapsedMs
+    });
   }
 
   let data;
