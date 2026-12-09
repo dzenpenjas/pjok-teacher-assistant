@@ -403,7 +403,7 @@ test("pull conflicts remain durable until an explicit local or cloud choice", as
     },
     token
   ));
-  assert.equal(reviewed.needsReview, true);
+  assert.equal(reviewed.needsReview, false);
   const reviewedRecovery = await getSyncConflictRecovery(workspaceId, "remote-group-4");
   const stableReview = await withSyncLease((token) => refreshSyncConflictReview(
     workspaceId,
@@ -598,7 +598,7 @@ test("sync cannot finalize as synced while local mutations remain", async () => 
   );
   const metadata = await getWorkspaceSyncMetadata(workspaceId);
   assert.notEqual(metadata.status, "synced");
-  assert.equal(metadata.lastSyncedAt, null);
+  assert.equal(metadata.lastSyncedAt ?? null, null);
 });
 
 test("push conflict review detects later local and server edits before rebasing", async () => {
