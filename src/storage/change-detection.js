@@ -72,27 +72,150 @@ function getChangedRecordFields(prevRecord, nextRecord) {
   return changed.sort();
 }
 
-function indexCollectionById(list) {
+export class RecordIdentityError extends Error {
+  constructor(message, { collection = null, side = null, issues = [] } = {}) {
+    super(message);
+    this.name = "RecordIdentityError";
+    this.collection = collection;
+    this.side = side;
+    this.issues = issues;
+  }
+}
+
+/**
+ * Validates every record in a collection BEFORE building a Map or delta.
+ * Detects non-object records, missing/non-string/blank IDs, and duplicate IDs
+ * without silently dropping or overwriting any record.
+ */
+export function validateCollectionRecordIdentities(list, collectionName = "collection", side = "state") {
+  if (list === undefined || list === null) {
+    return { valid: true, issues: [], count: 0 };
+  }
+
+  if (!Array.isArray(list)) {
+    return {
+      valid: false,
+      issues: [
+        {
+          type: "invalid_collection",
+          collection: collectionName,
+          side,
+          index: -1,
+          message: `Koleksi ${collectionName} (${side}) harus berupa array.`
+        }
+      ],
+      count: 0
+    };
+  }
+
+  const issues = [];
+  const seenIds = new Map();
+
+  for (let index = 0; index < list.length; index++) {
+    const item = list[index];
+    if (!isPlainObject(item)) {
+      issues.push({
+        type: "invalid_record",
+        collection: collectionName,
+        side,
+        index,
+        message: `Record tidak valid (bukan objek) pada koleksi ${collectionName} (${side}) indeks ${index}.`
+      });
+      continue;
+    }
+
+    if (typeof item.id !== "string" || item.id.trim() === "") {
+      issues.push({
+        type: "invalid_id",
+        collection: collectionName,
+        side,
+        index,
+        id: item.id,
+        message: `Record pada koleksi ${collectionName} (${side}) indeks ${index} tidak memiliki ID string yang valid.`
+      });
+      continue;
+    }
+
+    if (seenIds.has(item.id)) {
+      issues.push({
+        type: "duplicate_id",
+        collection: collectionName,
+        side,
+        index,
+        id: item.id,
+        firstIndex: seenIds.get(item.id),
+        message: `ID duplikat "${item.id}" terdeteksi pada koleksi ${collectionName} (${side}) di indeks ${seenIds.get(item.id)} dan ${index}.`
+      });
+      continue;
+    }
+
+    seenIds.set(item.id, index);
+  }
+
+  return {
+    valid: issues.length === 0,
+    issues,
+    count: list.length
+  };
+}
+
+export function validateStateRecordIdentities(state, side = "state") {
+  if (!isPlainObject(state)) {
+    return { valid: true, issues: [] };
+  }
+  const allIssues = [];
+  for (const col of SUBSTANTIAL_COLLECTION_NAMES) {
+    const check = validateCollectionRecordIdentities(state[col], col, side);
+    if (!check.valid) {
+      allIssues.push(...check.issues);
+    }
+  }
+  return {
+    valid: allIssues.length === 0,
+    issues: allIssues
+  };
+}
+
+function indexCollectionById(list, collectionName = "collection", side = "state") {
+  const check = validateCollectionRecordIdentities(list, collectionName, side);
+  if (!check.valid) {
+    throw new RecordIdentityError(check.issues[0].message, {
+      collection: collectionName,
+      side,
+      issues: check.issues
+    });
+  }
+
   const map = new Map();
   if (!Array.isArray(list)) return map;
 
-  list.forEach((item, index) => {
-    if (!isPlainObject(item)) return;
-    const key = item.id !== undefined && item.id !== null && String(item.id).trim() !== ""
-      ? String(item.id)
-      : `__anon_${index}`;
-    map.set(key, item);
-  });
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    map.set(item.id, item);
+  }
 
   return map;
 }
 
 /**
  * Compares a single collection keyed by record ID (order-independent).
+ * Halts immediately with RecordIdentityError if duplicate or invalid record IDs are detected.
  */
-export function diffCollectionById(prevList = [], nextList = []) {
-  const prevMap = indexCollectionById(prevList);
-  const nextMap = indexCollectionById(nextList);
+export function diffCollectionById(prevList = [], nextList = [], options = {}) {
+  const collectionName = options?.collectionName || "collection";
+  const prevCheck = validateCollectionRecordIdentities(prevList, collectionName, "prev");
+  const nextCheck = validateCollectionRecordIdentities(nextList, collectionName, "next");
+  const combinedIssues = [...prevCheck.issues, ...nextCheck.issues];
+  if (combinedIssues.length > 0) {
+    throw new RecordIdentityError(combinedIssues[0].message, {
+      collection: collectionName,
+      side: combinedIssues[0].side,
+      issues: combinedIssues
+    });
+  }
+
+  const prevMap = indexCollectionById(prevList, collectionName, "prev");
+  const nextMap = indexCollectionById(nextList, collectionName, "next");
 
   const created = [];
   const updated = [];
@@ -139,9 +262,19 @@ export function diffCollectionById(prevList = [], nextList = []) {
 export function extractCanonicalSubstantialState(state) {
   if (!isPlainObject(state)) return {};
 
+  const identityCheck = validateStateRecordIdentities(state, "state");
+  if (!identityCheck.valid) {
+    const first = identityCheck.issues[0];
+    throw new RecordIdentityError(first.message, {
+      collection: first.collection,
+      side: first.side,
+      issues: identityCheck.issues
+    });
+  }
+
   const substantial = {};
   for (const col of SUBSTANTIAL_COLLECTION_NAMES) {
-    const map = indexCollectionById(state[col]);
+    const map = indexCollectionById(state[col], col, "state");
     const sortedEntries = [...map.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([, record]) => normalizeRecordForDiff(record));
@@ -162,10 +295,23 @@ export function getCanonicalSubstantialSignature(state) {
  * Record-level substantive change detection across all 18 collections and active academic context.
  * Strictly ignores UI navigation (currentScreen), root/record updatedAt without content changes,
  * activeSessionId pointer, and transient UI state. Never sends data off-device.
+ * Halts delta formation if any collection has duplicate or invalid record IDs.
  */
 export function detectSubstantialChanges(prevState, nextState) {
   const safePrev = isPlainObject(prevState) ? prevState : {};
   const safeNext = isPlainObject(nextState) ? nextState : {};
+
+  const prevIdentityCheck = validateStateRecordIdentities(safePrev, "prev");
+  const nextIdentityCheck = validateStateRecordIdentities(safeNext, "next");
+  const combinedIssues = [...prevIdentityCheck.issues, ...nextIdentityCheck.issues];
+  if (combinedIssues.length > 0) {
+    const first = combinedIssues[0];
+    throw new RecordIdentityError(first.message, {
+      collection: first.collection,
+      side: first.side,
+      issues: combinedIssues
+    });
+  }
 
   const collections = {};
   const changedCollections = [];
@@ -175,7 +321,7 @@ export function detectSubstantialChanges(prevState, nextState) {
   let totalDeleted = 0;
 
   for (const col of SUBSTANTIAL_COLLECTION_NAMES) {
-    const diff = diffCollectionById(safePrev[col], safeNext[col]);
+    const diff = diffCollectionById(safePrev[col], safeNext[col], { collectionName: col });
     collections[col] = diff;
     if (diff.hasChanges) {
       changedCollections.push(col);

@@ -17,7 +17,15 @@ function resolveDefaultStorage() {
 }
 
 /**
- * Storage Adapter boundary (S01 synchronous gateway readiness for future S02 IndexedDB + Outbox).
+ * Storage Adapter boundary (S01/S01.1 synchronous gateway readiness for S02 IndexedDB + Outbox).
+ *
+ * KETERBATASAN ATOMIC LOCKING LINTAS TAB (LocalStorage):
+ * `window.localStorage` hanya menjamin eksekusi sinkron per panggilan `getItem`/`setItem`,
+ * tetapi TIDAK menyediakan compare-and-swap (CAS) atomik maupun transaksi ACID lintas tab.
+ * Akibatnya, antara pembacaan revisi dan penulisan masih terdapat celah *race condition* (TOCTOU)
+ * apabila dua tab menulis secara bersamaan. Pengecekan revisi optimistis (`_storageRevision`,
+ * `expectedRevision`) dan inspeksi pra-rollback meminimalkan penimpaan basi (*stale overwrite*)
+ * hingga S02+ menerapkan transaksi asinkron IndexedDB (+ Web Locks bila diperlukan).
  */
 export function getStorageAdapter() {
   return customStorageAdapter || resolveDefaultStorage();
@@ -420,48 +428,79 @@ export function normalizeState(state) {
     nextState.currentScreen = "classes";
   }
 
+  // Strip transient runtime flags before returning/persisting
+  delete nextState._storageStatus;
+  delete nextState._storageReadOnly;
+  delete nextState._storageError;
+
   // Preserve monotonic storage revision token when present
-  if (Number.isFinite(Number(migrated._storageRevision)) && Number(migrated._storageRevision) >= 0) {
+  if (
+    migrated._storageRevision !== undefined &&
+    migrated._storageRevision !== null &&
+    migrated._storageRevision !== "" &&
+    Number.isFinite(Number(migrated._storageRevision)) &&
+    Number(migrated._storageRevision) >= 0
+  ) {
     nextState._storageRevision = Number(migrated._storageRevision);
+  } else {
+    delete nextState._storageRevision;
   }
 
   return nextState;
 }
 
-function getPersistedRevisionFromRaw(rawState) {
-  if (!rawState) return 0;
+function getPersistedRevisionFromRawStrict(rawState) {
+  if (!rawState || typeof rawState !== "string") return null;
   try {
     const parsed = JSON.parse(rawState);
-    const rev = Number(parsed?._storageRevision);
-    return Number.isFinite(rev) && rev >= 0 ? rev : 0;
+    if (!isPlainObject(parsed)) return null;
+    const rawRev = parsed._storageRevision;
+    if (rawRev === undefined || rawRev === null || rawRev === "") return null;
+    const rev = Number(rawRev);
+    return Number.isFinite(rev) && rev >= 0 ? rev : null;
   } catch {
-    return 0;
+    return null;
   }
 }
 
-export function loadStateWithStatus() {
+function parseFiniteNonNegativeRevision(value) {
+  if (value === undefined || value === null || value === "") return null;
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+function inspectStoredStorage() {
   let rawState = null;
   try {
     rawState = adapterGetItem(STORAGE_KEY);
   } catch (error) {
-    console.warn("Penyimpanan lokal tidak dapat diakses saat startup.", error);
     return {
       status: "storage_unavailable",
-      state: createInitialState(),
       rawState: null,
+      parsed: null,
       needsMigration: false,
+      sourceVersion: null,
       invariantConflicts: [],
+      revision: null,
+      hasRevision: false,
+      hasExistingData: false,
+      readable: false,
       error
     };
   }
 
-  if (!rawState) {
+  if (rawState === null || rawState === undefined || rawState === "") {
     return {
       status: "empty",
-      state: createInitialState(),
       rawState: null,
+      parsed: null,
       needsMigration: false,
+      sourceVersion: null,
       invariantConflicts: [],
+      revision: 0,
+      hasRevision: false,
+      hasExistingData: false,
+      readable: true,
       error: null
     };
   }
@@ -473,11 +512,15 @@ export function loadStateWithStatus() {
     if (integrity.unsupportedVersion) {
       return {
         status: "unsupported_version",
-        state: createInitialState(),
         rawState,
+        parsed,
         needsMigration: false,
         sourceVersion: integrity.sourceVersion,
         invariantConflicts: [],
+        revision: null,
+        hasRevision: false,
+        hasExistingData: true,
+        readable: true,
         error: integrity.error
       };
     }
@@ -486,100 +529,380 @@ export function loadStateWithStatus() {
       throw integrity.error || new Error("Data lokal tidak valid.");
     }
 
-    const normalized = normalizeState(parsed);
+    const parsedRev = parseFiniteNonNegativeRevision(parsed._storageRevision);
+    const hasRevision = parsedRev !== null;
+    const revision = hasRevision ? parsedRev : 0;
     const hasInvariantConflicts = integrity.invariantConflicts.length > 0;
 
     return {
       status: hasInvariantConflicts ? "invariant_conflict" : "ok",
-      state: normalized,
       rawState,
+      parsed,
       needsMigration: integrity.needsMigration,
       sourceVersion: integrity.sourceVersion,
       invariantConflicts: integrity.invariantConflicts,
+      revision,
+      hasRevision,
+      hasExistingData: true,
+      readable: true,
       error: hasInvariantConflicts
         ? new Error(integrity.invariantConflicts.map((c) => c.message).join(" "))
         : null
     };
   } catch (error) {
-    console.warn("Data lokal tersimpan tidak dapat dibaca atau diproses saat startup.", error);
     return {
       status: "corrupt",
-      state: createInitialState(),
       rawState,
+      parsed: null,
       needsMigration: false,
+      sourceVersion: null,
       invariantConflicts: [],
+      revision: null,
+      hasRevision: false,
+      hasExistingData: true,
+      readable: false,
       error
     };
   }
 }
 
+export function loadStateWithStatus() {
+  const inspection = inspectStoredStorage();
+
+  if (inspection.status === "storage_unavailable") {
+    console.warn("Penyimpanan lokal tidak dapat diakses saat startup.", inspection.error);
+    return {
+      status: "storage_unavailable",
+      state: createInitialState(),
+      rawState: null,
+      needsMigration: false,
+      invariantConflicts: [],
+      revision: null,
+      error: inspection.error
+    };
+  }
+
+  if (inspection.status === "empty") {
+    return {
+      status: "empty",
+      state: createInitialState(),
+      rawState: null,
+      needsMigration: false,
+      invariantConflicts: [],
+      revision: 0,
+      error: null
+    };
+  }
+
+  if (inspection.status === "unsupported_version") {
+    return {
+      status: "unsupported_version",
+      state: createInitialState(),
+      rawState: inspection.rawState,
+      needsMigration: false,
+      sourceVersion: inspection.sourceVersion,
+      invariantConflicts: [],
+      revision: null,
+      error: inspection.error
+    };
+  }
+
+  if (inspection.status === "corrupt") {
+    console.warn("Data lokal tersimpan tidak dapat dibaca atau diproses saat startup.", inspection.error);
+    return {
+      status: "corrupt",
+      state: createInitialState(),
+      rawState: inspection.rawState,
+      needsMigration: false,
+      invariantConflicts: [],
+      revision: null,
+      error: inspection.error
+    };
+  }
+
+  const normalized = normalizeState(inspection.parsed);
+  normalized._storageRevision = inspection.revision;
+
+  return {
+    status: inspection.status,
+    state: normalized,
+    rawState: inspection.rawState,
+    needsMigration: inspection.needsMigration,
+    sourceVersion: inspection.sourceVersion,
+    invariantConflicts: inspection.invariantConflicts,
+    revision: inspection.revision,
+    error: inspection.error
+  };
+}
+
 export function loadState() {
-  try {
-    const rawState = adapterGetItem(STORAGE_KEY);
-    if (!rawState) {
-      return createInitialState();
-    }
-    const parsed = JSON.parse(rawState);
-    const normalized = normalizeState(parsed);
-    if (!Number.isFinite(normalized._storageRevision)) {
-      normalized._storageRevision = 0;
-    }
+  const inspection = inspectStoredStorage();
+
+  if (inspection.status === "empty") {
+    const fresh = createInitialState();
+    fresh._storageRevision = 0;
+    fresh._storageStatus = "empty";
+    fresh._storageReadOnly = false;
+    return fresh;
+  }
+
+  if (inspection.status === "ok" || inspection.status === "invariant_conflict") {
+    const normalized = normalizeState(inspection.parsed);
+    normalized._storageRevision = inspection.revision;
+    normalized._storageStatus = inspection.status;
+    normalized._storageReadOnly = false;
     return normalized;
+  }
+
+  console.warn(
+    `Gagal membaca data lokal (status: ${inspection.status}). State baca-saja digunakan agar data tidak tertimpa.`,
+    inspection.error
+  );
+  const readOnlyFallback = createInitialState();
+  readOnlyFallback._storageRevision = null;
+  readOnlyFallback._storageStatus = inspection.status;
+  readOnlyFallback._storageReadOnly = true;
+  readOnlyFallback._storageError = inspection.error;
+  return readOnlyFallback;
+}
+
+function safeTryReadRaw(key) {
+  try {
+    return { ok: true, value: adapterGetItem(key), error: null };
   } catch (error) {
-    console.warn("Gagal membaca data lokal. State baru digunakan.", error);
-    return createInitialState();
+    return { ok: false, value: null, error };
   }
 }
 
-export function saveState(state, options = {}) {
-  let previousRaw = null;
-  let currentRevision = 0;
+function rollbackStorageState({
+  previousRaw,
+  attemptedRaw,
+  writeThrew,
+  baseRevision = 0,
+  attemptedRevision = 1
+}) {
+  const observedRead = safeTryReadRaw(STORAGE_KEY);
+  if (!observedRead.ok) {
+    return {
+      success: false,
+      verified: false,
+      concurrentTabConflict: false,
+      error: observedRead.error
+    };
+  }
+
+  const observedRaw = observedRead.value;
+
+  if (previousRaw === null || previousRaw === undefined) {
+    if (observedRaw !== null && observedRaw !== undefined && observedRaw !== "" && observedRaw !== attemptedRaw) {
+      return {
+        success: false,
+        verified: false,
+        concurrentTabConflict: true,
+        error: new Error("Rollback dibatalkan: terdeteksi data baru yang ditulis oleh tab lain.")
+      };
+    }
+
+    if (observedRaw !== null && observedRaw !== undefined && observedRaw !== "") {
+      try {
+        adapterRemoveItem(STORAGE_KEY);
+      } catch (rmErr) {
+        return { success: false, verified: false, concurrentTabConflict: false, error: rmErr };
+      }
+      const afterClear = safeTryReadRaw(STORAGE_KEY);
+      if (!afterClear.ok || (afterClear.value !== null && afterClear.value !== undefined && afterClear.value !== "")) {
+        return {
+          success: false,
+          verified: false,
+          concurrentTabConflict: false,
+          error: afterClear.error || new Error("Verifikasi rollback gagal: penyimpanan tidak kembali kosong.")
+        };
+      }
+    }
+
+    return { success: true, verified: true, concurrentTabConflict: false, error: null };
+  }
+
+  if (observedRaw !== null && observedRaw !== previousRaw && observedRaw !== attemptedRaw) {
+    const observedRev = getPersistedRevisionFromRawStrict(observedRaw);
+    const baseRev = Number.isFinite(Number(baseRevision)) ? Number(baseRevision) : 0;
+    const nextRev = Number.isFinite(Number(attemptedRevision)) ? Number(attemptedRevision) : baseRev + 1;
+
+    if (
+      (writeThrew && observedRev !== null && observedRev > baseRev) ||
+      (!writeThrew && observedRev !== null && observedRev >= nextRev)
+    ) {
+      return {
+        success: false,
+        verified: false,
+        concurrentTabConflict: true,
+        error: new Error("Rollback dibatalkan: terdeteksi perubahan lebih baru dari tab lain.")
+      };
+    }
+  }
 
   try {
-    previousRaw = adapterGetItem(STORAGE_KEY);
-    currentRevision = getPersistedRevisionFromRaw(previousRaw);
-  } catch (accessError) {
-    console.error("Penyimpanan lokal tidak dapat diakses saat menyimpan data:", accessError);
+    adapterSetItem(STORAGE_KEY, previousRaw);
+  } catch (rollbackWriteErr) {
+    return {
+      success: false,
+      verified: false,
+      concurrentTabConflict: false,
+      error: rollbackWriteErr
+    };
+  }
+
+  const verifyRead = safeTryReadRaw(STORAGE_KEY);
+  if (!verifyRead.ok || verifyRead.value !== previousRaw) {
+    return {
+      success: false,
+      verified: false,
+      concurrentTabConflict: false,
+      error:
+        verifyRead.error ||
+        new Error("Verifikasi baca-ulang rollback gagal: data tersimpan tidak sesuai dengan state sebelumnya.")
+    };
+  }
+
+  return { success: true, verified: true, concurrentTabConflict: false, error: null };
+}
+
+function buildStaleConflictResponse(inspection, error) {
+  const persisted = inspection.parsed ? normalizeState(inspection.parsed) : createInitialState();
+  persisted._storageRevision = inspection.revision ?? 0;
+  return Object.assign(persisted, {
+    success: false,
+    staleConflict: true,
+    readFailureBlocked: false,
+    rolledBack: false,
+    rollbackVerified: false,
+    rollbackConflict: false,
+    rollbackError: null,
+    revision: inspection.revision ?? 0,
+    error
+  });
+}
+
+export function saveState(state, options = {}) {
+  const forceWrite = Boolean(options && options.force);
+
+  if (!forceWrite && state && state._storageReadOnly === true) {
+    const blockedErr =
+      state._storageError ||
+      new Error("State hasil kegagalan pembacaan bersifat baca-saja dan tidak dapat ditulis kembali.");
     const fallback = createInitialState();
+    fallback._storageRevision = null;
+    fallback._storageStatus = state._storageStatus || "read_only";
+    fallback._storageReadOnly = true;
     return Object.assign(fallback, {
       success: false,
       staleConflict: false,
-      revision: 0,
-      error: accessError
+      readFailureBlocked: true,
+      rolledBack: false,
+      rollbackVerified: false,
+      rollbackConflict: false,
+      rollbackError: null,
+      revision: null,
+      error: blockedErr
     });
   }
 
-  const forceWrite = Boolean(options && options.force);
-  const expectedRevision = options?.expectedRevision;
-  const candidateRevision = Number.isFinite(Number(state?._storageRevision))
-    ? Number(state._storageRevision)
-    : null;
+  const inspection = inspectStoredStorage();
+
+  if (inspection.status === "storage_unavailable") {
+    console.error("Penyimpanan lokal tidak dapat diakses saat menyimpan data:", inspection.error);
+    const fallback = createInitialState();
+    fallback._storageRevision = null;
+    fallback._storageStatus = "storage_unavailable";
+    fallback._storageReadOnly = true;
+    return Object.assign(fallback, {
+      success: false,
+      staleConflict: false,
+      readFailureBlocked: true,
+      rolledBack: false,
+      rollbackVerified: false,
+      rollbackConflict: false,
+      rollbackError: null,
+      revision: null,
+      error: inspection.error
+    });
+  }
+
+  if (!forceWrite && (inspection.status === "corrupt" || inspection.status === "unsupported_version")) {
+    console.error(
+      `Penulisan dibatalkan karena status data lokal saat ini: ${inspection.status}`,
+      inspection.error
+    );
+    const fallback = createInitialState();
+    fallback._storageRevision = null;
+    fallback._storageStatus = inspection.status;
+    fallback._storageReadOnly = true;
+    return Object.assign(fallback, {
+      success: false,
+      staleConflict: false,
+      readFailureBlocked: true,
+      rolledBack: false,
+      rollbackVerified: false,
+      rollbackConflict: false,
+      rollbackError: null,
+      revision: null,
+      error:
+        inspection.error ||
+        new Error("Data lokal tidak dapat dibaca atau menggunakan versi lebih baru; penulisan ditolak.")
+    });
+  }
+
+  const previousRaw = inspection.rawState;
+  const hasExistingData = inspection.hasExistingData;
+  const currentRevision = Number.isFinite(inspection.revision) ? inspection.revision : 0;
 
   if (!forceWrite) {
-    if (expectedRevision !== undefined && expectedRevision !== null && Number(expectedRevision) !== currentRevision) {
-      const conflictErr = new Error(
-        `Konflik penyimpanan: revisi data lokal berubah (diharapkan ${expectedRevision}, aktual ${currentRevision}).`
-      );
-      const persisted = loadState();
-      return Object.assign(persisted, {
-        success: false,
-        staleConflict: true,
-        revision: currentRevision,
-        error: conflictErr
-      });
+    const expectedRevision = options?.expectedRevision;
+    if (expectedRevision !== undefined && expectedRevision !== null) {
+      const expNum = parseFiniteNonNegativeRevision(expectedRevision);
+      if (expNum === null || expNum !== currentRevision) {
+        return buildStaleConflictResponse(
+          inspection,
+          new Error(
+            `Konflik penyimpanan: revisi data lokal berubah (diharapkan ${expectedRevision}, aktual ${currentRevision}).`
+          )
+        );
+      }
     }
 
-    if (candidateRevision !== null && candidateRevision > 0 && candidateRevision < currentRevision) {
-      const conflictErr = new Error(
-        `Konflik penyimpanan: snapshot state lebih lama (revisi ${candidateRevision}) daripada data tersimpan (revisi ${currentRevision}).`
+    const candidateRevision = parseFiniteNonNegativeRevision(state?._storageRevision);
+    if (hasExistingData) {
+      if (candidateRevision === null) {
+        return buildStaleConflictResponse(
+          inspection,
+          new Error(
+            `Konflik penyimpanan: snapshot state tidak memiliki revisi penyimpanan yang valid untuk data existing (revisi aktual ${currentRevision}).`
+          )
+        );
+      }
+      if (currentRevision > 0 && candidateRevision === 0) {
+        return buildStaleConflictResponse(
+          inspection,
+          new Error(
+            `Konflik penyimpanan: revisi state 0 sudah usang dibandingkan data tersimpan (revisi ${currentRevision}).`
+          )
+        );
+      }
+      if (candidateRevision !== currentRevision) {
+        return buildStaleConflictResponse(
+          inspection,
+          new Error(
+            `Konflik penyimpanan: snapshot state lebih lama atau tidak cocok (revisi ${candidateRevision}) dengan data tersimpan (revisi ${currentRevision}).`
+          )
+        );
+      }
+    } else if (candidateRevision !== null && candidateRevision > 0) {
+      return buildStaleConflictResponse(
+        inspection,
+        new Error(
+          `Konflik penyimpanan: snapshot state berevisi ${candidateRevision} tidak cocok dengan penyimpanan kosong.`
+        )
       );
-      const persisted = loadState();
-      return Object.assign(persisted, {
-        success: false,
-        staleConflict: true,
-        revision: currentRevision,
-        error: conflictErr
-      });
     }
   }
 
@@ -590,9 +913,13 @@ export function saveState(state, options = {}) {
     _storageRevision: nextRevision
   });
 
+  let serialized = "";
+  let writeSucceeded = false;
+
   try {
-    const serialized = JSON.stringify(nextState);
+    serialized = JSON.stringify(nextState);
     adapterSetItem(STORAGE_KEY, serialized);
+    writeSucceeded = true;
 
     // Read-after-write verification
     const rawReadBack = adapterGetItem(STORAGE_KEY);
@@ -612,18 +939,22 @@ export function saveState(state, options = {}) {
     return Object.assign(normalizedReadBack, {
       success: true,
       staleConflict: false,
+      readFailureBlocked: false,
+      rolledBack: false,
+      rollbackVerified: false,
+      rollbackConflict: false,
+      rollbackError: null,
       revision: nextRevision,
       error: null
     });
   } catch (error) {
-    // Rollback previous raw data if write partially mutated or read-back verification failed
-    if (previousRaw !== null) {
-      try {
-        adapterSetItem(STORAGE_KEY, previousRaw);
-      } catch (rollbackError) {
-        console.error("Gagal mengembalikan state sebelumnya setelah error simpan:", rollbackError);
-      }
-    }
+    const rollbackRes = rollbackStorageState({
+      previousRaw,
+      attemptedRaw: serialized,
+      writeThrew: !writeSucceeded,
+      baseRevision: currentRevision,
+      attemptedRevision: nextRevision
+    });
 
     if (error.name === "QuotaExceededError" || error.code === 22) {
       console.error("Local Storage kuota penuh saat menyimpan data.", error);
@@ -633,7 +964,12 @@ export function saveState(state, options = {}) {
 
     let persistedFallback;
     try {
-      persistedFallback = previousRaw ? normalizeState(JSON.parse(previousRaw)) : createInitialState();
+      const currentAfterRollback = safeTryReadRaw(STORAGE_KEY);
+      if (currentAfterRollback.ok && currentAfterRollback.value) {
+        persistedFallback = normalizeState(JSON.parse(currentAfterRollback.value));
+      } else {
+        persistedFallback = previousRaw ? normalizeState(JSON.parse(previousRaw)) : createInitialState();
+      }
     } catch {
       persistedFallback = createInitialState();
     }
@@ -641,6 +977,11 @@ export function saveState(state, options = {}) {
     return Object.assign(persistedFallback, {
       success: false,
       staleConflict: false,
+      readFailureBlocked: false,
+      rolledBack: rollbackRes.success,
+      rollbackVerified: rollbackRes.verified,
+      rollbackConflict: Boolean(rollbackRes.concurrentTabConflict),
+      rollbackError: rollbackRes.error || null,
       revision: currentRevision,
       error
     });
@@ -654,30 +995,121 @@ export function getSafetySnapshotKey() {
 export function createSafetySnapshot(existingRaw) {
   try {
     const raw = existingRaw !== undefined ? existingRaw : adapterGetItem(STORAGE_KEY);
-    const snapshotValue = raw !== null ? raw : "__EMPTY__";
+    const snapshotValue = raw !== null && raw !== undefined ? raw : "__EMPTY__";
     adapterSetItem(SAFETY_SNAPSHOT_KEY, snapshotValue);
-    return { success: true, snapshot: snapshotValue };
+
+    const readBack = adapterGetItem(SAFETY_SNAPSHOT_KEY);
+    if (readBack !== snapshotValue) {
+      return {
+        success: false,
+        verified: false,
+        error: new Error("Verifikasi baca-ulang snapshot pengaman gagal: isi snapshot tidak cocok.")
+      };
+    }
+
+    return { success: true, verified: true, snapshot: snapshotValue };
   } catch (error) {
     console.error("Gagal menyimpan snapshot pengaman:", error);
-    return { success: false, error };
+    return { success: false, verified: false, error };
   }
 }
 
-export function restoreSafetySnapshot() {
+export function restoreSafetySnapshot(options = {}) {
   try {
     const snapshotRaw = adapterGetItem(SAFETY_SNAPSHOT_KEY);
-    if (snapshotRaw === null) {
-      return { success: false, error: new Error("Snapshot pengaman tidak ditemukan.") };
+    if (snapshotRaw === null || snapshotRaw === undefined) {
+      return {
+        success: false,
+        verified: false,
+        concurrentTabConflict: false,
+        error: new Error("Snapshot pengaman tidak ditemukan.")
+      };
     }
+
+    const previousRaw = snapshotRaw === "__EMPTY__" ? null : snapshotRaw;
+
+    if (options && options.fromFailedOperation) {
+      const rollbackRes = rollbackStorageState({
+        previousRaw,
+        ...options.fromFailedOperation
+      });
+      if (!rollbackRes.success || !rollbackRes.verified) {
+        return {
+          success: false,
+          verified: false,
+          concurrentTabConflict: Boolean(rollbackRes.concurrentTabConflict),
+          error: rollbackRes.error || new Error("Gagal memulihkan snapshot pengaman secara terverifikasi.")
+        };
+      }
+      return {
+        success: true,
+        verified: true,
+        concurrentTabConflict: false,
+        state: previousRaw === null ? createInitialState() : JSON.parse(previousRaw)
+      };
+    }
+
+    const snapshotRev = previousRaw === null ? 0 : (getPersistedRevisionFromRawStrict(previousRaw) ?? 0);
+    const observedRead = safeTryReadRaw(STORAGE_KEY);
+    if (!observedRead.ok) {
+      return {
+        success: false,
+        verified: false,
+        concurrentTabConflict: false,
+        error: observedRead.error
+      };
+    }
+
+    const observedRaw = observedRead.value;
+    if (!options?.force && observedRaw !== null && observedRaw !== previousRaw) {
+      const observedRev = getPersistedRevisionFromRawStrict(observedRaw);
+      const isExpectedAttempt = Boolean(options?.attemptedRaw && observedRaw === options.attemptedRaw);
+      if (!isExpectedAttempt && observedRev !== null && observedRev > snapshotRev) {
+        return {
+          success: false,
+          verified: false,
+          concurrentTabConflict: true,
+          error: new Error(
+            "Pemulihan snapshot dibatalkan karena terdeteksi perubahan lebih baru dari tab lain."
+          )
+        };
+      }
+    }
+
     if (snapshotRaw === "__EMPTY__") {
       adapterRemoveItem(STORAGE_KEY);
-      return { success: true, state: createInitialState() };
+      const afterClear = safeTryReadRaw(STORAGE_KEY);
+      if (!afterClear.ok || (afterClear.value !== null && afterClear.value !== undefined && afterClear.value !== "")) {
+        return {
+          success: false,
+          verified: false,
+          concurrentTabConflict: false,
+          error: afterClear.error || new Error("Verifikasi rollback gagal: penyimpanan tidak kembali kosong.")
+        };
+      }
+      return { success: true, verified: true, concurrentTabConflict: false, state: createInitialState() };
     }
+
     adapterSetItem(STORAGE_KEY, snapshotRaw);
-    return { success: true, state: JSON.parse(snapshotRaw) };
+    const readBack = adapterGetItem(STORAGE_KEY);
+    if (readBack !== snapshotRaw) {
+      return {
+        success: false,
+        verified: false,
+        concurrentTabConflict: false,
+        error: new Error("Verifikasi baca-ulang rollback gagal: data tersimpan tidak sesuai dengan snapshot pengaman.")
+      };
+    }
+
+    return {
+      success: true,
+      verified: true,
+      concurrentTabConflict: false,
+      state: JSON.parse(snapshotRaw)
+    };
   } catch (error) {
     console.error("Gagal memulihkan snapshot pengaman:", error);
-    return { success: false, error };
+    return { success: false, verified: false, concurrentTabConflict: false, error };
   }
 }
 
@@ -744,14 +1176,34 @@ export function verifyPersistedIntegrity(candidate, readBack) {
     }
 
     const readBackMap = new Map();
-    readBackList.forEach((item, idx) => {
-      const key = item && item.id ? String(item.id) : `__idx_${idx}`;
+    for (let idx = 0; idx < readBackList.length; idx++) {
+      const item = readBackList[idx];
+      const hasId = Boolean(item && typeof item.id === "string" && item.id.trim() !== "");
+      const key = hasId ? item.id : `__idx_${idx}`;
+      if (hasId && readBackMap.has(key)) {
+        return {
+          valid: false,
+          error: `Integritas identitas duplikat pada koleksi ${col} (ID: ${key}) dalam data tersimpan.`
+        };
+      }
       readBackMap.set(key, item);
-    });
+    }
 
+    const seenCandidateIds = new Set();
     for (let i = 0; i < candidateList.length; i++) {
       const item = candidateList[i];
-      const key = item && item.id ? String(item.id) : `__idx_${i}`;
+      const hasId = Boolean(item && typeof item.id === "string" && item.id.trim() !== "");
+      const key = hasId ? item.id : `__idx_${i}`;
+      if (hasId) {
+        if (seenCandidateIds.has(key)) {
+          return {
+            valid: false,
+            error: `Integritas identitas duplikat pada koleksi ${col} (ID: ${key}) dalam data kandidat.`
+          };
+        }
+        seenCandidateIds.add(key);
+      }
+
       const readBackItem = readBackMap.get(key);
 
       if (!readBackItem) {
@@ -778,14 +1230,31 @@ export function replaceState(state) {
   let currentRevision = 0;
   try {
     previousRaw = adapterGetItem(STORAGE_KEY);
-    currentRevision = getPersistedRevisionFromRaw(previousRaw);
-  } catch {}
-
-  const snapshotRes = createSafetySnapshot(previousRaw);
-  if (!snapshotRes.success) {
+    currentRevision = getPersistedRevisionFromRawStrict(previousRaw) ?? 0;
+  } catch (readError) {
+    console.error("Pembacaan data sebelumnya gagal saat replaceState:", readError);
     return {
       success: false,
       state: null,
+      readFailureBlocked: true,
+      rolledBack: false,
+      rollbackVerified: false,
+      rollbackConflict: false,
+      rollbackError: null,
+      error: readError
+    };
+  }
+
+  const snapshotRes = createSafetySnapshot(previousRaw);
+  if (!snapshotRes.success || !snapshotRes.verified) {
+    return {
+      success: false,
+      state: null,
+      readFailureBlocked: false,
+      rolledBack: false,
+      rollbackVerified: false,
+      rollbackConflict: false,
+      rollbackError: null,
       error: snapshotRes.error || new Error("Gagal menyimpan snapshot pengaman sebelum pemulihan.")
     };
   }
@@ -799,16 +1268,33 @@ export function replaceState(state) {
     });
     nextState._storageRevision = nextRevision;
   } catch (normError) {
-    restoreSafetySnapshot();
+    const rollbackRes = restoreSafetySnapshot({
+      fromFailedOperation: {
+        attemptedRaw: "",
+        writeThrew: true,
+        baseRevision: currentRevision,
+        attemptedRevision: nextRevision
+      }
+    });
     return {
       success: false,
       state: null,
+      readFailureBlocked: false,
+      rolledBack: rollbackRes.success,
+      rollbackVerified: rollbackRes.verified,
+      rollbackConflict: Boolean(rollbackRes.concurrentTabConflict),
+      rollbackError: rollbackRes.error || null,
       error: normError
     };
   }
 
+  let serializedNext = "";
+  let writeSucceeded = false;
+
   try {
-    adapterSetItem(STORAGE_KEY, JSON.stringify(nextState));
+    serializedNext = JSON.stringify(nextState);
+    adapterSetItem(STORAGE_KEY, serializedNext);
+    writeSucceeded = true;
 
     const rawReadBack = adapterGetItem(STORAGE_KEY);
     if (!rawReadBack) {
@@ -828,18 +1314,18 @@ export function replaceState(state) {
     return {
       success: true,
       state: normalizedReadBack,
+      revision: nextRevision,
       error: null
     };
   } catch (error) {
-    restoreSafetySnapshot();
-
-    if (previousRaw !== null) {
-      try {
-        adapterSetItem(STORAGE_KEY, previousRaw);
-      } catch (rollbackError) {
-        console.error("Gagal mengembalikan state penyimpanan lokal sebelumnya:", rollbackError);
+    const rollbackRes = restoreSafetySnapshot({
+      fromFailedOperation: {
+        attemptedRaw: serializedNext,
+        writeThrew: !writeSucceeded,
+        baseRevision: currentRevision,
+        attemptedRevision: nextRevision
       }
-    }
+    });
 
     if (error.name === "QuotaExceededError" || error.code === 22) {
       console.error("Local Storage kuota hampir penuh saat memulihkan data.", error);
@@ -850,9 +1336,72 @@ export function replaceState(state) {
     return {
       success: false,
       state: null,
+      readFailureBlocked: false,
+      rolledBack: rollbackRes.success,
+      rollbackVerified: rollbackRes.verified,
+      rollbackConflict: Boolean(rollbackRes.concurrentTabConflict),
+      rollbackError: rollbackRes.error || null,
       error
     };
   }
+}
+
+export function runSafeStartupMigration(initialLoad) {
+  if (!initialLoad || initialLoad.status !== "ok" || !initialLoad.needsMigration) {
+    return {
+      migrated: false,
+      success: true,
+      state: initialLoad?.state || null,
+      status: initialLoad?.status || "skipped",
+      error: null
+    };
+  }
+
+  const snapRes = createSafetySnapshot(initialLoad.rawState);
+  if (!snapRes.success || !snapRes.verified) {
+    return {
+      migrated: false,
+      success: false,
+      status: "migration_snapshot_failed",
+      rawState: initialLoad.rawState,
+      rolledBack: false,
+      rollbackVerified: false,
+      error: snapRes.error || new Error("Gagal membuat snapshot pengaman sebelum migrasi data.")
+    };
+  }
+
+  const migratedSave = saveState(initialLoad.state, { force: true });
+  if (!migratedSave || migratedSave.success === false) {
+    let rolledBack = Boolean(migratedSave?.rolledBack);
+    let rollbackVerified = Boolean(migratedSave?.rollbackVerified);
+    let rollbackConflict = Boolean(migratedSave?.rollbackConflict);
+
+    if (!rollbackVerified && !rollbackConflict) {
+      const snapRestore = restoreSafetySnapshot();
+      rolledBack = Boolean(snapRestore.success);
+      rollbackVerified = Boolean(snapRestore.verified);
+      rollbackConflict = Boolean(snapRestore.concurrentTabConflict);
+    }
+
+    return {
+      migrated: false,
+      success: false,
+      status: "migration_failed",
+      rawState: initialLoad.rawState,
+      rolledBack,
+      rollbackVerified,
+      rollbackConflict,
+      error: migratedSave?.error || new Error("Gagal menyimpan hasil migrasi skema data lokal.")
+    };
+  }
+
+  return {
+    migrated: true,
+    success: true,
+    status: "migrated",
+    state: migratedSave,
+    error: null
+  };
 }
 
 export function getStorageKey() {

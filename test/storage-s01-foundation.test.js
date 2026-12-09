@@ -53,6 +53,10 @@ import {
   replaceState,
   getStorageKey,
   getSafetySnapshot,
+  getSafetySnapshotKey,
+  createSafetySnapshot,
+  restoreSafetySnapshot,
+  runSafeStartupMigration,
   verifyPersistedIntegrity,
   setStorageAdapter,
   _resetStorageAdapterForTesting
@@ -66,7 +70,10 @@ import {
 import {
   detectSubstantialChanges,
   diffCollectionById,
+  extractCanonicalSubstantialState,
   summarizeDeletedTombstones,
+  validateCollectionRecordIdentities,
+  RecordIdentityError,
   SUBSTANTIAL_COLLECTION_NAMES
 } from "../src/storage/change-detection.js";
 import { createRepositoryContext } from "../src/repositories/repository-context.js";
@@ -414,4 +421,309 @@ test("S01-11: Service worker enforces strict same-origin scope and bypasses Gemi
   });
   assert.equal(appResponded, true, "Must handle same-origin scoped app assets on GitHub Pages subpath");
   assert.equal(fetchCalled, 1);
+});
+
+test("S01.1-1: Rejects stale revision 0, missing revision, and mismatched expectedRevision 0 on existing data", () => {
+  resetAll();
+  const initial = saveState({ ...createInitialState(), students: [{ id: "s1", name: "Siswa Asli" }] });
+  assert.equal(initial.success, true);
+  assert.equal(initial.revision, 1);
+
+  const second = saveState({
+    ...loadState(),
+    students: [{ id: "s1", name: "Siswa Revisi 2" }]
+  });
+  assert.equal(second.success, true);
+  assert.equal(second.revision, 2);
+
+  // Revision 0 must be rejected against existing revision >= 1
+  const revZeroAttempt = saveState({
+    ...createInitialState(),
+    _storageRevision: 0,
+    students: [{ id: "s1", name: "Timpa Rev 0" }]
+  });
+  assert.equal(revZeroAttempt.success, false);
+  assert.equal(revZeroAttempt.staleConflict, true);
+
+  // Missing _storageRevision must be rejected against existing data
+  const missingRevAttempt = saveState({
+    ...createInitialState(),
+    students: [{ id: "s1", name: "Timpa Tanpa Revisi" }]
+  });
+  assert.equal(missingRevAttempt.success, false);
+  assert.equal(missingRevAttempt.staleConflict, true);
+
+  // expectedRevision: 0 must be rejected against existing revision 2
+  const expectedZeroAttempt = saveState(
+    { ...loadState(), students: [{ id: "s1", name: "Timpa Expected 0" }] },
+    { expectedRevision: 0 }
+  );
+  assert.equal(expectedZeroAttempt.success, false);
+  assert.equal(expectedZeroAttempt.staleConflict, true);
+
+  assert.equal(loadState().students[0].name, "Siswa Revisi 2");
+});
+
+test("S01.1-2: Distinguishes empty vs read failure/corrupt/unsupported and blocks write-back & replaceState on read failure", () => {
+  resetAll();
+  const key = getStorageKey();
+
+  // Empty storage is distinguishable and writable
+  assert.equal(loadStateWithStatus().status, "empty");
+  const emptyLoaded = loadState();
+  assert.equal(emptyLoaded._storageStatus, "empty");
+  assert.equal(emptyLoaded._storageReadOnly, false);
+
+  // Corrupt JSON fallback must not be writable back as empty state
+  const corruptRaw = "{corrupt-raw-payload";
+  memoryStorage.set(key, corruptRaw);
+  const corruptFallback = loadState();
+  assert.equal(corruptFallback._storageStatus, "corrupt");
+  assert.equal(corruptFallback._storageReadOnly, true);
+  assert.equal(corruptFallback._storageRevision, null);
+
+  const saveFromCorrupt = saveState({
+    ...corruptFallback,
+    students: [{ id: "s-overwrite", name: "Jangan Timpa" }]
+  });
+  assert.equal(saveFromCorrupt.success, false);
+  assert.equal(saveFromCorrupt.readFailureBlocked, true);
+  assert.equal(memoryStorage.get(key), corruptRaw);
+
+  // Read failure before load/save/replaceState aborts safely without creating __EMPTY__ snapshot
+  const safeData = JSON.stringify({ schemaVersion: 8, _storageRevision: 3, students: [{ id: "s-ok", name: "Aman" }] });
+  memoryStorage.set(key, safeData);
+  failReadError = new Error("Read I/O failure");
+
+  const ioFallback = loadState();
+  assert.equal(ioFallback._storageStatus, "storage_unavailable");
+  assert.equal(ioFallback._storageReadOnly, true);
+  assert.equal(saveState(ioFallback).readFailureBlocked, true);
+
+  const replaceAborted = replaceState({ ...createInitialState(), students: [{ id: "s-new", name: "Baru" }] });
+  assert.equal(replaceAborted.success, false);
+  assert.equal(replaceAborted.readFailureBlocked, true);
+
+  failReadError = null;
+  assert.equal(memoryStorage.get(key), safeData);
+  assert.equal(memoryStorage.has(getSafetySnapshotKey()), false);
+});
+
+test("S01.1-3: Aborts restore when safety snapshot fails read-back verification", () => {
+  resetAll();
+  const key = getStorageKey();
+  const snapKey = getSafetySnapshotKey();
+
+  replaceState({ ...createInitialState(), students: [{ id: "s-keep", name: "Tetap Aman" }] });
+  const safeRaw = memoryStorage.get(key);
+
+  const backing = new Map(memoryStorage);
+  setStorageAdapter({
+    getItem: (k) => {
+      if (k === snapKey) {
+        return "corrupted-or-truncated-snapshot";
+      }
+      return backing.has(k) ? backing.get(k) : null;
+    },
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k)
+  });
+
+  const directSnap = createSafetySnapshot(safeRaw);
+  assert.equal(directSnap.success, false);
+  assert.equal(directSnap.verified, false);
+
+  const replaceRes = replaceState({ ...createInitialState(), students: [{ id: "s-bad", name: "Jangan Masuk" }] });
+  assert.equal(replaceRes.success, false);
+  assert.equal(backing.get(key), safeRaw);
+});
+
+test("S01.1-4: Detects rollback failure and preserves newer concurrent tab changes during rollback", () => {
+  resetAll();
+  const key = getStorageKey();
+  const snapKey = getSafetySnapshotKey();
+
+  const initialSave = saveState({ ...createInitialState(), students: [{ id: "s-1", name: "Versi 1" }] });
+  assert.equal(initialSave.success, true);
+  const v1Raw = memoryStorage.get(key);
+
+  // Case A: Rollback read-back verification fails (reports verified: false accurately)
+  const backingA = new Map([[key, v1Raw], [snapKey, v1Raw]]);
+  let failRollbackVerification = false;
+  setStorageAdapter({
+    getItem: (k) => {
+      if (failRollbackVerification && k === key) {
+        return JSON.stringify({ schemaVersion: 8, students: [{ id: "s-corrupt", name: "Mismatch" }] });
+      }
+      return backingA.has(k) ? backingA.get(k) : null;
+    },
+    setItem: (k, v) => {
+      if (k === key && failRollbackVerification === "throw") {
+        throw new Error("Rollback write failure");
+      }
+      backingA.set(k, String(v));
+    },
+    removeItem: (k) => backingA.delete(k)
+  });
+
+  failRollbackVerification = true;
+  const badRestore = restoreSafetySnapshot();
+  assert.equal(badRestore.success, false);
+  assert.equal(badRestore.verified, false);
+
+  failRollbackVerification = "throw";
+  const thrownRestore = restoreSafetySnapshot();
+  assert.equal(thrownRestore.success, false);
+  assert.equal(thrownRestore.verified, false);
+
+  // Case B: Concurrent newer tab update must NOT be overwritten when rollback executes
+  resetAll();
+  saveState({ ...createInitialState(), students: [{ id: "s-1", name: "Tab A Awal" }] });
+  const tabAInitialRaw = memoryStorage.get(key);
+
+  const tabBNewerState = {
+    ...createInitialState(),
+    _storageRevision: 5,
+    students: [{ id: "s-1", name: "Tab B Terbaru" }]
+  };
+  const tabBNewerRaw = JSON.stringify(tabBNewerState);
+
+  const backingB = new Map([[key, tabAInitialRaw]]);
+  let readPhase = 0;
+  setStorageAdapter({
+    getItem: (k) => {
+      if (k === key) {
+        readPhase += 1;
+        // Phase 1: initial read in saveState -> Tab A raw (rev 1)
+        // Phase 2: read-back check -> simulate Tab B wrote rev 5 concurrently
+        // Phase 3: rollback pre-check -> Tab B rev 5 is present
+        if (readPhase >= 2) {
+          return backingB.get(k);
+        }
+      }
+      return backingB.has(k) ? backingB.get(k) : null;
+    },
+    setItem: (k, v) => {
+      if (k === key) {
+        // Simulate Tab B overtaking storage right before/during Tab A write failure
+        backingB.set(k, tabBNewerRaw);
+        throw new Error("Tab A write failed after Tab B updated");
+      }
+      backingB.set(k, String(v));
+    },
+    removeItem: (k) => backingB.delete(k)
+  });
+
+  const tabAFailedSave = saveState({
+    ...JSON.parse(tabAInitialRaw),
+    students: [{ id: "s-1", name: "Tab A Gagal" }]
+  });
+  assert.equal(tabAFailedSave.success, false);
+  assert.equal(tabAFailedSave.rolledBack, false);
+  assert.equal(tabAFailedSave.rollbackConflict, true);
+  assert.equal(backingB.get(key), tabBNewerRaw);
+});
+
+test("S01.1-5: Change detection halts on duplicate or invalid record IDs without dropping records", () => {
+  const prev = {
+    ...createInitialState(),
+    students: [
+      { id: "s1", name: "Budi" },
+      { id: "s2", name: "Siti" }
+    ]
+  };
+  const dupNext = {
+    ...createInitialState(),
+    students: [
+      { id: "s1", name: "Budi Pertama" },
+      { id: "s1", name: "Budi Duplikat" }
+    ]
+  };
+
+  const identityCheck = validateCollectionRecordIdentities(dupNext.students, "students", "next");
+  assert.equal(identityCheck.valid, false);
+  assert.equal(identityCheck.issues[0].type, "duplicate_id");
+  assert.equal(identityCheck.issues[0].id, "s1");
+
+  assert.throws(
+    () => diffCollectionById(prev.students, dupNext.students, { collectionName: "students" }),
+    (err) => err instanceof RecordIdentityError && err.collection === "students"
+  );
+  assert.throws(
+    () => detectSubstantialChanges(prev, dupNext),
+    (err) => err instanceof RecordIdentityError
+  );
+  assert.throws(
+    () => extractCanonicalSubstantialState(dupNext),
+    (err) => err instanceof RecordIdentityError
+  );
+  assert.throws(
+    () => summarizeDeletedTombstones(prev, dupNext),
+    (err) => err instanceof RecordIdentityError
+  );
+  assert.throws(
+    () => hasSubstantialDataChanged(prev, dupNext),
+    (err) => err instanceof RecordIdentityError
+  );
+
+  // Invalid / blank ID must also halt instead of synthesizing __anon_*
+  const invalidIdNext = {
+    ...createInitialState(),
+    students: [{ id: "   ", name: "Tanpa ID" }]
+  };
+  assert.throws(
+    () => detectSubstantialChanges(prev, invalidIdNext),
+    (err) => err instanceof RecordIdentityError && err.issues[0].type === "invalid_id"
+  );
+});
+
+test("S01.1-6: Protects original legacy data when startup schema migration snapshot or save fails", () => {
+  resetAll();
+  const key = getStorageKey();
+  const legacyRaw = JSON.stringify({
+    schemaVersion: 4,
+    classes: [{ id: "c-legacy", name: "Kelas 4 Lama" }],
+    students: [{ id: "s-legacy", name: "Siswa Lama", classId: "c-legacy" }]
+  });
+  memoryStorage.set(key, legacyRaw);
+
+  const initialLoad = loadStateWithStatus();
+  assert.equal(initialLoad.status, "ok");
+  assert.equal(initialLoad.needsMigration, true);
+
+  // Scenario A: Snapshot creation fails -> migration aborted, raw legacy untouched
+  const origSet = globalThis.window.localStorage.setItem;
+  globalThis.window.localStorage.setItem = (k, v) => {
+    if (k === getSafetySnapshotKey()) {
+      throw new Error("Snapshot disk full");
+    }
+    origSet(k, v);
+  };
+  const snapFailRes = runSafeStartupMigration(initialLoad);
+  globalThis.window.localStorage.setItem = origSet;
+
+  assert.equal(snapFailRes.success, false);
+  assert.equal(snapFailRes.status, "migration_snapshot_failed");
+  assert.equal(memoryStorage.get(key), legacyRaw);
+
+  // Scenario B: Migration save fails -> rollback restores exact legacy raw data & verifies it
+  const backing = new Map([[key, legacyRaw]]);
+  setStorageAdapter({
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => {
+      if (k === key && typeof v === "string" && v.includes('"schemaVersion":8')) {
+        throw new Error("QuotaExceededError during V8 migration write");
+      }
+      backing.set(k, String(v));
+    },
+    removeItem: (k) => backing.delete(k)
+  });
+
+  const migFailRes = runSafeStartupMigration(initialLoad);
+  assert.equal(migFailRes.success, false);
+  assert.equal(migFailRes.status, "migration_failed");
+  assert.equal(migFailRes.rollbackVerified, true);
+  assert.equal(migFailRes.rawState, legacyRaw);
+  assert.equal(backing.get(key), legacyRaw);
+  assert.equal(backing.get(getSafetySnapshotKey()), legacyRaw);
 });

@@ -61,9 +61,17 @@ const CREDENTIAL_AND_RUNTIME_KEYS = new Set([
   "password",
   "secret",
   "_storageRevision",
+  "_storageStatus",
+  "_storageReadOnly",
+  "_storageError",
   "success",
   "error",
   "staleConflict",
+  "readFailureBlocked",
+  "rolledBack",
+  "rollbackVerified",
+  "rollbackConflict",
+  "rollbackError",
   "revision"
 ]);
 

@@ -17,8 +17,7 @@ import {
   loadState,
   loadStateWithStatus,
   saveState,
-  createSafetySnapshot,
-  restoreSafetySnapshot
+  runSafeStartupMigration
 } from "./storage/storage.js";
 import { createRepositoryContext } from "./repositories/repository-context.js";
 import { SessionManager } from "./services/session-manager.js";
@@ -1682,10 +1681,15 @@ async function importData(fileOrText) {
     const result = importStateFromJson(text);
     if (!result || !result.success) {
       const errMsg = formatSafeRestoreError(result?.error);
-      showToast("Pemulihan data gagal. Data lokal tetap aman.", 3500);
+      const rollbackNote = result?.rollbackConflict
+        ? "Perubahan terbaru dari tab lain dipertahankan agar tidak tertimpa."
+        : result?.rollbackVerified === false
+          ? "Peringatan: verifikasi pemulihan rollback otomatis gagal. Periksa atau unduh salinan cadangan sebelum mencoba lagi."
+          : "Data sebelumnya tetap dipertahankan secara utuh.";
+      showToast("Pemulihan data gagal. Periksa pesan diagnostik.", 3500);
       await showInfoModal({
         title: "Pemulihan Data Gagal",
-        message: `${errMsg}\n\nData sebelumnya tetap dipertahankan secara utuh.`,
+        message: `${errMsg}\n\n${rollbackNote}`,
         buttonText: "Tutup",
         tone: "error"
       });
@@ -2173,27 +2177,16 @@ if (typeof window !== "undefined") {
   window.addEventListener("offline", () => renderApp());
 
   if (!startupIssue && initialStorageLoad.status === "ok" && initialStorageLoad.needsMigration) {
-    const snapRes = createSafetySnapshot(initialStorageLoad.rawState);
-    if (!snapRes.success) {
+    const migRes = runSafeStartupMigration(initialStorageLoad);
+    if (!migRes.success) {
       startupIssue = {
         stage: "storage-init",
-        status: "migration_snapshot_failed",
-        rawState: initialStorageLoad.rawState,
-        error: snapRes.error || new Error("Gagal membuat snapshot pengaman sebelum migrasi data.")
+        status: migRes.status || "migration_failed",
+        rawState: migRes.rawState || initialStorageLoad.rawState,
+        error: migRes.error || new Error("Gagal menyimpan hasil migrasi skema data lokal.")
       };
-    } else {
-      const migratedSave = saveState(appState, { force: true });
-      if (!migratedSave || migratedSave.success === false) {
-        restoreSafetySnapshot();
-        startupIssue = {
-          stage: "storage-init",
-          status: "migration_failed",
-          rawState: initialStorageLoad.rawState,
-          error: migratedSave?.error || new Error("Gagal menyimpan hasil migrasi skema data lokal.")
-        };
-      } else {
-        appState = migratedSave;
-      }
+    } else if (migRes.state) {
+      appState = migRes.state;
     }
   }
   renderApp();
