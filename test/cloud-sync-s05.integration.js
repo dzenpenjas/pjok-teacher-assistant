@@ -269,7 +269,7 @@ test("S05 syncs two real Supabase accounts and devices against disposable S04", 
       online: () => deviceA2Online
     });
     await updateStudent(deviceA2.workspaceId, offlineStudentId, { label: "Offline local save" });
-    assert.equal((await deviceA2.sync.sync()).status, "offline-locally-saved");
+    assert.equal((await deviceA2.sync.sync()).status, "offline");
     assert.equal(deviceA2.sync.getStatus().pendingCount, 1);
     deviceA2Online = true;
     assert.equal((await deviceA2.sync.sync()).status, "synced");
