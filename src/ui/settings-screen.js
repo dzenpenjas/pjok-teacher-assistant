@@ -7,6 +7,14 @@ import {
   removeGeminiApiKey
 } from "../services/gemini-api-key-storage.js";
 import {
+  DEFAULT_GEMINI_MODEL,
+  discoverGeminiModels,
+  getCachedGeminiModelCatalog,
+  getGeminiModelPreferences,
+  setGeminiModelPreferences,
+  resolveGeminiModel
+} from "../services/gemini-model-service.js";
+import {
   getPwaInstallState,
   promptPwaInstall,
   subscribePwaInstallState,
@@ -122,7 +130,10 @@ export function renderSettingsScreen(state, actions, options = {}) {
     }
   }
 
-  // --- SECTION AI: GEMINI API KEY CONFIGURATION ---
+  // --- SECTION AI: GEMINI API KEY & MODEL CONFIGURATION ---
+  let isRefreshingModels = false;
+  let modelRefreshError = "";
+
   function renderAiSection(target) {
     const card = createElement("section", "settings-card");
     const header = createElement("div", "settings-card-header");
@@ -131,7 +142,7 @@ export function renderSettingsScreen(state, actions, options = {}) {
       createElement(
         "p",
         "screen-copy",
-        "API key digunakan untuk fitur AI seperti pembuatan rubrik dan draf laporan siswa."
+        "API key dan pilihan model digunakan untuk fitur AI seperti pembuatan rubrik dan draf laporan siswa."
       )
     );
     card.append(header);
@@ -182,6 +193,7 @@ export function renderSettingsScreen(state, actions, options = {}) {
         return;
       }
       keyInput.value = "";
+      modelRefreshError = "";
       showToast("API Key dihapus");
       render();
     });
@@ -198,6 +210,7 @@ export function renderSettingsScreen(state, actions, options = {}) {
       }
       const saved = setGeminiApiKey(val);
       if (saved) {
+        modelRefreshError = "";
         showToast("API Key disimpan");
         render();
       } else {
@@ -205,8 +218,203 @@ export function renderSettingsScreen(state, actions, options = {}) {
       }
     });
 
-    card.append(form, createElement("p", "text-subtle text-xs",
-      "Key disimpan di browser atau aplikasi ini. Saat Anda memakai fitur AI, data yang dipilih dikirim langsung ke Google Gemini. Gunakan key pribadi dan hindari menyimpannya di perangkat bersama."));
+    card.append(form);
+
+    // Model Selection & Discovery Block
+    const modelPrefs = getGeminiModelPreferences(storedKey);
+    const cachedCatalog = hasKey ? getCachedGeminiModelCatalog(storedKey, { allowExpired: true }) : null;
+    const resolvedModel = resolveGeminiModel({
+      apiKey: storedKey,
+      catalog: cachedCatalog,
+      prefs: modelPrefs
+    });
+    const catalogModels = Array.isArray(cachedCatalog?.models) ? cachedCatalog.models : [];
+
+    const modelSection = createElement(
+      "div",
+      "mt-5 pt-4 border-t border-slate-200 dark:border-slate-700 space-y-3"
+    );
+    modelSection.append(createElement("h3", "font-bold text-sm", "Model AI Gemini"));
+
+    const activeModelInfo = createElement(
+      "div",
+      `p-3 rounded-lg border text-xs space-y-1 ${
+        resolvedModel.mode === "manual" && resolvedModel.isAvailable === false
+          ? "bg-amber-50 border-amber-200 text-amber-900 dark:bg-amber-950/40 dark:border-amber-800 dark:text-amber-200"
+          : "bg-slate-50 border-slate-200 text-slate-800 dark:bg-slate-800/60 dark:border-slate-700 dark:text-slate-200"
+      }`
+    );
+    activeModelInfo.append(
+      createElement(
+        "p",
+        "font-semibold",
+        `Model Aktif: ${resolvedModel.modelId || DEFAULT_GEMINI_MODEL} (${resolvedModel.mode === "manual" ? "Manual" : "Otomatis"})`
+      )
+    );
+
+    if (cachedCatalog && catalogModels.length > 0) {
+      const updatedLabel = cachedCatalog.fetchedAt
+        ? new Date(cachedCatalog.fetchedAt).toLocaleString()
+        : "-";
+      const expiryLabel = cachedCatalog.isExpired ? " (perlu pembaruan)" : "";
+      activeModelInfo.append(
+        createElement(
+          "p",
+          "text-subtle text-xs",
+          `Daftar model tersedia: ${catalogModels.length} model • Terakhir diperbarui: ${updatedLabel}${expiryLabel}`
+        )
+      );
+    } else {
+      activeModelInfo.append(
+        createElement(
+          "p",
+          "text-subtle text-xs",
+          hasKey
+            ? `Daftar model belum diperbarui dari Google. Standar awal: ${DEFAULT_GEMINI_MODEL}.`
+            : "Simpan API Key terlebih dahulu untuk memeriksa daftar model yang tersedia."
+        )
+      );
+    }
+
+    if (resolvedModel.availabilityWarning) {
+      activeModelInfo.append(
+        createElement("p", "text-amber-800 dark:text-amber-300 text-xs font-medium", `⚠️ ${resolvedModel.availabilityWarning}`)
+      );
+    }
+    if (modelRefreshError) {
+      activeModelInfo.append(
+        createElement("p", "text-red-700 dark:text-red-300 text-xs font-medium", `⚠️ ${modelRefreshError}`)
+      );
+    }
+    modelSection.append(activeModelInfo);
+
+    const modeField = createElement("label", "field");
+    modeField.append(createElement("span", "field-label", "Mode Pemilihan Model"));
+    const modeSelect = document.createElement("select");
+    modeSelect.name = "aiModelMode";
+    modeSelect.className = "input-text";
+
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "auto";
+    autoOpt.textContent = "Otomatis (Pilih model stabil terbaik)";
+    autoOpt.selected = modelPrefs.mode !== "manual";
+
+    const manualOpt = document.createElement("option");
+    manualOpt.value = "manual";
+    manualOpt.textContent = "Manual (Gunakan model pilihan sendiri)";
+    manualOpt.selected = modelPrefs.mode === "manual";
+
+    modeSelect.append(autoOpt, manualOpt);
+    modeSelect.addEventListener("change", (e) => {
+      const nextMode = e.target.value === "manual" ? "manual" : "auto";
+      const updates = { mode: nextMode };
+      if (nextMode === "manual" && !modelPrefs.manualModelId) {
+        updates.manualModelId = resolvedModel.modelId || DEFAULT_GEMINI_MODEL;
+      }
+      setGeminiModelPreferences(updates, storedKey);
+      showToast(nextMode === "manual" ? "Mode pemilihan model: Manual" : "Mode pemilihan model: Otomatis");
+      render();
+    });
+    modeField.append(modeSelect);
+    modelSection.append(modeField);
+
+    const modelField = createElement("label", "field");
+    modelField.append(
+      createElement(
+        "span",
+        "field-label",
+        modelPrefs.mode === "manual" ? "Model Pilihan Manual" : "Model Pilihan Otomatis Saat Ini"
+      )
+    );
+    const modelSelect = document.createElement("select");
+    modelSelect.name = "aiSelectedModel";
+    modelSelect.className = "input-text";
+    modelSelect.disabled = modelPrefs.mode !== "manual";
+
+    const selectOptionsMap = new Map();
+    if (catalogModels.length > 0) {
+      catalogModels.forEach((m) => {
+        const tierLabel = m.tier === "flash"
+          ? "Flash Stabil"
+          : (m.tier === "flash-lite" ? "Flash Lite" : (m.tier === "pro" ? "Pro" : "Teks"));
+        const compatLabel = m.isStable ? tierLabel : `${tierLabel} / Preview`;
+        selectOptionsMap.set(m.id, `${m.displayName || m.id} (${m.id} • ${compatLabel})`);
+      });
+    } else {
+      selectOptionsMap.set(DEFAULT_GEMINI_MODEL, `${DEFAULT_GEMINI_MODEL} (Default awal)`);
+    }
+
+    if (modelPrefs.mode === "manual" && modelPrefs.manualModelId && !selectOptionsMap.has(modelPrefs.manualModelId)) {
+      selectOptionsMap.set(
+        modelPrefs.manualModelId,
+        `${modelPrefs.manualModelId} ${catalogModels.length > 0 ? "(Tidak tersedia di daftar key ini)" : "(Pilihan tersimpan)"}`
+      );
+    }
+
+    const currentValue = modelPrefs.mode === "manual"
+      ? (modelPrefs.manualModelId || resolvedModel.modelId || DEFAULT_GEMINI_MODEL)
+      : (resolvedModel.modelId || DEFAULT_GEMINI_MODEL);
+
+    selectOptionsMap.forEach((label, id) => {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = label;
+      opt.selected = id === currentValue;
+      modelSelect.append(opt);
+    });
+
+    modelSelect.addEventListener("change", (e) => {
+      const chosenId = e.target.value;
+      setGeminiModelPreferences({ mode: "manual", manualModelId: chosenId }, storedKey);
+      showToast(`Model AI diatur ke ${chosenId}`);
+      render();
+    });
+    modelField.append(modelSelect);
+    modelSection.append(modelField);
+
+    const modelActionsRow = createElement("div", "flex items-center gap-2 flex-wrap");
+    const refreshModelsBtn = createElement(
+      "button",
+      "btn-tool compact-action",
+      isRefreshingModels ? "Memperbarui Daftar Model..." : "Perbarui Daftar Model"
+    );
+    refreshModelsBtn.type = "button";
+    refreshModelsBtn.disabled = !hasKey || isRefreshingModels;
+    refreshModelsBtn.addEventListener("click", async () => {
+      if (!hasKey || isRefreshingModels) return;
+      isRefreshingModels = true;
+      modelRefreshError = "";
+      render();
+      try {
+        const result = await discoverGeminiModels({
+          apiKey: storedKey,
+          forceRefresh: true
+        });
+        const count = Array.isArray(result?.models) ? result.models.length : 0;
+        showToast(
+          count > 0
+            ? `Daftar model diperbarui (${count} model tersedia)`
+            : "Tidak ada model generateContent yang cocok ditemukan."
+        );
+      } catch (err) {
+        modelRefreshError = err?.message || "Gagal memperbarui daftar model dari Gemini.";
+        showToast("Gagal memperbarui daftar model");
+      } finally {
+        isRefreshingModels = false;
+        render();
+      }
+    });
+    modelActionsRow.append(refreshModelsBtn);
+    modelSection.append(modelActionsRow);
+
+    card.append(
+      modelSection,
+      createElement(
+        "p",
+        "text-subtle text-xs mt-4",
+        "Key disimpan di browser atau aplikasi ini. Saat Anda memakai fitur AI, data yang dipilih dikirim langsung ke Google Gemini. Gunakan key pribadi dan hindari menyimpannya di perangkat bersama."
+      )
+    );
     target.append(card);
   }
 

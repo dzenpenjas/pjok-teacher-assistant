@@ -5,6 +5,7 @@ import { createInitialState } from '../src/data/schema.js';
 import { renderClassesScreen } from '../src/ui/classes-screen.js';
 import { createFinalReportPage } from '../src/ui/final-report-page-builder.js';
 import { formatAiDiagnosticText } from '../src/services/ai-diagnostic-service.js';
+import { sharedAiRequestQueue } from '../src/services/ai-request-queue.js';
 
 let serial = 0;
 function fixture() {
@@ -102,7 +103,7 @@ function reject400(reason) {
   );
 }
 
-async function setup({ fetchResponse = () => provider(), asyncSave = false, onSave, sourceState, aiRetryOptions } = {}) {
+async function setup({ fetchResponse = () => provider(), asyncSave = false, onSave, sourceState, aiRetryOptions, aiQueueOptions } = {}) {
   const source = sourceState || fixture();
   if (sourceState) serial++;
   const env = installReportTestEnvironment(source);
@@ -152,6 +153,7 @@ async function setup({ fetchResponse = () => provider(), asyncSave = false, onSa
   const screen = renderClassesScreen(state, {
     ...app.actions,
     aiRetryOptions: aiRetryOptions || { backoffMs: [5, 10, 15], maxJitterMs: 0 },
+    aiQueueOptions: aiQueueOptions || { pacingMs: 0 },
     saveStudentReport: asyncSave
       ? async (report) => {
           await new Promise((resolve) => setTimeout(resolve, 1));
@@ -184,6 +186,7 @@ const originalError = console.error;
 test.afterEach(() => {
   globalThis.fetch = originalFetch;
   console.error = originalError;
+  sharedAiRequestQueue._resetForTesting();
 });
 
 test('sequential batch builds exact contexts, awaits storage, and keeps detail evidence in final report', async () => {
@@ -677,7 +680,7 @@ test('single student draft is saved with growth through the personal Gemini key'
     return provider();
   };
 
-  const screen = renderClassesScreen(state, app.actions);
+  const screen = renderClassesScreen(state, { ...app.actions, aiQueueOptions: { pacingMs: 0 } });
   const button = findReportButton(screen, '✨ Buat Laporan AI');
   assert.ok(button);
   assert.equal(button.disabled, false);

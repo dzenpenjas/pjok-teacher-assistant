@@ -3,6 +3,11 @@
  * Provides stage constants, shared Gemini error extraction, user-facing stage labels,
  * and anonymized human-readable diagnostic text formatting.
  */
+import {
+  isModelCompatibilityHttpError,
+  isQuotaExhaustedError,
+  parseRetryAfterSeconds
+} from "./gemini-model-service.js";
 
 export const RETRYABLE_HTTP_STATUSES = [502, 503, 504];
 export const DEFAULT_RETRY_BACKOFF_MS = [2000, 4000, 8000];
@@ -14,6 +19,8 @@ export const BATCH_STAGES = {
   STUDENT_SELECTED: "STUDENT_SELECTED",
   CONTEXT_BUILDING: "CONTEXT_BUILDING",
   CONTEXT_READY: "CONTEXT_READY",
+  QUEUE_WAITING: "QUEUE_WAITING",
+  QUEUE_PACING_WAITING: "QUEUE_PACING_WAITING",
   API_REQUEST_START: "API_REQUEST_START",
   API_WAITING: "API_WAITING",
   API_RETRY_WAITING: "API_RETRY_WAITING",
@@ -33,6 +40,10 @@ export function getDiagnosticStageLabel(stage) {
   switch (stage) {
     case BATCH_STAGES.CONTEXT_BUILDING:
       return "Menyiapkan data siswa...";
+    case BATCH_STAGES.QUEUE_WAITING:
+      return "Menunggu giliran antrean AI...";
+    case BATCH_STAGES.QUEUE_PACING_WAITING:
+      return "Menunggu antrean AI sebelum permintaan berikutnya...";
     case BATCH_STAGES.API_WAITING:
       return "Menunggu respons AI...";
     case BATCH_STAGES.API_RETRY_WAITING:
@@ -93,10 +104,13 @@ export function calculateRetryDelayMs(retryIndex, options = {}) {
 /**
  * Categorizes AI diagnostic errors into teacher-friendly labels.
  */
-export function getFriendlyErrorMessage(errorCode, originalError, httpStatus, googleStatus, googleMessage) {
+export function getFriendlyErrorMessage(errorCode, originalError, httpStatus, googleStatus, googleMessage, extra = {}) {
   const safeGoogleMsg = typeof googleMessage === "string" && googleMessage.trim() && googleMessage.trim() !== "-"
     ? googleMessage.trim()
     : "";
+  const retryAfterSec = extra?.retryAfterSeconds != null && Number.isFinite(Number(extra.retryAfterSeconds))
+    ? Number(extra.retryAfterSeconds)
+    : null;
 
   if (httpStatus === 401 || httpStatus === 403 || errorCode === "AUTH_ERROR") {
     return safeGoogleMsg
@@ -108,10 +122,18 @@ export function getFriendlyErrorMessage(errorCode, originalError, httpStatus, go
       ? `Model AI tidak tersedia untuk project/kunci ini. Detail Google: ${safeGoogleMsg}`
       : "Model AI tidak tersedia untuk project/kunci ini.";
   }
-  if (httpStatus === 429 || errorCode === "RATE_LIMIT_EXCEEDED") {
+  if (errorCode === "QUOTA_EXHAUSTED" || extra?.isQuotaExhausted) {
     return safeGoogleMsg
-      ? `Terlalu banyak permintaan (Rate limit). Tunggu sebentar. Detail Google: ${safeGoogleMsg}`
-      : "Terlalu banyak permintaan (Rate limit). Tunggu sebentar.";
+      ? `Kuota API key Gemini habis (Quota exhausted). Periksa kuota atau billing API key Anda. Detail Google: ${safeGoogleMsg}`
+      : "Kuota API key Gemini habis (Quota exhausted). Periksa kuota atau billing API key Anda.";
+  }
+  if (httpStatus === 429 || errorCode === "RATE_LIMIT_EXCEEDED") {
+    const waitHint = retryAfterSec != null && retryAfterSec > 0
+      ? ` Tunggu sekitar ${retryAfterSec} detik sebelum melanjutkan.`
+      : " Tunggu sebentar sebelum melanjutkan.";
+    return safeGoogleMsg
+      ? `Terlalu banyak permintaan (Rate limit).${waitHint} Detail Google: ${safeGoogleMsg}`
+      : `Terlalu banyak permintaan (Rate limit).${waitHint}`;
   }
   if (
     httpStatus === 400 ||
@@ -270,6 +292,7 @@ export function extractGoogleErrorMetadata(responseText, { httpStatus = null, se
 export function createGeminiHttpError({
   httpStatus,
   responseText = "",
+  responseHeaders = null,
   apiModel = "gemini-3.8-flash",
   apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
   requestBytes = null,
@@ -292,6 +315,24 @@ export function createGeminiHttpError({
   });
 
   const combinedText = `${rawMessage} ${googleReason || ""} ${googleStatus || ""} ${String(responseText || "").slice(0, 500)}`;
+  const rawRetryAfter = responseHeaders && typeof responseHeaders.get === "function"
+    ? responseHeaders.get("retry-after")
+    : (responseHeaders?.["retry-after"] ?? responseHeaders?.["Retry-After"] ?? null);
+  const retryAfterSeconds = httpStatus === 429 ? parseRetryAfterSeconds(rawRetryAfter) : null;
+  const quotaExhausted = httpStatus === 429 && isQuotaExhaustedError({
+    httpStatus,
+    googleReason,
+    googleMessage,
+    responseText
+  });
+  const modelCompatibilityError = isModelCompatibilityHttpError({
+    httpStatus,
+    googleStatus,
+    googleReason,
+    googleFields,
+    googleMessage,
+    responseText
+  });
 
   let code = "AI_REQUEST_ERROR";
   let isApiKeyError = false;
@@ -313,7 +354,7 @@ export function createGeminiHttpError({
       code = "HTTP_400_ERROR";
     }
   } else if (httpStatus === 429) {
-    code = "RATE_LIMIT_EXCEEDED";
+    code = quotaExhausted ? "QUOTA_EXHAUSTED" : "RATE_LIMIT_EXCEEDED";
   } else if (httpStatus >= 500) {
     code = "AI_SERVER_ERROR";
   }
@@ -327,6 +368,9 @@ export function createGeminiHttpError({
   } else if (code === "MODEL_NOT_FOUND") {
     const detail = googleMessage || googleStatus || "NOT_FOUND";
     message = `Model Gemini tidak tersedia untuk API key/project ini. API error (404): ${detail}`;
+  } else if (code === "QUOTA_EXHAUSTED") {
+    const detail = googleMessage || googleStatus || "QUOTA_EXHAUSTED";
+    message = `Kuota API key Gemini habis (HTTP 429): ${detail}`;
   } else if (httpStatus === 400) {
     const metaParts = [
       googleReason ? `reason: ${googleReason}` : "",
@@ -352,6 +396,9 @@ export function createGeminiHttpError({
   error.status = httpStatus;
   error.code = code;
   error.isApiKeyError = isApiKeyError;
+  error.isQuotaExhausted = quotaExhausted;
+  error.isModelCompatibilityError = modelCompatibilityError;
+  error.retryAfterSeconds = retryAfterSeconds;
   error.googleStatus = googleStatus;
   error.googleMessage = googleMessage;
   error.googleReason = googleReason;
@@ -687,6 +734,7 @@ export async function executeGeminiWithRetry({
     const httpError = createGeminiHttpError({
       httpStatus: response.status,
       responseText,
+      responseHeaders: response?.headers || null,
       apiModel,
       apiEndpoint,
       requestBytes,
@@ -856,7 +904,17 @@ export function buildAiDiagnosticSnapshot({
   retryCount = null,
   retryExhausted = false,
   attemptHistory = null,
-  stopReason = null
+  stopReason = null,
+  queueStatus = null,
+  pacingMs = null,
+  pacingWaitMs = null,
+  queuePosition = null,
+  queueLength = null,
+  requestedModel = null,
+  actualModel = null,
+  modelSelectionMode = null,
+  modelSwitchReason = null,
+  batchRecoveryStatus = null
 } = {}) {
   const resolvedStage = failureStage || stage || BATCH_STAGES.ERROR;
   const resolvedElapsed = elapsedMs ?? error?.elapsedMs ?? (requestStartedAt
@@ -867,6 +925,7 @@ export function buildAiDiagnosticSnapshot({
     : (Array.isArray(error?.attemptHistory) ? error.attemptHistory : []);
   const resolvedAttemptCount = attemptCount ?? error?.attemptCount ?? (resolvedHistory.length || null);
   const resolvedRetryCount = retryCount ?? error?.retryCount ?? (resolvedAttemptCount != null ? Math.max(0, resolvedAttemptCount - 1) : null);
+  const resolvedActualModel = error?.actualModel || error?.apiModel || actualModel || apiModel;
 
   return {
     feature,
@@ -878,8 +937,21 @@ export function buildAiDiagnosticSnapshot({
     assessmentCount,
     growthCount,
     observationCount,
-    apiModel: error?.apiModel || apiModel,
+    apiModel: resolvedActualModel,
     apiEndpoint: error?.apiEndpoint || apiEndpoint,
+    requestedModel: requestedModel || error?.requestedModel || resolvedActualModel,
+    actualModel: resolvedActualModel,
+    modelSelectionMode: modelSelectionMode || error?.modelSelectionMode || null,
+    modelSwitchReason: modelSwitchReason || error?.modelSwitchReason || null,
+    batchRecoveryStatus: batchRecoveryStatus || error?.batchRecoveryStatus || null,
+    retryAfterSeconds: error?.retryAfterSeconds ?? null,
+    isQuotaExhausted: Boolean(error?.isQuotaExhausted),
+    isModelCompatibilityError: Boolean(error?.isModelCompatibilityError),
+    queueStatus: queueStatus || error?.queueStatus || null,
+    pacingMs: pacingMs ?? error?.pacingMs ?? null,
+    pacingWaitMs: pacingWaitMs ?? error?.pacingWaitMs ?? null,
+    queuePosition: queuePosition ?? error?.queuePosition ?? null,
+    queueLength: queueLength ?? error?.queueLength ?? null,
     requestBytes: error?.requestBytes ?? requestBytes,
     requestChars: error?.requestChars ?? requestChars,
     requestStartedAt,
@@ -945,17 +1017,23 @@ export function formatAiDiagnosticText(diag) {
   const googleMessage = rawGoogleMsg ? sanitizeDiagnosticErrorMessage(rawGoogleMsg) : "-";
   const errorCode = diag.errorCode || "-";
   const rawError = diag.errorMessage || "-";
+  const retryAfterSeconds = diag.retryAfterSeconds ?? diag.lastFailure?.retryAfterSeconds ?? null;
   const friendlyError = getFriendlyErrorMessage(
     diag.errorCode,
     diag.errorMessage,
     diag.httpStatus,
     diag.googleStatus,
-    rawGoogleMsg
+    rawGoogleMsg,
+    { retryAfterSeconds, isQuotaExhausted: diag.isQuotaExhausted || diag.lastFailure?.isQuotaExhausted }
   );
   const sanitizedError = sanitizeDiagnosticErrorMessage(rawError);
 
-  const apiModel = diag.apiModel || (diag.lastFailure?.apiModel) || "gemini-3.8-flash";
-  const apiEndpoint = diag.apiEndpoint || (diag.lastFailure?.apiEndpoint) || "v1beta/models/gemini-3.8-flash:generateContent";
+  const apiModel = diag.actualModel || diag.apiModel || (diag.lastFailure?.actualModel || diag.lastFailure?.apiModel) || "gemini-3.8-flash";
+  const requestedModel = diag.requestedModel || (diag.lastFailure?.requestedModel) || apiModel;
+  const modelSelectionMode = diag.modelSelectionMode || (diag.lastFailure?.modelSelectionMode) || "-";
+  const modelSwitchReason = diag.modelSwitchReason || (diag.lastFailure?.modelSwitchReason) || "-";
+  const batchRecoveryStatus = diag.batchRecoveryStatus || (diag.lastFailure?.batchRecoveryStatus) || "-";
+  const apiEndpoint = diag.apiEndpoint || (diag.lastFailure?.apiEndpoint) || `v1beta/models/${apiModel}:generateContent`;
   const requestBytes = diag.requestBytes != null
     ? `${diag.requestBytes} bytes (${diag.requestChars || diag.requestBytes} karakter)`
     : (diag.lastFailure?.requestBytes != null
@@ -978,6 +1056,15 @@ export function formatAiDiagnosticText(diag) {
   const rawStopReason = diag.stopReason || diag.lastFailure?.stopReason || "";
   const stopReasonText = rawStopReason ? sanitizeDiagnosticErrorMessage(rawStopReason) : "-";
 
+  const queueStatusText = diag.queueStatus || (diag.stage === BATCH_STAGES.QUEUE_WAITING
+    ? "QUEUED"
+    : diag.stage === BATCH_STAGES.QUEUE_PACING_WAITING
+      ? "PACING_WAIT"
+      : (diag.lastFailure?.queueStatus || "-"));
+  const pacingDurationText = diag.pacingMs != null
+    ? `${diag.pacingMs}ms`
+    : (diag.lastFailure?.pacingMs != null ? `${diag.lastFailure.pacingMs}ms` : "-");
+
   const lines = [
     "AI REPORT DIAGNOSTIC",
     `Fitur AI: ${feature}`,
@@ -987,7 +1074,14 @@ export function formatAiDiagnosticText(diag) {
     `Tahap Kegagalan: ${failureStage}`,
     `Siswa: ${anonymizedStudent}`,
     `Progres: ${progress}`,
+    `Status Antrean: ${queueStatusText}`,
+    `Durasi Pacing Antrean: ${pacingDurationText}`,
+    `Mode Pemilihan Model: ${modelSelectionMode}`,
+    `Model Diminta: ${requestedModel}`,
+    `Model Aktual: ${apiModel}`,
     `Model API: ${apiModel}`,
+    `Alasan Penggantian Model: ${modelSwitchReason}`,
+    `Status Pemulihan Batch: ${batchRecoveryStatus}`,
     `Endpoint API: ${apiEndpoint}`,
     `Ukuran Request: ${requestBytes}`,
     `Durasi Permintaan: ${elapsed}`,
@@ -997,6 +1091,7 @@ export function formatAiDiagnosticText(diag) {
     `Waktu Mulai Request: ${diag.requestStartedAt ? new Date(diag.requestStartedAt).toLocaleTimeString() : "-"}`,
     `Data: ${diag.assessmentCount || 0} asesmen, ${diag.growthCount || 0} pertumbuhan, ${diag.observationCount || 0} observasi`,
     `HTTP Status: ${httpStatus}`,
+    ...(retryAfterSeconds != null ? [`Retry-After Header: ${retryAfterSeconds} detik`] : []),
     `Google Error Status: ${googleStatus}`,
     `Google Error Message: ${googleMessage}`,
     `Google Error Reason: ${diag.googleReason || diag.lastFailure?.googleReason || "-"}`,

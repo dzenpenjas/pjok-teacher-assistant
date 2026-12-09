@@ -1,16 +1,23 @@
 /**
  * Service for generating student report drafts using Gemini AI.
- * strictly interprets data from ReportContext without inventing facts.
+ * Strictly interprets data from ReportContext without inventing facts.
  */
 import {
   executeGeminiWithRetry,
   createGeminiMissingApiKeyError,
   createGeminiInvalidResponseError
 } from "./ai-diagnostic-service.js";
-
-const API_MODEL = "gemini-3.8-flash";
-const API_ENDPOINT = "v1beta/models/gemini-3.8-flash:generateContent";
-const GEMINI_ENDPOINT = `https://generativelanguage.googleapis.com/${API_ENDPOINT}`;
+import { sharedAiRequestQueue } from "./ai-request-queue.js";
+import {
+  DEFAULT_GEMINI_MODEL,
+  buildGeminiEndpoint,
+  resolveGeminiModel,
+  getAlternativeModelCandidates,
+  getCachedGeminiModelCatalog,
+  getGeminiModelPreferences,
+  recordGeminiModelSuccess,
+  normalizeGeminiModelId
+} from "./gemini-model-service.js";
 
 function collectReportRedactStrings(reportContext) {
   const s = reportContext?.student;
@@ -19,26 +26,8 @@ function collectReportRedactStrings(reportContext) {
     .filter((v) => typeof v === "string" && v.trim().length >= 3);
 }
 
-export async function generateStudentReportWithAI({
-  apiKey,
-  reportContext,
-  onDiagnosticStage,
-  signal,
-  retryOptions
-}) {
-  if (!apiKey || !apiKey.trim()) {
-    throw createGeminiMissingApiKeyError({
-      feature: "Laporan AI",
-      apiModel: API_MODEL,
-      apiEndpoint: API_ENDPOINT
-    });
-  }
-
-  if (!reportContext || typeof reportContext !== "object") {
-    throw new Error("Invalid reportContext provided");
-  }
-
-  const promptText = `Anda adalah sintesis pakar asesmen PJOK (Pendidikan Jasmani, Olahraga, dan Kesehatan) Sekolah Dasar (SD).
+function buildReportPrompt(reportContext) {
+  return `Anda adalah sintesis pakar asesmen PJOK (Pendidikan Jasmani, Olahraga, dan Kesehatan) Sekolah Dasar (SD).
 Tugas Anda: Menganalisis bukti asesmen (evidence-based assessment synthesizer) dan menyusun narasi laporan perkembangan siswa yang ramah, objektif, bermakna, dan mudah dipahami orang tua dengan pola komunikasi:
 KEKUATAN → YANG MASIH BERKEMBANG → TINDAKAN
 
@@ -189,33 +178,220 @@ STRUKTUR KELUARAN JSON (HARUS PERSIS FORMAT BERIKUT):
 }
 
 KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
+}
 
+function createReportRequestPayload(promptText, { supportsJsonMode = true } = {}) {
   const requestBody = {
     contents: [
       {
         role: "user",
-        parts: [
-          {
-            text: promptText
-          }
-        ]
+        parts: [{ text: promptText }]
       }
     ],
-    generationConfig: {
-      responseMimeType: "application/json"
+    ...(supportsJsonMode
+      ? {
+          generationConfig: {
+            responseMimeType: "application/json"
+          }
+        }
+      : {})
+  };
+
+  const serializedBody = JSON.stringify(requestBody);
+  const requestBytes = typeof TextEncoder !== "undefined"
+    ? new TextEncoder().encode(serializedBody).length
+    : serializedBody.length;
+  return {
+    serializedBody,
+    requestBytes,
+    requestChars: serializedBody.length
+  };
+}
+
+export async function generateStudentReportWithAI({
+  apiKey,
+  reportContext,
+  onDiagnosticStage,
+  signal,
+  retryOptions,
+  queueScope = null,
+  queueOptions = {},
+  useQueue = true,
+  modelId = null,
+  modelMode = null,
+  allowAutoModelFallback = true
+}) {
+  const prefs = getGeminiModelPreferences(apiKey || "");
+  const effectiveMode = modelMode || prefs.mode || "auto";
+  const resolved = modelId
+    ? {
+        modelId: normalizeGeminiModelId(modelId),
+        requestedModel: normalizeGeminiModelId(modelId),
+        mode: effectiveMode,
+        isAvailable: true,
+        supportsJsonMode: true
+      }
+    : resolveGeminiModel({ apiKey: apiKey || "", feature: "report", prefs });
+
+  const initialModelId = resolved.modelId || DEFAULT_GEMINI_MODEL;
+  const initialEp = buildGeminiEndpoint(initialModelId);
+
+  if (!apiKey || !apiKey.trim()) {
+    throw createGeminiMissingApiKeyError({
+      feature: "Laporan AI",
+      apiModel: initialEp.apiModel,
+      apiEndpoint: initialEp.apiEndpoint
+    });
+  }
+
+  if (!reportContext || typeof reportContext !== "object") {
+    throw new Error("Invalid reportContext provided");
+  }
+
+  if (!modelId && resolved.mode === "manual" && resolved.isAvailable === false) {
+    const manualErr = new Error(
+      resolved.availabilityWarning || `Model pilihan manual (${resolved.modelId}) tidak tersedia.`
+    );
+    manualErr.code = "MODEL_NOT_FOUND";
+    manualErr.httpStatus = 404;
+    manualErr.status = 404;
+    manualErr.requestedModel = resolved.modelId;
+    manualErr.actualModel = resolved.modelId;
+    manualErr.apiModel = resolved.modelId;
+    manualErr.apiEndpoint = initialEp.apiEndpoint;
+    manualErr.modelSelectionMode = "manual";
+    throw manualErr;
+  }
+
+  const promptText = buildReportPrompt(reportContext);
+  const redactStrings = collectReportRedactStrings(reportContext);
+  const catalog = getCachedGeminiModelCatalog(apiKey, { allowExpired: true });
+
+  const initialMeta = createReportRequestPayload(promptText, {
+    supportsJsonMode: resolved.supportsJsonMode !== false
+  });
+
+  const executeSingleQueuedCall = async (effectiveSignal, effectivePacingMs) => {
+    const triedModels = [];
+    let currentModelId = initialModelId;
+    let currentSupportsJsonMode = resolved.supportsJsonMode !== false;
+    let modelSwitchReason = null;
+    let switchCount = 0;
+
+    while (true) {
+      triedModels.push(currentModelId);
+      const ep = buildGeminiEndpoint(currentModelId);
+      const payload = currentModelId === initialModelId
+        ? initialMeta
+        : createReportRequestPayload(promptText, { supportsJsonMode: currentSupportsJsonMode });
+
+      try {
+        const result = await executeGeminiWithRetry({
+          endpoint: ep.endpoint,
+          apiKey,
+          serializedBody: payload.serializedBody,
+          requestBytes: payload.requestBytes,
+          requestChars: payload.requestChars,
+          apiModel: ep.apiModel,
+          apiEndpoint: ep.apiEndpoint,
+          feature: "Laporan AI",
+          redactStrings,
+          onDiagnosticStage: typeof onDiagnosticStage === "function"
+            ? (stageName, meta = {}) => onDiagnosticStage(stageName, {
+                ...meta,
+                requestedModel: initialModelId,
+                actualModel: ep.apiModel,
+                apiModel: ep.apiModel,
+                apiEndpoint: ep.apiEndpoint,
+                modelSelectionMode: resolved.mode,
+                modelSwitchReason,
+                queueStatus: stageName === "API_RETRY_WAITING" ? "RETRY_WAIT" : "ACTIVE",
+                pacingMs: effectivePacingMs ?? meta?.pacingMs ?? null
+              })
+            : undefined,
+          signal: effectiveSignal,
+          retryOptions
+        });
+
+        return {
+          ...result,
+          apiModel: ep.apiModel,
+          apiEndpoint: ep.apiEndpoint,
+          requestedModel: initialModelId,
+          actualModel: ep.apiModel,
+          modelSelectionMode: resolved.mode,
+          modelSwitchReason,
+          requestBytes: payload.requestBytes,
+          requestChars: payload.requestChars
+        };
+      } catch (err) {
+        if (err && typeof err === "object") {
+          if (err.pacingMs == null && effectivePacingMs != null) {
+            err.pacingMs = effectivePacingMs;
+          }
+          if (!err.queueStatus) {
+            err.queueStatus = err.isCancelled ? "CANCELLED" : "FAILED";
+          }
+          err.requestedModel = initialModelId;
+          err.actualModel = ep.apiModel;
+          err.modelSelectionMode = resolved.mode;
+          err.modelSwitchReason = modelSwitchReason;
+        }
+
+        const canAutoFallback =
+          allowAutoModelFallback !== false &&
+          resolved.mode === "auto" &&
+          switchCount < 1 &&
+          !err?.isCancelled &&
+          !err?.isApiKeyError &&
+          !err?.isQuotaExhausted &&
+          Boolean(err?.isModelCompatibilityError);
+
+        if (canAutoFallback && catalog?.models?.length) {
+          const candidates = getAlternativeModelCandidates({
+            apiKey,
+            excludeModelIds: triedModels,
+            catalog,
+            requiresJsonSchema: false
+          });
+          if (candidates.length > 0) {
+            const nextCandidate = candidates[0];
+            switchCount++;
+            modelSwitchReason = err?.httpStatus === 404
+              ? `Model ${currentModelId} tidak tersedia (404), beralih ke ${nextCandidate.id}`
+              : `Model ${currentModelId} tidak kompatibel (${err?.httpStatus || err?.code}), beralih ke ${nextCandidate.id}`;
+            currentModelId = nextCandidate.id;
+            currentSupportsJsonMode = nextCandidate.supportsJsonMode !== false;
+            continue;
+          }
+        }
+        throw err;
+      }
     }
   };
 
-  const endpoint = GEMINI_ENDPOINT;
-
-  const serializedBody = JSON.stringify(requestBody);
-  const requestByteLength = typeof TextEncoder !== "undefined"
-    ? new TextEncoder().encode(serializedBody).length
-    : serializedBody.length;
-  const requestCharLength = serializedBody.length;
-  const apiModel = API_MODEL;
-  const apiEndpoint = API_ENDPOINT;
-  const redactStrings = collectReportRedactStrings(reportContext);
+  const execution = useQueue !== false
+    ? await sharedAiRequestQueue.enqueue({
+        signal,
+        scopeId: queueScope,
+        pacingMs: queueOptions?.pacingMs,
+        onQueueUpdate: (stageName, meta = {}) => {
+          if (typeof onDiagnosticStage === "function") {
+            onDiagnosticStage(stageName, {
+              ...meta,
+              requestedModel: initialModelId,
+              actualModel: initialModelId,
+              apiModel: initialEp.apiModel,
+              apiEndpoint: initialEp.apiEndpoint,
+              modelSelectionMode: resolved.mode,
+              requestBytes: initialMeta.requestBytes,
+              requestChars: initialMeta.requestChars
+            });
+          }
+        },
+        task: ({ signal: queuedSignal, pacingMs }) => executeSingleQueuedCall(queuedSignal, pacingMs)
+      })
+    : await executeSingleQueuedCall(signal, null);
 
   const {
     response,
@@ -224,40 +400,47 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
     totalElapsedMs,
     attemptCount,
     retryCount,
-    attemptHistory
-  } = await executeGeminiWithRetry({
-    endpoint,
-    apiKey,
-    serializedBody,
-    requestBytes: requestByteLength,
-    requestChars: requestCharLength,
+    attemptHistory,
     apiModel,
     apiEndpoint,
-    feature: "Laporan AI",
-    redactStrings,
-    onDiagnosticStage,
-    signal,
-    retryOptions
-  });
+    requestedModel,
+    actualModel,
+    modelSelectionMode,
+    modelSwitchReason,
+    requestBytes,
+    requestChars
+  } = execution;
 
   if (typeof onDiagnosticStage === "function") {
-    onDiagnosticStage("RESPONSE_PARSING");
+    onDiagnosticStage("RESPONSE_PARSING", {
+      requestedModel,
+      actualModel,
+      apiModel,
+      apiEndpoint,
+      modelSelectionMode,
+      modelSwitchReason
+    });
   }
 
   function createInvalidAiResponseError(message) {
-    return createGeminiInvalidResponseError(message, {
+    const err = createGeminiInvalidResponseError(message, {
       httpStatus: response.status,
       feature: "Laporan AI",
       apiModel,
       apiEndpoint,
-      requestBytes: requestByteLength,
-      requestChars: requestCharLength,
+      requestBytes,
+      requestChars,
       elapsedMs,
       totalElapsedMs,
       attemptCount,
       retryCount,
       attemptHistory
     });
+    err.requestedModel = requestedModel;
+    err.actualModel = actualModel;
+    err.modelSelectionMode = modelSelectionMode;
+    err.modelSwitchReason = modelSwitchReason;
+    return err;
   }
 
   let data;
@@ -266,7 +449,7 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
   } catch {
     throw createInvalidAiResponseError("Format respons HTTP Gemini bukan JSON yang valid");
   }
-  const rawText = data?.candidates?.[0]?.content?.parts?.find(part => !part.thought && typeof part.text === "string")?.text;
+  const rawText = data?.candidates?.[0]?.content?.parts?.find((part) => !part.thought && typeof part.text === "string")?.text;
 
   if (!rawText) {
     throw createInvalidAiResponseError("Respon kosong diterima dari model AI");
@@ -281,7 +464,7 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
       cleaned = cleaned.replace(/^```\s*/, "").replace(/\s*```$/, "");
     }
     parsed = JSON.parse(cleaned);
-  } catch (parseErr) {
+  } catch {
     throw createInvalidAiResponseError("Draf laporan Gemini bukan JSON yang valid.");
   }
 
@@ -342,7 +525,9 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
     }
   }
 
-  return {
+  recordGeminiModelSuccess(actualModel, apiKey);
+
+  const output = {
     strengths: strengthsText,
     developing: developingText,
     teacherAction: teacherActionText,
@@ -359,4 +544,18 @@ KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
     attitude: teacherNoteText,
     learning: []
   };
+
+  Object.defineProperty(output, "_aiMetadata", {
+    value: {
+      model: actualModel,
+      requestedModel,
+      selectionMode: modelSelectionMode,
+      modelSwitchReason,
+      apiEndpoint
+    },
+    enumerable: false,
+    configurable: true
+  });
+
+  return output;
 }

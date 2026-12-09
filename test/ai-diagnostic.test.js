@@ -219,3 +219,32 @@ test('diagnostic export retains safe rejection metadata and redacts modern key f
  assert.doesNotMatch(output,/AQ\.synthetic/);
 });
 
+test('diagnostic export and friendly messages cover QUOTA_EXHAUSTED, Retry-After, and model switching metadata', () => {
+  const quotaMsg = getFriendlyErrorMessage('QUOTA_EXHAUSTED', '', 429, 'RESOURCE_EXHAUSTED', 'Exceeded quota', { isQuotaExhausted: true });
+  assert.match(quotaMsg, /Kuota API key Gemini habis/);
+
+  const retryAfterMsg = getFriendlyErrorMessage('RATE_LIMIT_EXCEEDED', '', 429, 'RESOURCE_EXHAUSTED', '', { retryAfterSeconds: 45 });
+  assert.match(retryAfterMsg, /45 detik/);
+
+  const text = formatAiDiagnosticText({
+    stage: BATCH_STAGES.BATCH_HALTED,
+    httpStatus: 429,
+    errorCode: 'RATE_LIMIT_EXCEEDED',
+    retryAfterSeconds: 45,
+    requestedModel: 'gemini-3.8-flash',
+    actualModel: 'gemini-2.5-flash',
+    modelSelectionMode: 'auto',
+    modelSwitchReason: 'Model gemini-3.8-flash tidak tersedia (404), beralih ke gemini-2.5-flash',
+    batchRecoveryStatus: 'AWAITING_MODEL_RECOVERY_CONSENT',
+    queueStatus: 'PACING_WAIT',
+    pacingMs: 3000
+  });
+  assert.match(text, /Mode Pemilihan Model: auto/);
+  assert.match(text, /Model Diminta: gemini-3\.8-flash/);
+  assert.match(text, /Model Aktual: gemini-2\.5-flash/);
+  assert.match(text, /Alasan Penggantian Model: Model gemini-3\.8-flash tidak tersedia/);
+  assert.match(text, /Status Pemulihan Batch: AWAITING_MODEL_RECOVERY_CONSENT/);
+  assert.match(text, /Retry-After Header: 45 detik/);
+});
+
+

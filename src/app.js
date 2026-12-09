@@ -1077,6 +1077,9 @@ function createCrudActions() {
           (r.semesterId || null) === resolvedSemesterId
       );
       const now = new Date().toISOString();
+      const resolvedAiMetadata = report.aiMetadata && typeof report.aiMetadata === "object"
+        ? { ...report.aiMetadata }
+        : (idx >= 0 && existing[idx]?.aiMetadata ? { ...existing[idx].aiMetadata } : null);
       const record = {
         id: report.id || (idx >= 0 ? existing[idx].id : `report-${report.studentId}-${Date.now()}`),
         studentId: report.studentId,
@@ -1086,7 +1089,8 @@ function createCrudActions() {
         academicYearId: resolvedAcademicYearId,
         semesterId: resolvedSemesterId,
         generatedAt: report.generatedAt || (idx >= 0 ? existing[idx].generatedAt : now),
-        updatedAt: now
+        updatedAt: now,
+        ...(resolvedAiMetadata ? { aiMetadata: resolvedAiMetadata } : {})
       };
       if (idx >= 0) {
         existing[idx] = record;
@@ -1762,7 +1766,15 @@ function createGlobalAiBanner(batchState, actions) {
   if (isRunning) {
     const diag = batchState.diagnostic;
     const activeStudentSpan = document.createElement("span");
-    if (diag?.stage === BATCH_STAGES.API_RETRY_WAITING) {
+    if (diag?.stage === BATCH_STAGES.QUEUE_PACING_WAITING) {
+      const targetEndMs = diag.pacingStartedAt
+        ? new Date(diag.pacingStartedAt).getTime() + (diag.pacingWaitMs || 0)
+        : Date.now() + (diag.pacingWaitMs || 0);
+      const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
+      activeStudentSpan.textContent = `Siswa ${batchState.currentStudentIndex || 0} dari ${totalStudents} (${batchState.currentStudentName || "-"}) • Menunggu antrean AI dalam ${remainingSec} detik.`;
+    } else if (diag?.stage === BATCH_STAGES.QUEUE_WAITING) {
+      activeStudentSpan.textContent = `Siswa ${batchState.currentStudentIndex || 0} dari ${totalStudents} (${batchState.currentStudentName || "-"}) • Menunggu giliran antrean AI...`;
+    } else if (diag?.stage === BATCH_STAGES.API_RETRY_WAITING) {
       const retryAttempt = diag.retryAttempt || 1;
       const maxRetries = diag.maxRetries || 3;
       const reasonText = diag.retryReasonText || "Layanan AI sedang tidak tersedia.";

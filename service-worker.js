@@ -1,4 +1,4 @@
-const CACHE_NAME = "pjok-teacher-assistant-v53";
+const CACHE_NAME = "pjok-teacher-assistant-v55";
 
 const APP_ASSETS = [
   "./",
@@ -53,6 +53,8 @@ const APP_ASSETS = [
   "./src/services/rubric-ai-service.js",
   "./src/services/report-ai-service.js",
   "./src/services/gemini-api-key-storage.js",
+  "./src/services/gemini-model-service.js",
+  "./src/services/ai-request-queue.js",
   "./src/services/ai-diagnostic-service.js",
   "./src/services/assessment-package-service.js",
   "./src/services/assessment-xlsx-adapter.js",

@@ -17,6 +17,14 @@ import {
 } from "../services/student-xlsx-adapter.js";
 import { exportReportScoresToExcel } from "../services/report-score-xlsx-adapter.js";
 import { getGeminiApiKey } from "../services/gemini-api-key-storage.js";
+import { sharedAiRequestQueue } from "../services/ai-request-queue.js";
+import {
+  DEFAULT_GEMINI_MODEL,
+  buildGeminiEndpoint,
+  resolveGeminiModel,
+  discoverGeminiModels,
+  getAlternativeModelCandidates
+} from "../services/gemini-model-service.js";
 import {
   showToast,
   showInfoModal,
@@ -102,11 +110,23 @@ function renderAiDiagnosticBanner(containerEl, diag) {
     diag.errorMessage,
     diag.httpStatus,
     diag.googleStatus,
-    diag.googleMessage
+    diag.googleMessage,
+    {
+      retryAfterSeconds: diag.retryAfterSeconds ?? diag.lastFailure?.retryAfterSeconds ?? null,
+      isQuotaExhausted: Boolean(diag.isQuotaExhausted || diag.lastFailure?.isQuotaExhausted)
+    }
   );
   box.append(createElement("p", "font-semibold", friendlyText));
 
   const detailParts = [];
+  const usedModel = diag.actualModel || diag.apiModel || diag.lastFailure?.actualModel || diag.lastFailure?.apiModel;
+  if (usedModel) {
+    const modeLabel = diag.modelSelectionMode === "manual"
+      ? "Manual"
+      : (diag.modelSelectionMode === "auto" ? "Otomatis" : "");
+    detailParts.push(modeLabel ? `Model: ${usedModel} (${modeLabel})` : `Model: ${usedModel}`);
+  }
+  if (diag.modelSwitchReason) detailParts.push(diag.modelSwitchReason);
   if (diag.googleReason) detailParts.push(`Reason: ${diag.googleReason}`);
   if (Array.isArray(diag.googleFields) && diag.googleFields.length) {
     detailParts.push(`Fields: ${diag.googleFields.join(", ")}`);
@@ -1220,6 +1240,9 @@ export function renderClassesScreen(state, actions) {
         const controller = activeBatchControllers.get(classRoom.id);
         if (controller) {
           controller.abort();
+          if (controller._queueScopeId) {
+            sharedAiRequestQueue.cancelScope(controller._queueScopeId);
+          }
         }
         cancelBatchBtn.disabled = true;
         cancelBatchBtn.textContent = "⏹ Membatalkan...";
@@ -1484,14 +1507,34 @@ export function renderClassesScreen(state, actions) {
         progressBarFill.style.width = `${pct}%`;
         progressBarWrap.append(progressBarFill);
 
+        const activeModelLabel = diag?.actualModel || diag?.apiModel || classUi.batchState.frozenModelId;
+        const activeModeLabel = diag?.modelSelectionMode === "manual"
+          ? "Manual"
+          : (diag?.modelSelectionMode === "auto" ? "Otomatis" : "");
+        const modelInfoP = activeModelLabel
+          ? createElement("p", "text-subtle text-xs", `Model aktif: ${activeModelLabel}${activeModeLabel ? ` (${activeModeLabel})` : ""}`)
+          : null;
+
         progressBox.append(progressP, currentStudentP);
+        if (modelInfoP) progressBox.append(modelInfoP);
         if (stageP) progressBox.append(stageP);
         progressBox.append(progressBarWrap);
 
         const timerEl = createElement("p", "text-xs font-medium mt-2");
         timerEl.id = "batch-student-timer";
 
-        if (diag?.stage === BATCH_STAGES.API_RETRY_WAITING && diag.retryStartedAt) {
+        if (diag?.stage === BATCH_STAGES.QUEUE_PACING_WAITING && diag.pacingStartedAt) {
+          const targetEndMs = new Date(diag.pacingStartedAt).getTime() + (diag.pacingWaitMs || 0);
+          const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
+          timerEl.textContent = `Menunggu antrean AI dalam ${remainingSec} detik.`;
+          timerEl.className = "text-xs font-medium mt-2 text-blue-700 dark:text-blue-300";
+        } else if (diag?.stage === BATCH_STAGES.QUEUE_WAITING) {
+          const posText = diag.queuePosition && diag.queueLength
+            ? ` (posisi ${diag.queuePosition} dari ${diag.queueLength})`
+            : "";
+          timerEl.textContent = `Menunggu giliran antrean AI${posText}...`;
+          timerEl.className = "text-xs font-medium mt-2 text-blue-700 dark:text-blue-300";
+        } else if (diag?.stage === BATCH_STAGES.API_RETRY_WAITING && diag.retryStartedAt) {
           const targetEndMs = new Date(diag.retryStartedAt).getTime() + (diag.retryWaitMs || 0);
           const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
           const retryAttempt = diag.retryAttempt || 1;
@@ -1534,15 +1577,114 @@ export function renderClassesScreen(state, actions) {
           }
         }
         const diagFailure = classUi.batchState.diagnostic?.lastFailure || classUi.batchState.diagnostic;
-        if (hasDiagError && diagFailure && (diagFailure.googleMessage || diagFailure.googleReason || (diagFailure.googleFields && diagFailure.googleFields.length))) {
+        if (hasDiagError && diagFailure && (diagFailure.googleMessage || diagFailure.googleReason || (diagFailure.googleFields && diagFailure.googleFields.length) || diagFailure.isQuotaExhausted || diagFailure.retryAfterSeconds != null)) {
           const googleInfo = getFriendlyErrorMessage(
             diagFailure.errorCode,
             diagFailure.errorMessage,
             diagFailure.httpStatus,
             diagFailure.googleStatus,
-            diagFailure.googleMessage
+            diagFailure.googleMessage,
+            {
+              retryAfterSeconds: diagFailure.retryAfterSeconds ?? null,
+              isQuotaExhausted: Boolean(diagFailure.isQuotaExhausted)
+            }
           );
           progressBox.append(createElement("p", "text-xs text-amber-900 dark:text-amber-200 mt-1", googleInfo));
+        }
+
+        const recovery = classUi.batchState.modelRecovery;
+        if (recovery && recovery.canOfferModelSwitch && !recovery.isQuotaExhausted) {
+          const remainingStudents = students.filter((s) => {
+            const st = classUi.batchState.studentStatuses?.[s.id];
+            return st !== "Berhasil" && !(typeof st === "string" && st.startsWith("Dilewati"));
+          });
+
+          if (remainingStudents.length > 0) {
+            const recoveryBox = createElement("div", "mt-2 p-2.5 rounded border border-amber-300 dark:border-amber-700 bg-white/70 dark:bg-slate-900/50 space-y-2");
+            recoveryBox.append(
+              createElement("p", "font-semibold text-xs text-amber-900 dark:text-amber-200", recovery.reasonText || "Pilih model alternatif untuk melanjutkan sisa siswa.")
+            );
+
+            const candidates = Array.isArray(recovery.candidates) ? recovery.candidates : [];
+            if (candidates.length > 0) {
+              const controlsRow = createElement("div", "flex flex-wrap items-center gap-2");
+              const altSelect = document.createElement("select");
+              altSelect.className = "input-text text-xs";
+              const chosenAltId = recovery.selectedModelId || candidates[0].id;
+              recovery.selectedModelId = chosenAltId;
+
+              candidates.forEach((cand) => {
+                const opt = document.createElement("option");
+                opt.value = cand.id;
+                opt.textContent = `${cand.displayName || cand.id} (${cand.id})`;
+                opt.selected = cand.id === chosenAltId;
+                altSelect.append(opt);
+              });
+              altSelect.addEventListener("change", (e) => {
+                recovery.selectedModelId = e.target.value;
+              });
+
+              const applyAltBtn = createElement(
+                "button",
+                "btn-tool btn-tool-primary text-xs font-semibold",
+                `✨ Gunakan Model Alternatif & Lanjutkan (${remainingStudents.length})`
+              );
+              applyAltBtn.type = "button";
+              applyAltBtn.addEventListener("click", () => {
+                const chosenId = recovery.selectedModelId || candidates[0].id;
+                void runBatchReportGeneration(remainingStudents, {
+                  isModelRecoveryContinue: true,
+                  overrideModelId: chosenId,
+                  modelSwitchReason: `Pengguna menyetujui peralihan ke model alternatif ${chosenId} setelah kendala pada ${recovery.failedModelId || "model sebelumnya"}`
+                });
+              });
+              controlsRow.append(altSelect, applyAltBtn);
+              recoveryBox.append(controlsRow);
+            } else {
+              const discoverRow = createElement("div", "flex flex-wrap items-center gap-2");
+              const discoverBtn = createElement(
+                "button",
+                "btn-tool text-xs font-semibold",
+                recovery.isDiscovering ? "Mencari Model Alternatif..." : "🔍 Cari Model Alternatif"
+              );
+              discoverBtn.type = "button";
+              discoverBtn.disabled = Boolean(recovery.isDiscovering);
+              discoverBtn.addEventListener("click", async () => {
+                const key = getGeminiApiKey();
+                if (!key) {
+                  showToast("API key belum diatur.");
+                  return;
+                }
+                recovery.isDiscovering = true;
+                recovery.discoveryMessage = "";
+                render();
+                try {
+                  const catalog = await discoverGeminiModels({ apiKey: key, forceRefresh: true });
+                  const found = getAlternativeModelCandidates({
+                    apiKey: key,
+                    excludeModelIds: recovery.triedModels || [],
+                    catalog
+                  });
+                  recovery.candidates = found;
+                  recovery.selectedModelId = found[0]?.id || "";
+                  if (found.length === 0) {
+                    recovery.discoveryMessage = "Tidak ada model alternatif kompatibel yang tersisa untuk API key ini.";
+                  }
+                } catch (discErr) {
+                  recovery.discoveryMessage = discErr?.message || "Gagal memuat daftar model alternatif.";
+                } finally {
+                  recovery.isDiscovering = false;
+                  render();
+                }
+              });
+              discoverRow.append(discoverBtn);
+              if (recovery.discoveryMessage) {
+                discoverRow.append(createElement("span", "text-xs text-subtle", recovery.discoveryMessage));
+              }
+              recoveryBox.append(discoverRow);
+            }
+            progressBox.append(recoveryBox);
+          }
         }
       }
 
@@ -1566,14 +1708,20 @@ export function renderClassesScreen(state, actions) {
     async function runBatchReportGeneration(targetStudents, options = {}, maybeResume = false) {
       let isRetry = false;
       let isResume = false;
+      let isModelRecoveryContinue = false;
+      let overrideModelId = null;
+      let modelSwitchReasonArg = null;
       if (typeof options === "boolean") {
         isRetry = options;
         isResume = Boolean(maybeResume);
       } else if (options && typeof options === "object") {
         isRetry = Boolean(options.isRetry);
         isResume = Boolean(options.isResume);
+        isModelRecoveryContinue = Boolean(options.isModelRecoveryContinue);
+        overrideModelId = options.overrideModelId || null;
+        modelSwitchReasonArg = options.modelSwitchReason || null;
       }
-      const isContinuing = isRetry || isResume;
+      const isContinuing = isRetry || isResume || isModelRecoveryContinue;
 
       const apiKey = getGeminiApiKey();
 
@@ -1595,6 +1743,7 @@ export function renderClassesScreen(state, actions) {
           if (!s) return false;
           const st = statusesSnapshot[s.id];
           if (st === "Berhasil") return false;
+          if (isModelRecoveryContinue) return !(typeof st === "string" && st.startsWith("Dilewati"));
           if (isRetry) return typeof st === "string" && st.startsWith("Gagal");
           return !st || st === "Belum diproses";
         });
@@ -1656,7 +1805,32 @@ export function renderClassesScreen(state, actions) {
 
         sourceSelection = classUi.batchState.frozenSourceSelection;
         frozenScoringConfig = classUi.batchState.frozenScoringConfig;
+
+        if (!classUi.batchState.frozenModelId) {
+          const fallbackResolved = resolveGeminiModel({ apiKey, feature: "report" });
+          classUi.batchState.frozenModelId = fallbackResolved.modelId || DEFAULT_GEMINI_MODEL;
+          classUi.batchState.frozenModelMode = fallbackResolved.mode || "auto";
+        }
+        if (isModelRecoveryContinue && overrideModelId) {
+          classUi.batchState.frozenModelId = overrideModelId;
+          classUi.batchState.triedModels = Array.from(
+            new Set([...(classUi.batchState.triedModels || []), overrideModelId])
+          );
+          classUi.batchState.modelSwitchReason = modelSwitchReasonArg || `Peralihan model ke ${overrideModelId}`;
+        }
+        classUi.batchState.modelRecovery = null;
       } else {
+        const resolvedBatchModel = resolveGeminiModel({ apiKey, feature: "report" });
+        if (resolvedBatchModel.mode === "manual" && resolvedBatchModel.isAvailable === false) {
+          void showInfoModal({
+            title: "Model AI Manual Tidak Tersedia",
+            message: resolvedBatchModel.availabilityWarning || `Model pilihan manual (${resolvedBatchModel.modelId}) tidak tersedia pada API key ini. Perbarui di Pengaturan → AI.`,
+            buttonText: "Mengerti",
+            tone: "warning"
+          });
+          return;
+        }
+
         frozenScoringConfig = { enabled: false };
         if (classUi.batchScoringConfig && classUi.batchScoringConfig.enabled) {
           const minStr = String(classUi.batchScoringConfig.minScore ?? "").trim();
@@ -1694,6 +1868,11 @@ export function renderClassesScreen(state, actions) {
         classUi.batchState.frozenScoringConfig = frozenScoringConfig;
         classUi.batchState.frozenReportDetails = { ...classUi.batchReportDetails };
         classUi.batchState.batchStudentIds = students.map((s) => s.id);
+        classUi.batchState.frozenModelId = resolvedBatchModel.modelId || DEFAULT_GEMINI_MODEL;
+        classUi.batchState.frozenModelMode = resolvedBatchModel.mode || "auto";
+        classUi.batchState.modelSwitchReason = null;
+        classUi.batchState.triedModels = [classUi.batchState.frozenModelId];
+        classUi.batchState.modelRecovery = null;
       }
 
       const effectiveSessionIdSet = new Set(sourceSelection.assessmentSessionIds || []);
@@ -1779,12 +1958,22 @@ export function renderClassesScreen(state, actions) {
         ? classUi.batchState.batchStudentIds
         : targetStudents.map((s) => s.id);
 
+      const batchScopeId = `batch:${classRoom.id}:${runId}`;
       const batchAbortController = new AbortController();
+      batchAbortController._queueScopeId = batchScopeId;
       const prevController = activeBatchControllers.get(classRoom.id);
       if (prevController) {
         prevController.abort();
+        if (prevController._queueScopeId) {
+          sharedAiRequestQueue.cancelScope(prevController._queueScopeId);
+        }
       }
       activeBatchControllers.set(classRoom.id, batchAbortController);
+
+      const activeModelId = classUi.batchState.frozenModelId || DEFAULT_GEMINI_MODEL;
+      const activeModelMode = classUi.batchState.frozenModelMode || "auto";
+      const activeEp = buildGeminiEndpoint(activeModelId);
+      const activeSwitchReason = classUi.batchState.modelSwitchReason || null;
 
       classUi.batchState.isBatchGenerating = true;
       classUi.batchState.currentStudentIndex = 0;
@@ -1803,6 +1992,12 @@ export function renderClassesScreen(state, actions) {
         assessmentCount: 0,
         growthCount: 0,
         observationCount: 0,
+        queueStatus: null,
+        pacingMs: null,
+        pacingWaitMs: null,
+        pacingStartedAt: null,
+        queuePosition: null,
+        queueLength: null,
         requestStartedAt: null,
         responseReceivedAt: null,
         elapsedMs: null,
@@ -1817,13 +2012,21 @@ export function renderClassesScreen(state, actions) {
         retryStartedAt: null,
         retryHttpStatus: null,
         retryReasonText: null,
+        retryAfterSeconds: null,
+        isQuotaExhausted: false,
+        isModelCompatibilityError: false,
         httpStatus: null,
         googleStatus: null,
         googleMessage: null,
         googleReason: null,
         googleFields: [],
-        apiModel: "gemini-3.8-flash",
-        apiEndpoint: "v1beta/models/gemini-3.8-flash:generateContent",
+        requestedModel: activeEp.apiModel,
+        actualModel: activeEp.apiModel,
+        modelSelectionMode: activeModelMode,
+        modelSwitchReason: activeSwitchReason,
+        batchRecoveryStatus: isModelRecoveryContinue ? "MODEL_SWITCH_RESUMED" : null,
+        apiModel: activeEp.apiModel,
+        apiEndpoint: activeEp.apiEndpoint,
         requestBytes: null,
         requestChars: null,
         failureStage: null,
@@ -1838,6 +2041,7 @@ export function renderClassesScreen(state, actions) {
       let consecutiveHttp400Count = 0;
       let consecutiveServerErrorCount = 0;
       let wasBatchHalted = false;
+      let hasModelCompatFailureInRun = false;
 
       function updateAiWaitingIndicator() {
         const timerEl = document.getElementById("batch-student-timer");
@@ -1846,6 +2050,23 @@ export function renderClassesScreen(state, actions) {
         const diag = classUi.batchState.diagnostic;
         if (!diag) {
           timerEl.textContent = "";
+          return;
+        }
+
+        if (diag.stage === BATCH_STAGES.QUEUE_PACING_WAITING && diag.pacingStartedAt) {
+          const targetEndMs = new Date(diag.pacingStartedAt).getTime() + (diag.pacingWaitMs || 0);
+          const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
+          timerEl.textContent = `Menunggu antrean AI dalam ${remainingSec} detik.`;
+          timerEl.className = "text-xs font-medium mt-2 text-blue-700 dark:text-blue-300";
+          return;
+        }
+
+        if (diag.stage === BATCH_STAGES.QUEUE_WAITING) {
+          const posText = diag.queuePosition && diag.queueLength
+            ? ` (posisi ${diag.queuePosition} dari ${diag.queueLength})`
+            : "";
+          timerEl.textContent = `Menunggu giliran antrean AI${posText}...`;
+          timerEl.className = "text-xs font-medium mt-2 text-blue-700 dark:text-blue-300";
           return;
         }
 
@@ -1902,8 +2123,12 @@ export function renderClassesScreen(state, actions) {
         }
         Object.assign(diag, updates);
         
-        // Reset timer if starting API waiting or retry wait
-        if (newStage === BATCH_STAGES.API_WAITING || newStage === BATCH_STAGES.API_RETRY_WAITING) {
+        // Reset timer if starting API waiting, retry wait, or pacing countdown
+        if (
+          newStage === BATCH_STAGES.API_WAITING ||
+          newStage === BATCH_STAGES.API_RETRY_WAITING ||
+          newStage === BATCH_STAGES.QUEUE_PACING_WAITING
+        ) {
           clearBatchTimer();
           updateAiWaitingIndicator();
           batchTimerInterval = setInterval(() => {
@@ -2075,8 +2300,12 @@ export function renderClassesScreen(state, actions) {
               retryExhausted: false,
               attemptHistory: [],
               stopReason: "Kesalahan penyusunan data konteks siswa (terisolasi pada siswa ini)",
-              apiModel: "gemini-3.8-flash",
-              apiEndpoint: "v1beta/models/gemini-3.8-flash:generateContent",
+              requestedModel: activeEp.apiModel,
+              actualModel: activeEp.apiModel,
+              modelSelectionMode: activeModelMode,
+              modelSwitchReason: activeSwitchReason,
+              apiModel: activeEp.apiModel,
+              apiEndpoint: activeEp.apiEndpoint,
               requestBytes: null,
               requestChars: null,
               requestStartedAt: null,
@@ -2095,10 +2324,53 @@ export function renderClassesScreen(state, actions) {
               reportContext,
               signal: batchAbortController.signal,
               retryOptions: actions?.aiRetryOptions,
+              queueScope: batchScopeId,
+              queueOptions: actions?.aiQueueOptions,
+              modelId: activeEp.apiModel,
+              modelMode: activeModelMode,
+              allowAutoModelFallback: false,
               onDiagnosticStage: (stageName, meta = {}) => {
-                if (stageName === "API_REQUEST_START") {
+                const stageModel = meta?.actualModel || meta?.apiModel || activeEp.apiModel;
+                const stageEndpoint = meta?.apiEndpoint || activeEp.apiEndpoint;
+                if (stageName === "QUEUE_WAITING") {
+                  updateDiag(BATCH_STAGES.QUEUE_WAITING, {
+                    queueStatus: meta?.queueStatus || "QUEUED",
+                    queuePosition: meta?.queuePosition ?? null,
+                    queueLength: meta?.queueLength ?? null,
+                    pacingMs: meta?.pacingMs ?? null,
+                    requestBytes: meta?.requestBytes ?? null,
+                    requestChars: meta?.requestChars ?? null,
+                    requestedModel: meta?.requestedModel || activeEp.apiModel,
+                    actualModel: stageModel,
+                    modelSelectionMode: meta?.modelSelectionMode || activeModelMode,
+                    modelSwitchReason: meta?.modelSwitchReason ?? activeSwitchReason,
+                    apiModel: stageModel,
+                    apiEndpoint: stageEndpoint
+                  });
+                } else if (stageName === "QUEUE_PACING_WAITING") {
+                  updateDiag(BATCH_STAGES.QUEUE_PACING_WAITING, {
+                    queueStatus: meta?.queueStatus || "PACING_WAIT",
+                    queuePosition: meta?.queuePosition ?? 1,
+                    queueLength: meta?.queueLength ?? null,
+                    pacingMs: meta?.pacingMs ?? null,
+                    pacingWaitMs: meta?.pacingWaitMs ?? null,
+                    pacingStartedAt: meta?.pacingStartedAt || new Date().toISOString(),
+                    requestBytes: meta?.requestBytes ?? null,
+                    requestChars: meta?.requestChars ?? null,
+                    requestedModel: meta?.requestedModel || activeEp.apiModel,
+                    actualModel: stageModel,
+                    modelSelectionMode: meta?.modelSelectionMode || activeModelMode,
+                    modelSwitchReason: meta?.modelSwitchReason ?? activeSwitchReason,
+                    apiModel: stageModel,
+                    apiEndpoint: stageEndpoint
+                  });
+                } else if (stageName === "API_REQUEST_START") {
                   reqStartTime = Date.now();
                   updateDiag(BATCH_STAGES.API_REQUEST_START, {
+                    queueStatus: meta?.queueStatus || "ACTIVE",
+                    pacingMs: meta?.pacingMs ?? null,
+                    pacingWaitMs: null,
+                    pacingStartedAt: null,
                     requestStartedAt: new Date(reqStartTime).toISOString(),
                     responseReceivedAt: null,
                     elapsedMs: null,
@@ -2114,8 +2386,12 @@ export function renderClassesScreen(state, actions) {
                     attemptHistory: Array.isArray(meta?.attemptHistory) ? meta.attemptHistory : [],
                     requestBytes: meta?.requestBytes ?? null,
                     requestChars: meta?.requestChars ?? null,
-                    apiModel: meta?.apiModel || "gemini-3.8-flash",
-                    apiEndpoint: meta?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent"
+                    requestedModel: meta?.requestedModel || activeEp.apiModel,
+                    actualModel: stageModel,
+                    modelSelectionMode: meta?.modelSelectionMode || activeModelMode,
+                    modelSwitchReason: meta?.modelSwitchReason ?? activeSwitchReason,
+                    apiModel: stageModel,
+                    apiEndpoint: stageEndpoint
                   });
                 } else if (stageName === "API_WAITING") {
                   updateDiag(BATCH_STAGES.API_WAITING, {
@@ -2141,8 +2417,12 @@ export function renderClassesScreen(state, actions) {
                     elapsedMs: meta?.elapsedMs ?? (reqStartTime ? (now - reqStartTime) : null),
                     httpStatus: meta?.httpStatus ?? null,
                     attemptCount: meta?.attempt ?? null,
-                    apiModel: meta?.apiModel || "gemini-3.8-flash",
-                    apiEndpoint: meta?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent"
+                    requestedModel: meta?.requestedModel || activeEp.apiModel,
+                    actualModel: stageModel,
+                    modelSelectionMode: meta?.modelSelectionMode || activeModelMode,
+                    modelSwitchReason: meta?.modelSwitchReason ?? activeSwitchReason,
+                    apiModel: stageModel,
+                    apiEndpoint: stageEndpoint
                   });
                 } else if (stageName === "RESPONSE_PARSING") {
                   updateDiag(BATCH_STAGES.RESPONSE_PARSING);
@@ -2165,6 +2445,14 @@ export function renderClassesScreen(state, actions) {
               const key = getPendingKey(student.id, classRoom.id, classUi.batchState.academicYearId, classUi.batchState.semesterId);
               pendingReports.set(key, { draft, reportContext });
 
+              const aiMetadata = draft._aiMetadata || {
+                model: activeEp.apiModel,
+                requestedModel: activeEp.apiModel,
+                selectionMode: activeModelMode,
+                modelSwitchReason: activeSwitchReason,
+                apiEndpoint: activeEp.apiEndpoint
+              };
+
               let saveResult = { success: false, error: new Error("saveStudentReport is not defined") };
               if (actions?.saveStudentReport) {
                 saveResult = await actions.saveStudentReport({
@@ -2173,7 +2461,8 @@ export function renderClassesScreen(state, actions) {
                   academicYearId: classUi.batchState.academicYearId,
                   semesterId: classUi.batchState.semesterId,
                   reportContext,
-                  draft
+                  draft,
+                  aiMetadata
                 });
               }
 
@@ -2217,8 +2506,12 @@ export function renderClassesScreen(state, actions) {
                     ? classUi.batchState.diagnostic.attemptHistory
                     : [],
                   stopReason: "Gagal menyimpan laporan ke penyimpanan lokal",
-                  apiModel: "gemini-3.8-flash",
-                  apiEndpoint: "v1beta/models/gemini-3.8-flash:generateContent",
+                  requestedModel: activeEp.apiModel,
+                  actualModel: activeEp.apiModel,
+                  modelSelectionMode: activeModelMode,
+                  modelSwitchReason: activeSwitchReason,
+                  apiModel: activeEp.apiModel,
+                  apiEndpoint: activeEp.apiEndpoint,
                   requestBytes: classUi.batchState.diagnostic.requestBytes,
                   requestChars: classUi.batchState.diagnostic.requestChars,
                   requestStartedAt: classUi.batchState.diagnostic.requestStartedAt,
@@ -2257,8 +2550,12 @@ export function renderClassesScreen(state, actions) {
                   ? classUi.batchState.diagnostic.attemptHistory
                   : [],
                 stopReason: "Format respon AI tidak valid",
-                apiModel: "gemini-3.8-flash",
-                apiEndpoint: "v1beta/models/gemini-3.8-flash:generateContent",
+                requestedModel: activeEp.apiModel,
+                actualModel: activeEp.apiModel,
+                modelSelectionMode: activeModelMode,
+                modelSwitchReason: activeSwitchReason,
+                apiModel: activeEp.apiModel,
+                apiEndpoint: activeEp.apiEndpoint,
                 requestBytes: classUi.batchState.diagnostic.requestBytes,
                 requestChars: classUi.batchState.diagnostic.requestChars,
                 requestStartedAt: classUi.batchState.diagnostic.requestStartedAt,
@@ -2304,6 +2601,10 @@ export function renderClassesScreen(state, actions) {
             const is400InvalidArgument = (httpStatus === 400 || err?.code === "INVALID_ARGUMENT") &&
               (err?.code === "INVALID_ARGUMENT" || googleStatus === "INVALID_ARGUMENT" || /INVALID_ARGUMENT/i.test(err?.message || ""));
 
+            const isQuotaExhausted = Boolean(err?.isQuotaExhausted || err?.code === "QUOTA_EXHAUSTED");
+            const retryAfterSeconds = err?.retryAfterSeconds ?? null;
+            const isModelCompatErr = Boolean(err?.isModelCompatibilityError);
+
             let errorCode;
             if (isKeyError) {
               errorCode = "AUTH_ERROR";
@@ -2311,6 +2612,8 @@ export function renderClassesScreen(state, actions) {
               errorCode = "AI_REQUEST_TIMEOUT";
             } else if (err?.code === "INVALID_AI_RESPONSE" || err?.code === "NETWORK_ERROR") {
               errorCode = err.code;
+            } else if (isQuotaExhausted) {
+              errorCode = "QUOTA_EXHAUSTED";
             } else if (is400InvalidArgument) {
               errorCode = "INVALID_ARGUMENT";
             } else if (httpStatus === 400) {
@@ -2335,6 +2638,12 @@ export function renderClassesScreen(state, actions) {
               ? err.attemptHistory
               : (Array.isArray(classUi.batchState.diagnostic?.attemptHistory) ? classUi.batchState.diagnostic.attemptHistory : []);
             const stopReason = err?.stopReason || null;
+            const failedModel = err?.actualModel || err?.apiModel || activeEp.apiModel;
+            const failedEndpoint = err?.apiEndpoint || activeEp.apiEndpoint;
+
+            if (httpStatus === 404 || isModelCompatErr) {
+              hasModelCompatFailureInRun = true;
+            }
 
             if (is400InvalidArgument) {
               consecutiveHttp400Count++;
@@ -2360,8 +2669,15 @@ export function renderClassesScreen(state, actions) {
               retryExhausted,
               attemptHistory,
               stopReason,
-              apiModel: err?.apiModel || "gemini-3.8-flash",
-              apiEndpoint: err?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent",
+              retryAfterSeconds,
+              isQuotaExhausted,
+              isModelCompatibilityError: isModelCompatErr,
+              requestedModel: err?.requestedModel || activeEp.apiModel,
+              actualModel: failedModel,
+              modelSelectionMode: err?.modelSelectionMode || activeModelMode,
+              modelSwitchReason: err?.modelSwitchReason ?? activeSwitchReason,
+              apiModel: failedModel,
+              apiEndpoint: failedEndpoint,
               requestBytes: err?.requestBytes ?? classUi.batchState.diagnostic?.requestBytes,
               requestChars: err?.requestChars ?? classUi.batchState.diagnostic?.requestChars
             });
@@ -2386,8 +2702,15 @@ export function renderClassesScreen(state, actions) {
               retryExhausted,
               attemptHistory,
               stopReason,
-              apiModel: err?.apiModel || "gemini-3.8-flash",
-              apiEndpoint: err?.apiEndpoint || "v1beta/models/gemini-3.8-flash:generateContent",
+              retryAfterSeconds,
+              isQuotaExhausted,
+              isModelCompatibilityError: isModelCompatErr,
+              requestedModel: err?.requestedModel || activeEp.apiModel,
+              actualModel: failedModel,
+              modelSelectionMode: err?.modelSelectionMode || activeModelMode,
+              modelSwitchReason: err?.modelSwitchReason ?? activeSwitchReason,
+              apiModel: failedModel,
+              apiEndpoint: failedEndpoint,
               requestBytes: err?.requestBytes ?? classUi.batchState.diagnostic?.requestBytes,
               requestChars: err?.requestChars ?? classUi.batchState.diagnostic?.requestChars,
               requestStartedAt: classUi.batchState.diagnostic.requestStartedAt,
@@ -2395,7 +2718,7 @@ export function renderClassesScreen(state, actions) {
               elapsedMs: resolvedElapsedMs
             };
 
-            classUi.batchState.studentStatuses[student.id] = `Gagal — ${getFriendlyErrorMessage(errorCode, errorMessage, httpStatus, googleStatus, googleMessage)}`;
+            classUi.batchState.studentStatuses[student.id] = `Gagal — ${getFriendlyErrorMessage(errorCode, errorMessage, httpStatus, googleStatus, googleMessage, { retryAfterSeconds, isQuotaExhausted })}`;
             syncBatchStateCounts();
 
             if (isKeyError) {
@@ -2427,13 +2750,18 @@ export function renderClassesScreen(state, actions) {
 
             if (isTransientRetryExhausted || consecutiveHttp400Count >= 3 || httpStatus === 429 || consecutiveServerErrorCount >= 3) {
               wasBatchHalted = true;
-              const haltReason = httpStatus === 429
-                ? "Batch dihentikan: batas layanan AI tercapai (HTTP 429). Tunggu sebelum melanjutkan."
-                : isTransientRetryExhausted
-                  ? `Batch dijeda: layanan AI tetap tidak tersedia setelah ${retryCount || 3} percobaan ulang (HTTP ${httpStatus}). Lanjutkan saat layanan kembali normal.`
-                  : consecutiveServerErrorCount >= 3
-                    ? "Batch dihentikan: layanan AI gagal merespons tiga permintaan berturut-turut. Coba lanjutkan nanti."
-                    : `Batch dihentikan: permintaan AI ditolak berulang (${consecutiveHttp400Count} kegagalan HTTP 400 berturut-turut).`;
+              const waitHint = retryAfterSeconds != null && retryAfterSeconds > 0
+                ? ` Tunggu sekitar ${retryAfterSeconds} detik sebelum melanjutkan.`
+                : " Tunggu sebentar sebelum melanjutkan.";
+              const haltReason = isQuotaExhausted
+                ? "Batch dihentikan: kuota API key Gemini habis (HTTP 429). Periksa kuota atau billing API key Anda."
+                : httpStatus === 429
+                  ? `Batch dihentikan: batas permintaan sementara tercapai (HTTP 429).${waitHint}`
+                  : isTransientRetryExhausted
+                    ? `Batch dijeda: layanan AI tetap tidak tersedia setelah ${retryCount || 3} percobaan ulang (HTTP ${httpStatus}). Lanjutkan saat layanan kembali normal.`
+                    : consecutiveServerErrorCount >= 3
+                      ? "Batch dihentikan: layanan AI gagal merespons tiga permintaan berturut-turut. Coba lanjutkan nanti."
+                      : `Batch dihentikan: permintaan AI ditolak berulang (${consecutiveHttp400Count} kegagalan HTTP 400 berturut-turut).`;
               const remainingStudents = targetStudents.slice(i + 1);
               for (const rem of remainingStudents) {
                 if (!classUi.batchState.studentStatuses[rem.id] || classUi.batchState.studentStatuses[rem.id] === "Belum diproses") {
@@ -2442,11 +2770,40 @@ export function renderClassesScreen(state, actions) {
               }
               syncBatchStateCounts();
 
+              let batchRecoveryStatus = null;
+              if (isQuotaExhausted) {
+                batchRecoveryStatus = "HALTED_QUOTA_EXHAUSTED";
+                classUi.batchState.modelRecovery = {
+                  canOfferModelSwitch: false,
+                  isQuotaExhausted: true,
+                  reasonText: haltReason
+                };
+              } else if (httpStatus === 429) {
+                batchRecoveryStatus = "HALTED_RATE_LIMIT";
+              } else if (isTransientRetryExhausted || (consecutiveHttp400Count >= 3 && hasModelCompatFailureInRun)) {
+                batchRecoveryStatus = "AWAITING_MODEL_RECOVERY_CONSENT";
+                const tried = classUi.batchState.triedModels || [failedModel];
+                const candidates = getAlternativeModelCandidates({
+                  apiKey,
+                  excludeModelIds: tried
+                });
+                classUi.batchState.modelRecovery = {
+                  canOfferModelSwitch: true,
+                  isQuotaExhausted: false,
+                  failedModelId: failedModel,
+                  reasonText: `Model ${failedModel} gagal memproses (${httpStatus}). Anda dapat memilih model alternatif untuk melanjutkan siswa yang gagal dan belum diproses.`,
+                  triedModels: tried,
+                  candidates,
+                  selectedModelId: candidates[0]?.id || ""
+                };
+              }
+
               updateDiag(BATCH_STAGES.BATCH_HALTED, {
                 stage: BATCH_STAGES.BATCH_HALTED,
                 errorCode,
                 errorMessage: haltReason,
                 stopReason: stopReason || haltReason,
+                batchRecoveryStatus,
                 consecutiveHttp400Count
               });
 
@@ -2457,7 +2814,27 @@ export function renderClassesScreen(state, actions) {
         }
 
         if (!wasBatchHalted) {
-          updateDiag(BATCH_STAGES.BATCH_DONE);
+          if (hasModelCompatFailureInRun && !classUi.batchState.modelRecovery) {
+            const tried = classUi.batchState.triedModels || [activeEp.apiModel];
+            const candidates = getAlternativeModelCandidates({
+              apiKey,
+              excludeModelIds: tried
+            });
+            classUi.batchState.modelRecovery = {
+              canOfferModelSwitch: true,
+              isQuotaExhausted: false,
+              failedModelId: activeEp.apiModel,
+              reasonText: `Model ${activeEp.apiModel} tidak tersedia atau tidak kompatibel. Pilih model alternatif untuk mencoba ulang siswa yang gagal.`,
+              triedModels: tried,
+              candidates,
+              selectedModelId: candidates[0]?.id || ""
+            };
+          }
+          updateDiag(BATCH_STAGES.BATCH_DONE, {
+            batchRecoveryStatus: classUi.batchState.modelRecovery?.canOfferModelSwitch
+              ? "AWAITING_MODEL_RECOVERY_CONSENT"
+              : (isModelRecoveryContinue ? "MODEL_SWITCH_COMPLETED" : classUi.batchState.diagnostic?.batchRecoveryStatus || null)
+          });
           clearBatchTimer();
           syncBatchStateCounts();
           if (classUi.batchState.unprocessedCount > 0) {
@@ -4085,11 +4462,30 @@ export function renderClassesScreen(state, actions) {
           apiKey: currentApiKey,
           reportContext,
           retryOptions: actions?.aiRetryOptions,
+          queueScope: "single-report",
+          queueOptions: actions?.aiQueueOptions,
           onDiagnosticStage: (stageName, meta = {}) => {
             singleLastStage = singleFailureStage;
             singleFailureStage = stageName;
             singleMeta = { ...singleMeta, ...meta };
-            if (stageName === "API_REQUEST_START") {
+            if (stageName === "QUEUE_WAITING") {
+              clearSingleRetryTimer();
+              const posText = meta?.queuePosition && meta?.queueLength
+                ? ` (posisi ${meta.queuePosition} dari ${meta.queueLength})`
+                : "";
+              aiHelperText.textContent = `⏳ Menunggu giliran antrean AI${posText}...`;
+              aiHelperText.className = "text-blue-700 dark:text-blue-300 text-xs mt-2 font-medium";
+            } else if (stageName === "QUEUE_PACING_WAITING") {
+              clearSingleRetryTimer();
+              const targetEndMs = new Date(meta?.pacingStartedAt || Date.now()).getTime() + (meta?.pacingWaitMs || 0);
+              const updatePacingHelper = () => {
+                const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
+                aiHelperText.textContent = `⏳ Menunggu antrean AI dalam ${remainingSec} detik.`;
+                aiHelperText.className = "text-blue-700 dark:text-blue-300 text-xs mt-2 font-medium";
+              };
+              updatePacingHelper();
+              singleRetryTimer = setInterval(updatePacingHelper, 1000);
+            } else if (stageName === "API_REQUEST_START") {
               clearSingleRetryTimer();
               singleReqStartedAt = new Date().toISOString();
               if (meta?.attempt > 1) {
@@ -4133,7 +4529,14 @@ export function renderClassesScreen(state, actions) {
             academicYearId: state.activeAcademicYearId || null,
             semesterId: state.activeSemesterId || null,
             reportContext,
-            draft
+            draft,
+            aiMetadata: draft?._aiMetadata || {
+              model: singleMeta.actualModel || singleMeta.apiModel || DEFAULT_GEMINI_MODEL,
+              requestedModel: singleMeta.requestedModel || DEFAULT_GEMINI_MODEL,
+              selectionMode: singleMeta.modelSelectionMode || "auto",
+              modelSwitchReason: singleMeta.modelSwitchReason || null,
+              apiEndpoint: singleMeta.apiEndpoint || null
+            }
           });
         }
         if (saveResult && saveResult.success) {
@@ -4158,7 +4561,16 @@ export function renderClassesScreen(state, actions) {
             responseReceivedAt: singleResponseReceivedAt,
             elapsedMs: singleMeta.elapsedMs ?? null,
             requestBytes: singleMeta.requestBytes ?? null,
-            requestChars: singleMeta.requestChars ?? null
+            requestChars: singleMeta.requestChars ?? null,
+            queueStatus: singleMeta.queueStatus ?? null,
+            pacingMs: singleMeta.pacingMs ?? null,
+            pacingWaitMs: singleMeta.pacingWaitMs ?? null,
+            requestedModel: singleMeta.requestedModel ?? null,
+            actualModel: singleMeta.actualModel ?? singleMeta.apiModel ?? null,
+            modelSelectionMode: singleMeta.modelSelectionMode ?? null,
+            modelSwitchReason: singleMeta.modelSwitchReason ?? null,
+            apiModel: singleMeta.actualModel || singleMeta.apiModel || DEFAULT_GEMINI_MODEL,
+            apiEndpoint: singleMeta.apiEndpoint || `v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`
           });
           void showInfoModal({
             title: "Gagal Menyimpan Laporan",
@@ -4185,14 +4597,25 @@ export function renderClassesScreen(state, actions) {
           responseReceivedAt: singleResponseReceivedAt,
           elapsedMs: err?.totalElapsedMs ?? err?.elapsedMs ?? singleMeta.elapsedMs ?? null,
           requestBytes: singleMeta.requestBytes ?? null,
-          requestChars: singleMeta.requestChars ?? null
+          requestChars: singleMeta.requestChars ?? null,
+          queueStatus: singleMeta.queueStatus ?? err?.queueStatus ?? null,
+          pacingMs: singleMeta.pacingMs ?? err?.pacingMs ?? null,
+          pacingWaitMs: singleMeta.pacingWaitMs ?? null,
+          requestedModel: singleMeta.requestedModel ?? err?.requestedModel ?? null,
+          actualModel: err?.actualModel ?? singleMeta.actualModel ?? singleMeta.apiModel ?? null,
+          modelSelectionMode: singleMeta.modelSelectionMode ?? err?.modelSelectionMode ?? null,
+          modelSwitchReason: err?.modelSwitchReason ?? singleMeta.modelSwitchReason ?? null
         });
         const friendlyMsg = getFriendlyErrorMessage(
           singleAiDiag.errorCode,
           singleAiDiag.errorMessage,
           singleAiDiag.httpStatus,
           singleAiDiag.googleStatus,
-          singleAiDiag.googleMessage
+          singleAiDiag.googleMessage,
+          {
+            retryAfterSeconds: singleAiDiag.retryAfterSeconds ?? null,
+            isQuotaExhausted: Boolean(singleAiDiag.isQuotaExhausted)
+          }
         );
         if (err?.isApiKeyError || err?.code === "AUTH_ERROR") {
           void showInfoModal({
@@ -5728,11 +6151,28 @@ export function renderClassesScreen(state, actions) {
               question,
               rubricScale,
               retryOptions: actions?.aiRetryOptions,
+              queueScope: "rubric",
+              queueOptions: actions?.aiQueueOptions,
               onDiagnosticStage: (stageName, meta = {}) => {
                 rubricLastStage = rubricFailureStage;
                 rubricFailureStage = stageName;
                 rubricMeta = { ...rubricMeta, ...meta };
-                if (stageName === "API_REQUEST_START") {
+                if (stageName === "QUEUE_WAITING") {
+                  clearRubricRetryTimer();
+                  const posText = meta?.queuePosition && meta?.queueLength
+                    ? ` (posisi ${meta.queuePosition} dari ${meta.queueLength})`
+                    : "";
+                  aiStatus.textContent = `Menunggu giliran antrean AI untuk Pertanyaan ${itemIdx + 1}${posText}...`;
+                } else if (stageName === "QUEUE_PACING_WAITING") {
+                  clearRubricRetryTimer();
+                  const targetEndMs = new Date(meta?.pacingStartedAt || Date.now()).getTime() + (meta?.pacingWaitMs || 0);
+                  const updateRubricPacingText = () => {
+                    const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
+                    aiStatus.textContent = `Menunggu antrean AI dalam ${remainingSec} detik.`;
+                  };
+                  updateRubricPacingText();
+                  rubricRetryTimer = setInterval(updateRubricPacingText, 1000);
+                } else if (stageName === "API_REQUEST_START") {
                   clearRubricRetryTimer();
                   rubricReqStartedAt = new Date().toISOString();
                   if (meta?.attempt > 1) {
@@ -5782,7 +6222,14 @@ export function renderClassesScreen(state, actions) {
               responseReceivedAt: rubricResponseReceivedAt,
               elapsedMs: err?.totalElapsedMs ?? err?.elapsedMs ?? rubricMeta.elapsedMs ?? null,
               requestBytes: rubricMeta.requestBytes ?? null,
-              requestChars: rubricMeta.requestChars ?? null
+              requestChars: rubricMeta.requestChars ?? null,
+              queueStatus: rubricMeta.queueStatus ?? err?.queueStatus ?? null,
+              pacingMs: rubricMeta.pacingMs ?? err?.pacingMs ?? null,
+              pacingWaitMs: rubricMeta.pacingWaitMs ?? null,
+              requestedModel: rubricMeta.requestedModel ?? err?.requestedModel ?? null,
+              actualModel: err?.actualModel ?? rubricMeta.actualModel ?? rubricMeta.apiModel ?? null,
+              modelSelectionMode: rubricMeta.modelSelectionMode ?? err?.modelSelectionMode ?? null,
+              modelSwitchReason: err?.modelSwitchReason ?? rubricMeta.modelSwitchReason ?? null
             });
             renderAiDiagnosticBanner(aiDiagContainer, rubricAiDiag);
 
@@ -5791,7 +6238,11 @@ export function renderClassesScreen(state, actions) {
               rubricAiDiag.errorMessage,
               rubricAiDiag.httpStatus,
               rubricAiDiag.googleStatus,
-              rubricAiDiag.googleMessage
+              rubricAiDiag.googleMessage,
+              {
+                retryAfterSeconds: rubricAiDiag.retryAfterSeconds ?? null,
+                isQuotaExhausted: Boolean(rubricAiDiag.isQuotaExhausted)
+              }
             );
             aiStatus.textContent = `AI gagal: ${friendlyMsg}`;
 

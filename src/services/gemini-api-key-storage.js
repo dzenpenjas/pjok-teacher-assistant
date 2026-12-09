@@ -1,3 +1,8 @@
+import {
+  clearGeminiModelCatalogCache,
+  setGeminiModelPreferences
+} from "./gemini-model-service.js";
+
 export const GEMINI_API_KEY_STORAGE_KEY = "pjok_gemini_api_key";
 
 function getStorage() {
@@ -40,7 +45,12 @@ export function setGeminiApiKey(apiKey) {
     return false;
   }
   try {
+    const previousKey = getGeminiApiKey();
     storage.setItem(GEMINI_API_KEY_STORAGE_KEY, trimmed);
+    if (previousKey !== trimmed) {
+      clearGeminiModelCatalogCache();
+      setGeminiModelPreferences({ lastSuccessfulModelId: "", activeModelId: "" }, trimmed);
+    }
     return true;
   } catch {
     return false;
@@ -54,6 +64,8 @@ export function removeGeminiApiKey() {
   }
   try {
     storage.removeItem(GEMINI_API_KEY_STORAGE_KEY);
+    clearGeminiModelCatalogCache();
+    setGeminiModelPreferences({ lastSuccessfulModelId: "", activeModelId: "" }, "");
     return true;
   } catch {
     return false;

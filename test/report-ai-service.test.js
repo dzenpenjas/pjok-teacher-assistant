@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateStudentReportWithAI } from '../src/services/report-ai-service.js';
+import { sharedAiRequestQueue } from '../src/services/ai-request-queue.js';
+test.afterEach(() => { sharedAiRequestQueue._resetForTesting(); });
 const context={student:{id:'synthetic-student'},selectedSections:{learning:true,growth:true},assessments:[],growth:[]};
 const narrative={strengths:'Capaian yang tercatat.',developing:'Latihan bertahap.',teacherAction:'Guru membimbing latihan.',parentSupport:'Keluarga mendampingi.',growth:'Data pengukuran tersedia.',nutritionAdvice:'Kebiasaan sehat.',teacherNote:''};
 async function withFetch(fetchImpl, action) { const original=globalThis.fetch;globalThis.fetch=fetchImpl;try{return await action();}finally{globalThis.fetch=original;} }
