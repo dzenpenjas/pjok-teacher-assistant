@@ -230,7 +230,10 @@ test("S05 syncs two real Supabase accounts and devices against disposable S04", 
     ), INITIAL_RECORD_COUNT, "initial upload must contain all 18 V8 collections");
 
     const stateA2 = createInitialState();
-    const deviceA2 = await createDevice("a2", stateA2, userA2.client);
+    let deviceA2Online = true;
+    const deviceA2 = await createDevice("a2", stateA2, userA2.client, {
+      online: () => deviceA2Online
+    });
     devices.push(deviceA2);
     assert.equal((await deviceA2.sync.sync()).status, "synced");
     const pages = traceA2.pullRequests.filter((request) => request.p_limit === 100);
@@ -261,16 +264,12 @@ test("S05 syncs two real Supabase accounts and devices against disposable S04", 
       "cloud application must preserve a device's local photo reference");
 
     const offlineStudentId = studentIds[3];
-    let deviceA2Online = false;
-    deviceA2.sync.dispose();
-    deviceA2.sync = createCloudSync({
-      client: userA2.client,
-      workspaceId: deviceA2.workspaceId,
-      online: () => deviceA2Online
-    });
+      deviceA2Online = false;
     await updateStudent(deviceA2.workspaceId, offlineStudentId, { label: "Offline local save" });
+      assert.equal((await getOutboxEntries(deviceA2.workspaceId)).length, 1);
     assert.equal((await deviceA2.sync.sync()).status, "offline");
     assert.equal(deviceA2.sync.getStatus().pendingCount, 1);
+      assert.equal((await getOutboxEntries(deviceA2.workspaceId)).length, 1);
     deviceA2Online = true;
     assert.equal((await deviceA2.sync.sync()).status, "synced");
     assert.equal((await deviceA.sync.sync()).status, "synced");
