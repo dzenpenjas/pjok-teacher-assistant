@@ -155,12 +155,12 @@ test("A5: batchCreateStudents() returns success result contract when batch impor
   assert.equal(createdList.length, 2);
 });
 
-test("A7: deleteCascade() removes student and all related data (cascading delete)", () => {
+test("A7: deleteCascade() blocks student deletion when assessment results or reports exist and does not change state", () => {
   memoryStorage.clear();
   simulateQuotaError = false;
   const repositories = createRepositoryContext();
   
-  // Seed data
+  // Seed data with dependencies
   const student = createStudent({ id: "st-999", name: "Target Student", classId: "class-1" });
   const otherStudent = createStudent({ id: "st-other", name: "Keep Me", classId: "class-1" });
   
@@ -168,28 +168,36 @@ test("A7: deleteCascade() removes student and all related data (cascading delete
   saveState({
     ...state,
     students: [student, otherStudent],
-    attendanceRecords: [{ id: "att-1", studentId: student.id, status: "present" }],
     assessmentResults: [{ id: "res-1", studentId: student.id, value: 85 }],
-    growthRecords: [{ id: "grow-1", studentId: student.id, heightCm: "150" }],
-    studentObservations: [{ id: "obs-1", studentId: student.id, text: "Good" }],
-    studentNotes: [{ id: "note-1", studentId: student.id, text: "Note" }],
     studentReports: [{ id: "rep-1", studentId: student.id, draft: {} }]
   });
 
   const result = repositories.students.deleteCascade(student.id);
   
+  assert.equal(result.success, false);
+  assert.ok(result.error);
+  
+  // Verify state is completely unchanged (no records deleted)
+  const nextState = loadState();
+  assert.equal(nextState.students.length, 2);
+  assert.equal(nextState.assessmentResults.length, 1);
+  assert.equal(nextState.studentReports.length, 1);
+});
+
+test("A10: deleteCascade() successfully deletes student when no dependencies exist", () => {
+  memoryStorage.clear();
+  simulateQuotaError = false;
+  const repositories = createRepositoryContext();
+  
+  const student = createStudent({ id: "st-empty", name: "Empty Student", classId: "class-1" });
+  saveState({ ...loadState(), students: [student] });
+
+  const result = repositories.students.deleteCascade(student.id);
   assert.equal(result.success, true);
   assert.equal(result.data.id, student.id);
-  
+
   const nextState = loadState();
-  assert.equal(nextState.students.length, 1);
-  assert.equal(nextState.students[0].id, "st-other");
-  assert.equal(nextState.attendanceRecords.length, 0);
-  assert.equal(nextState.assessmentResults.length, 0);
-  assert.equal(nextState.growthRecords.length, 0);
-  assert.equal(nextState.studentObservations.length, 0);
-  assert.equal(nextState.studentNotes.length, 0);
-  assert.equal(nextState.studentReports.length, 0);
+  assert.equal(nextState.students.length, 0);
 });
 
 test("A8: updateStudent() correctly preserves other properties and updates gender/birthDate/classId", () => {

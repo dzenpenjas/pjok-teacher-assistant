@@ -369,38 +369,40 @@ test("R4: Pulihkan kelas berhasil dan gagal disimpan", () => {
   assert.equal(repos.classes.findById(classId).status, "archived");
 });
 
-test("R5: Hapus kelas berhasil dan gagal disimpan", () => {
+test("R5: Hapus kelas diblokir jika memiliki siswa, dan berhasil jika kelas kosong", () => {
   const repos = createRepositoryContext();
   shouldFailWrites = false;
   confirmChoice = true;
 
-  const created = actions.createClass({ name: "Kelas 5A Hapus", grade: "5" }).data;
+  const created = actions.createClass({ name: "Kelas 5A", grade: "5" }).data;
   const classId = created.id || (Array.isArray(created) ? created.at(-1).id : null);
   const student = repos.students.create({ name: "Siswa 5A", classId }).at(-1);
 
-  // Hapus berhasil
+  // Hapus kelas dengan siswa diblokir
   const deleteRes = actions.deleteClass(classId);
-  assert.equal(deleteRes.success, true);
-  assert.equal(deleteRes.cancelled, false);
-  assert.equal(deleteRes.error, null);
-  assert.equal(repos.classes.findById(classId), null);
-  assert.equal(repos.students.findById(student.id), null);
+  assert.equal(deleteRes.success, false);
+  assert.ok(deleteRes.error);
+  assert.ok(repos.classes.findById(classId));
+  assert.ok(repos.students.findById(student.id));
 
-  // Hapus gagal disimpan
-  const created2 = actions.createClass({ name: "Kelas 5B Hapus", grade: "5" }).data;
+  // Hapus siswa terlebih dahulu, lalu kelas kosong dapat dihapus
+  repos.students.delete(student.id);
+  const deleteEmptyRes = actions.deleteClass(classId);
+  assert.equal(deleteEmptyRes.success, true);
+  assert.equal(repos.classes.findById(classId), null);
+
+  // Hapus kelas kosong dengan kegagalan tulis penyimpanan
+  const created2 = actions.createClass({ name: "Kelas 5B", grade: "5" }).data;
   const classId2 = created2.id || (Array.isArray(created2) ? created2.at(-1).id : null);
-  const student2 = repos.students.create({ name: "Siswa 5B", classId: classId2 }).at(-1);
 
   shouldFailWrites = true;
   const failDelete = actions.deleteClass(classId2);
   assert.equal(failDelete.success, false);
-  assert.equal(failDelete.cancelled, false);
   assert.equal(failDelete.data, null);
   assert.ok(failDelete.error);
 
   shouldFailWrites = false;
   assert.ok(repos.classes.findById(classId2));
-  assert.ok(repos.students.findById(student2.id));
 });
 
 test("R6: Pembatalan hapus tidak mengubah data", () => {

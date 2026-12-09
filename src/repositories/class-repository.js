@@ -149,66 +149,59 @@ export class ClassRepository extends BaseRepository {
       return { success: false, data: null, error: new Error("Kelas tidak ditemukan.") };
     }
 
-    const classes = (state.classes || []).filter((c) => c.id !== classId);
-    const studentsToDelete = (state.students || []).filter((s) => s.classId === classId);
-    const studentIdsToDelete = new Set(studentsToDelete.map((s) => s.id));
-    const students = (state.students || []).filter((s) => !studentIdsToDelete.has(s.id));
+    const classStudents = (state.students || []).filter((s) => s.classId === classId);
+    const studentIds = new Set(classStudents.map(s => s.id));
 
-    const sessionsToDelete = (state.sessions || []).filter((sess) => sess.classId === classId);
-    const sessionIdsToDelete = new Set(sessionsToDelete.map((sess) => sess.id));
-    const sessions = (state.sessions || []).filter((sess) => !sessionIdsToDelete.has(sess.id));
+    const sessions = (state.sessions || []).filter((sess) => sess.classId === classId);
+    const sessionIds = new Set(sessions.map(sess => sess.id));
 
-    const assessmentSessionsToDelete = (state.assessmentSessions || []).filter(
-      (as) => as.classId === classId || sessionIdsToDelete.has(as.sessionId)
-    );
-    const assessmentSessionIdsToDelete = new Set(assessmentSessionsToDelete.map((as) => as.id));
     const assessmentSessions = (state.assessmentSessions || []).filter(
-      (as) => as.classId !== classId && !sessionIdsToDelete.has(as.sessionId) && !assessmentSessionIdsToDelete.has(as.id)
+      (as) => as.classId === classId || sessionIds.has(as.sessionId)
     );
+    const assessmentSessionIds = new Set(assessmentSessions.map(as => as.id));
 
-    const attendanceRecords = (state.attendanceRecords || []).filter(
-      (r) => !studentIdsToDelete.has(r.studentId) && !sessionIdsToDelete.has(r.sessionId) && r.classId !== classId
+    const attendance = (state.attendanceRecords || []).filter(
+      (r) => studentIds.has(r.studentId) || sessionIds.has(r.sessionId) || r.classId === classId
     );
     const assessmentResults = (state.assessmentResults || []).filter(
-      (r) =>
-        !studentIdsToDelete.has(r.studentId) &&
-        !sessionIdsToDelete.has(r.sessionId) &&
-        !assessmentSessionIdsToDelete.has(r.assessmentSessionId) &&
-        r.classId !== classId
+      (r) => studentIds.has(r.studentId) || sessionIds.has(r.sessionId) || assessmentSessionIds.has(r.assessmentSessionId) || r.classId === classId
     );
-    const growthRecords = (state.growthRecords || []).filter(
-      (r) => !studentIdsToDelete.has(r.studentId) && r.classId !== classId
+    const growth = (state.growthRecords || []).filter(
+      (r) => studentIds.has(r.studentId) || r.classId === classId
     );
-    const studentObservations = (state.studentObservations || []).filter(
-      (r) => !studentIdsToDelete.has(r.studentId) && !sessionIdsToDelete.has(r.sessionId) && r.classId !== classId
+    const observations = (state.studentObservations || []).filter(
+      (r) => studentIds.has(r.studentId) || sessionIds.has(r.sessionId) || r.classId === classId
     );
-    const studentNotes = (state.studentNotes || []).filter(
-      (r) => !studentIdsToDelete.has(r.studentId)
-    );
-    const studentReports = (state.studentReports || []).filter(
-      (r) => !studentIdsToDelete.has(r.studentId) && r.classId !== classId
+    const reports = (state.studentReports || []).filter(
+      (r) => studentIds.has(r.studentId) || r.classId === classId
     );
     const schedules = (state.schedules || []).filter(
-      (s) => s.classId !== classId
-    );
-    const sessionActivities = (state.sessionActivities || []).filter(
-      (a) => !sessionIdsToDelete.has(a.sessionId)
+      (s) => s.classId === classId
     );
 
+    const hasHistory = classStudents.length > 0 ||
+      sessions.length > 0 ||
+      assessmentSessions.length > 0 ||
+      attendance.length > 0 ||
+      assessmentResults.length > 0 ||
+      growth.length > 0 ||
+      observations.length > 0 ||
+      reports.length > 0 ||
+      schedules.length > 0;
+
+    if (hasHistory) {
+      return {
+        success: false,
+        data: null,
+        classes: state.classes || [],
+        error: new Error(`Kelas "${targetClass.name || classId}" tidak dapat dihapus karena memiliki siswa atau riwayat akademik terkait. Gunakan fitur Arsip Kelas (Archive) sebagai alternatif yang aman.`)
+      };
+    }
+
+    const classes = (state.classes || []).filter((c) => c.id !== classId);
     const nextState = {
       ...state,
-      classes,
-      students,
-      sessions,
-      attendanceRecords,
-      assessmentResults,
-      growthRecords,
-      studentObservations,
-      studentNotes,
-      studentReports,
-      schedules,
-      sessionActivities,
-      assessmentSessions
+      classes
     };
     const revOpt = Number.isFinite(Number(state._storageRevision)) ? { expectedRevision: state._storageRevision } : {};
     const result = this.saveState(nextState, revOpt);

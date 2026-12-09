@@ -26,23 +26,25 @@ export class StudentRepository extends BaseRepository {
       return { success: false, data: null, error: new Error("Siswa tidak ditemukan.") };
     }
 
-    const students = (state.students || []).filter((s) => s.id !== studentId);
-    const attendanceRecords = (state.attendanceRecords || []).filter((r) => r.studentId !== studentId);
-    const assessmentResults = (state.assessmentResults || []).filter((r) => r.studentId !== studentId);
-    const growthRecords = (state.growthRecords || []).filter((r) => r.studentId !== studentId);
-    const studentObservations = (state.studentObservations || []).filter((r) => r.studentId !== studentId);
-    const studentNotes = (state.studentNotes || []).filter((r) => r.studentId !== studentId);
-    const studentReports = (state.studentReports || []).filter((r) => r.studentId !== studentId);
+    const hasAssessments = (state.assessmentResults || []).some(r => r.studentId === studentId);
+    const hasReports = (state.studentReports || []).some(r => r.studentId === studentId);
+    const hasAttendance = (state.attendanceRecords || []).some(r => r.studentId === studentId);
+    const hasGrowth = (state.growthRecords || []).some(r => r.studentId === studentId);
+    const hasObservations = (state.studentObservations || []).some(r => r.studentId === studentId);
+    const hasNotes = (state.studentNotes || []).some(r => r.studentId === studentId || (student.noteIds || []).includes(r.id));
 
+    if (hasAssessments || hasReports || hasAttendance || hasGrowth || hasObservations || hasNotes) {
+      return {
+        success: false,
+        data: null,
+        error: new Error(`Siswa "${student.name || studentId}" tidak dapat dihapus karena memiliki riwayat asesmen, laporan, absensi, pertumbuhan, atau catatan historis terkait. Pertahankan data historis atau arsipkan kelas terkait.`)
+      };
+    }
+
+    const students = (state.students || []).filter((s) => s.id !== studentId);
     const nextState = {
       ...state,
-      students,
-      attendanceRecords,
-      assessmentResults,
-      growthRecords,
-      studentObservations,
-      studentNotes,
-      studentReports
+      students
     };
     const revOpt = Number.isFinite(Number(state._storageRevision)) ? { expectedRevision: state._storageRevision } : {};
     const result = this.saveState(nextState, revOpt);
