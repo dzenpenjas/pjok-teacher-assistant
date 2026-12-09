@@ -8,6 +8,7 @@ import {
   formatAiDiagnosticText,
   isRetryableGeminiHttpStatus,
   calculateRetryDelayMs,
+  createGeminiHttpError,
   executeGeminiWithRetry
 } from '../src/services/ai-diagnostic-service.js';
 
@@ -247,4 +248,64 @@ test('diagnostic export and friendly messages cover QUOTA_EXHAUSTED, Retry-After
   assert.match(text, /Retry-After Header: 45 detik/);
 });
 
+test('P2.1 stages and compatibility errors map to clear Indonesian messages', () => {
+  assert.equal(getDiagnosticStageLabel(BATCH_STAGES.MODEL_DISCOVERY), 'Memeriksa daftar model AI...');
+  assert.equal(getDiagnosticStageLabel(BATCH_STAGES.RATE_LIMIT_COOLDOWN_WAITING), 'Menunggu masa jeda batas permintaan AI...');
+  assert.match(getFriendlyErrorMessage('NO_COMPATIBLE_MODEL', 'Tidak ada model yang cocok'), /Tidak ada model yang cocok/);
+  assert.match(getFriendlyErrorMessage('MODEL_DISCOVERY_FAILED', '', 500, 'INTERNAL', 'Discovery error'), /Gagal memeriksa daftar model AI/);
+});
 
+test('P2.1 createGeminiHttpError and diagnostic formatting distinguish all 4 HTTP 429 rate limit categories and record compat metadata', () => {
+  const rpmErr = createGeminiHttpError({
+    httpStatus: 429,
+    responseText: JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded for quota metric Generate requests per minute (RPM).' } }),
+    responseHeaders: new Headers({ 'retry-after': '12' })
+  });
+  assert.equal(rpmErr.rateLimitCategory, 'rate_limit_per_minute');
+  assert.equal(rpmErr.isQuotaExhausted, false);
+  assert.equal(rpmErr.code, 'RATE_LIMIT_EXCEEDED');
+  assert.equal(rpmErr.retryAfterSeconds, 12);
+
+  const dailyErr = createGeminiHttpError({
+    httpStatus: 429,
+    responseText: JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'GenerateRequestsPerDayPerProjectPerModel exceeded: quota exceeded per day.' } })
+  });
+  assert.equal(dailyErr.rateLimitCategory, 'quota_daily_exhausted');
+  assert.equal(dailyErr.isQuotaExhausted, true);
+  assert.equal(dailyErr.code, 'QUOTA_EXHAUSTED');
+
+  const billingErr = createGeminiHttpError({
+    httpStatus: 429,
+    responseText: JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'You exceeded your current quota, please check your plan and billing details.' } })
+  });
+  assert.equal(billingErr.rateLimitCategory, 'quota_billing');
+  assert.equal(billingErr.isQuotaExhausted, true);
+
+  const unidentifiedErr = createGeminiHttpError({
+    httpStatus: 429,
+    responseText: JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded.' } })
+  });
+  assert.equal(unidentifiedErr.rateLimitCategory, 'quota_unidentified');
+  assert.equal(unidentifiedErr.isQuotaExhausted, false);
+  assert.equal(unidentifiedErr.code, 'RATE_LIMIT_EXCEEDED');
+  assert.match(
+    getFriendlyErrorMessage(unidentifiedErr.code, unidentifiedErr.message, 429, unidentifiedErr.googleStatus, unidentifiedErr.googleMessage, {
+      rateLimitCategory: unidentifiedErr.rateLimitCategory
+    }),
+    /kategori kuota belum teridentifikasi/
+  );
+
+  const diagText = formatAiDiagnosticText({
+    stage: BATCH_STAGES.RATE_LIMIT_COOLDOWN_WAITING,
+    httpStatus: 429,
+    rateLimitCategory: 'quota_unidentified',
+    compatibilityLevel: 'verified',
+    discoveryStatus: 'DISCOVERED',
+    cooldownWaitMs: 5000,
+    errorCode: 'RATE_LIMIT_EXCEEDED'
+  });
+  assert.match(diagText, /Status Discovery Model: DISCOVERED/);
+  assert.match(diagText, /Tingkat Kompatibilitas Model: verified/);
+  assert.match(diagText, /Kategori Rate Limit: quota_unidentified/);
+  assert.match(diagText, /Durasi Cooldown Rate Limit: 5 detik/);
+});

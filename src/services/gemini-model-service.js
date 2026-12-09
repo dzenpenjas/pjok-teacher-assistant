@@ -1,13 +1,17 @@
 /**
- * Gemini Model Discovery, Catalog Cache, & Model Resolver Service.
- * Browser, PWA, and Capacitor Android safe (zero Node-only dependencies).
+ * Gemini Model Discovery, Catalog Cache, Compatibility Verifier, Cooldown & Model Resolver Service.
+ * Browser, PWA, Capacitor Android, and Electron safe (zero Node-only dependencies).
  */
 
 export const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 export const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 export const MODEL_CATALOG_CACHE_KEY = "pjok_gemini_model_catalog_v1";
 export const MODEL_PREFS_STORAGE_KEY = "pjok_gemini_model_prefs_v1";
+export const MODEL_COMPAT_STORAGE_KEY = "pjok_gemini_model_compat_v1";
+export const RATE_LIMIT_COOLDOWN_STORAGE_KEY = "pjok_gemini_rate_limit_cooldown_v1";
 export const MODEL_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_DISCOVERY_TIMEOUT_MS = 15000;
+export const MAX_INLINE_COOLDOWN_WAIT_MS = 120000;
 
 const EXCLUDED_MODEL_PATTERN = /(image|imagen|veo|lyria|audio|tts|embedding|aqa|robotics|computer-use|native-audio|video|music|speech|gemma|bison|gecko|learnlm|realtime)/i;
 const EXPERIMENTAL_PATTERN = /(exp|experimental|preview|alpha|beta|latest)/i;
@@ -26,8 +30,13 @@ function getStorage() {
   return null;
 }
 
+export function hasPersistentCatalogStorage() {
+  const storage = getStorage();
+  return Boolean(storage && typeof storage.getItem === "function" && typeof storage.setItem === "function");
+}
+
 /**
- * Pure-JS deterministic non-reversible key fingerprint for isolating cached catalogs per API key.
+ * Pure-JS deterministic non-reversible key fingerprint for isolating cached catalogs & cooldowns per API key.
  * Never stores or returns raw API key characters.
  */
 export function computeApiKeyFingerprint(apiKey) {
@@ -68,6 +77,18 @@ function parseVersionScore(modelId) {
   return major * 100 + minor;
 }
 
+export function estimateRequiredTokens({ promptChars = 0, requestBytes = 0, feature = "report" } = {}) {
+  const effectiveChars = Math.max(Number(promptChars) || 0, Number(requestBytes) || 0);
+  // Conservative estimation: ~3 chars per token + formatting/safety buffer
+  const estimatedPromptTokens = effectiveChars > 0 ? Math.ceil(effectiveChars / 3) : (feature === "rubric" ? 1200 : 3500);
+  const requiredInputTokens = Math.max(feature === "rubric" ? 1500 : 4000, estimatedPromptTokens + 512);
+  const requiredOutputTokens = feature === "rubric" ? 1024 : 2048;
+  return {
+    requiredInputTokens,
+    requiredOutputTokens
+  };
+}
+
 function classifyModelCapabilities(rawModel) {
   const id = normalizeGeminiModelId(rawModel?.name || rawModel?.id || "");
   const lower = id.toLowerCase();
@@ -77,7 +98,6 @@ function classifyModelCapabilities(rawModel) {
   const isStable = !EXPERIMENTAL_PATTERN.test(lower);
   const versionScore = parseVersionScore(lower);
 
-  // Conservative structured-output compatibility: do not blindly assume legacy/1.0/unknown models support responseJsonSchema
   const supportsJsonMode = versionScore >= 105 && !/gemini-1\.0/i.test(lower);
   const supportsJsonSchema = versionScore >= 200 && !/gemini-1\.0/i.test(lower);
 
@@ -133,15 +153,191 @@ export function isEligibleTextGenerateModel(rawModel) {
   return true;
 }
 
-export function rankDiscoveredModels(models = [], { preferredModelId = DEFAULT_GEMINI_MODEL, lastSuccessfulModelId = "" } = {}) {
+function readCompatMap(apiKey) {
+  const fp = computeApiKeyFingerprint(apiKey);
+  if (!fp) return {};
+  const storage = getStorage();
+  if (!storage || typeof storage.getItem !== "function") return {};
+  try {
+    const raw = storage.getItem(MODEL_COMPAT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || parsed.keyFingerprint !== fp) return {};
+    return parsed.entries && typeof parsed.entries === "object" ? parsed.entries : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getModelCompatibilityRecord(apiKey, modelId) {
+  const safeId = normalizeGeminiModelId(modelId);
+  if (!safeId) return null;
+  const map = readCompatMap(apiKey);
+  return map[safeId] || null;
+}
+
+export function recordGeminiModelCompatibility(apiKey, modelId, status, { reason = "", httpStatus = null } = {}) {
+  const fp = computeApiKeyFingerprint(apiKey);
+  const safeId = normalizeGeminiModelId(modelId);
+  if (!fp || !safeId) return null;
+  if (status !== "verified" && status !== "incompatible" && status !== "estimated") return null;
+
+  const storage = getStorage();
+  if (!storage || typeof storage.getItem !== "function" || typeof storage.setItem !== "function") {
+    return null;
+  }
+
+  const currentEntries = readCompatMap(apiKey);
+  const nextEntries = {
+    ...currentEntries,
+    [safeId]: {
+      status,
+      reason: typeof reason === "string" ? reason.slice(0, 180) : "",
+      httpStatus: httpStatus != null ? Number(httpStatus) : null,
+      updatedAt: new Date().toISOString()
+    }
+  };
+  try {
+    storage.setItem(
+      MODEL_COMPAT_STORAGE_KEY,
+      JSON.stringify({ keyFingerprint: fp, entries: nextEntries })
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+  return nextEntries[safeId];
+}
+
+export function clearGeminiModelCompatibilityCache({ keepVerified = false, apiKey = "" } = {}) {
+  const storage = getStorage();
+  if (!storage || typeof storage.removeItem !== "function") return false;
+  if (keepVerified && apiKey && typeof storage.setItem === "function") {
+    const fp = computeApiKeyFingerprint(apiKey);
+    const current = readCompatMap(apiKey);
+    const verifiedOnly = {};
+    for (const [id, entry] of Object.entries(current)) {
+      if (entry?.status === "verified") {
+        verifiedOnly[id] = entry;
+      }
+    }
+    try {
+      storage.setItem(
+        MODEL_COMPAT_STORAGE_KEY,
+        JSON.stringify({ keyFingerprint: fp, entries: verifiedOnly })
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    storage.removeItem(MODEL_COMPAT_STORAGE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function evaluateModelCompatibility(model, {
+  apiKey = "",
+  requiresJsonSchema = false,
+  requiredInputTokens = 0,
+  requiredOutputTokens = 0,
+  compatMap = null
+} = {}) {
+  if (!model || typeof model !== "object") {
+    return {
+      compatible: false,
+      level: "incompatible",
+      reason: "Metadata model tidak tersedia."
+    };
+  }
+
+  const resolvedCompatMap = compatMap || readCompatMap(apiKey);
+  const runtimeEntry = resolvedCompatMap?.[model.id] || null;
+  if (runtimeEntry?.status === "incompatible") {
+    return {
+      compatible: false,
+      level: "incompatible",
+      reason: runtimeEntry.reason || `Model ${model.id} tercatat tidak kompatibel.`
+    };
+  }
+
+  if (model.supportsJsonMode === false) {
+    return {
+      compatible: false,
+      level: "incompatible",
+      reason: `Model ${model.id} tidak mendukung output JSON terstruktur.`
+    };
+  }
+  if (requiresJsonSchema && model.supportsJsonSchema === false) {
+    return {
+      compatible: false,
+      level: "incompatible",
+      reason: `Model ${model.id} tidak mendukung skema JSON rubrik.`
+    };
+  }
+  if (
+    model.inputTokenLimit != null &&
+    Number(requiredInputTokens) > 0 &&
+    Number(model.inputTokenLimit) < Number(requiredInputTokens)
+  ) {
+    return {
+      compatible: false,
+      level: "incompatible",
+      reason: `Kapasitas input token (${model.inputTokenLimit}) lebih kecil dari kebutuhan permintaan (${requiredInputTokens}).`
+    };
+  }
+  if (
+    model.outputTokenLimit != null &&
+    Number(requiredOutputTokens) > 0 &&
+    Number(model.outputTokenLimit) < Number(requiredOutputTokens)
+  ) {
+    return {
+      compatible: false,
+      level: "incompatible",
+      reason: `Kapasitas output token (${model.outputTokenLimit}) lebih kecil dari kebutuhan permintaan (${requiredOutputTokens}).`
+    };
+  }
+
+  if (runtimeEntry?.status === "verified" || model.compatibilityLevel === "verified") {
+    return {
+      compatible: true,
+      level: "verified",
+      reason: "Terverifikasi berhasil pada API key ini."
+    };
+  }
+
+  return {
+    compatible: true,
+    level: "estimated",
+    reason: "Diperkirakan kompatibel dari metadata model."
+  };
+}
+
+export function rankDiscoveredModels(models = [], {
+  preferredModelId = DEFAULT_GEMINI_MODEL,
+  lastSuccessfulModelId = "",
+  compatMap = null
+} = {}) {
   const normalized = (Array.isArray(models) ? models : []).map((m) =>
     m && typeof m.autoScore === "number" ? m : classifyModelCapabilities(m)
   );
 
   return [...normalized].sort((a, b) => {
+    const aRuntime = compatMap?.[a.id]?.status || a.compatibilityLevel || "estimated";
+    const bRuntime = compatMap?.[b.id]?.status || b.compatibilityLevel || "estimated";
+    const aIncompat = aRuntime === "incompatible" ? 1 : 0;
+    const bIncompat = bRuntime === "incompatible" ? 1 : 0;
+    if (aIncompat !== bIncompat) return aIncompat - bIncompat;
+
     const aPreferred = preferredModelId && a.id === preferredModelId ? 1 : 0;
     const bPreferred = preferredModelId && b.id === preferredModelId ? 1 : 0;
     if (aPreferred !== bPreferred) return bPreferred - aPreferred;
+
+    const aVerifiedFlash = aRuntime === "verified" && a.isFlash && a.isStable ? 1 : 0;
+    const bVerifiedFlash = bRuntime === "verified" && b.isFlash && b.isStable ? 1 : 0;
+    if (aVerifiedFlash !== bVerifiedFlash) return bVerifiedFlash - aVerifiedFlash;
 
     const aRecent = lastSuccessfulModelId && a.id === lastSuccessfulModelId && a.isFlash && a.isStable ? 1 : 0;
     const bRecent = lastSuccessfulModelId && b.id === lastSuccessfulModelId && b.isFlash && b.isStable ? 1 : 0;
@@ -173,7 +369,6 @@ export function getGeminiModelPreferences(apiKey = "") {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return defaults;
 
-    // If API key fingerprint is supplied and stored prefs belong to a different key, reset key-bound lastSuccessfulModelId
     const matchesKey = !fp || !parsed.keyFingerprint || parsed.keyFingerprint === fp;
     return {
       keyFingerprint: fp || parsed.keyFingerprint || "",
@@ -222,6 +417,9 @@ export function recordGeminiModelSuccess(modelId, apiKey = "") {
   const safeId = normalizeGeminiModelId(modelId);
   if (!safeId) return;
   setGeminiModelPreferences({ lastSuccessfulModelId: safeId, activeModelId: safeId }, apiKey);
+  recordGeminiModelCompatibility(apiKey, safeId, "verified", {
+    reason: "Berhasil menghasilkan respons valid pada API key ini."
+  });
 }
 
 export function getCachedGeminiModelCatalog(apiKey, { allowExpired = false, now = Date.now() } = {}) {
@@ -304,15 +502,32 @@ export function clearGeminiModelPreferences() {
   }
 }
 
+function createDiscoveryCancelError() {
+  const err = new Error("Pemeriksaan daftar model dibatalkan oleh pengguna.");
+  err.code = "BATCH_CANCELLED";
+  err.isCancelled = true;
+  err.stopReason = "Dibatalkan oleh pengguna";
+  return err;
+}
+
+function createDiscoveryTimeoutError(timeoutMs) {
+  const sec = Math.max(1, Math.round((Number(timeoutMs) || DEFAULT_DISCOVERY_TIMEOUT_MS) / 1000));
+  const err = new Error(`Pemeriksaan daftar model melebihi batas waktu (${sec} detik).`);
+  err.code = "AI_REQUEST_TIMEOUT";
+  err.stopReason = `Discovery timeout (${sec} detik)`;
+  return err;
+}
+
 /**
- * Discovers compatible text generation models using GET /v1beta/models with pagination.
- * Never passes API key in URL query string.
+ * Discovers compatible text generation models using GET /v1beta/models with pagination,
+ * bounded timeout, and AbortSignal support. Never passes API key in URL query string.
  */
 export async function discoverGeminiModels({
   apiKey,
   forceRefresh = false,
   fetchImpl,
   signal,
+  timeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS,
   ttlMs = MODEL_CATALOG_TTL_MS
 } = {}) {
   const trimmedKey = typeof apiKey === "string" ? apiKey.trim() : "";
@@ -323,6 +538,10 @@ export async function discoverGeminiModels({
     throw err;
   }
 
+  if (signal?.aborted) {
+    throw createDiscoveryCancelError();
+  }
+
   if (!forceRefresh) {
     const cached = getCachedGeminiModelCatalog(trimmedKey);
     if (cached && cached.models.length > 0) {
@@ -331,6 +550,9 @@ export async function discoverGeminiModels({
         fromCache: true
       };
     }
+  } else {
+    // Explicit refresh clears previous incompatibility markers while keeping verified successes
+    clearGeminiModelCompatibilityCache({ keepVerified: true, apiKey: trimmedKey });
   }
 
   const fetcher = typeof fetchImpl === "function" ? fetchImpl : globalThis.fetch;
@@ -338,60 +560,106 @@ export async function discoverGeminiModels({
     throw new Error("Fetch API tidak tersedia untuk memeriksa daftar model.");
   }
 
+  const effectiveTimeoutMs = Math.max(50, Number(timeoutMs) || DEFAULT_DISCOVERY_TIMEOUT_MS);
+  const controller = new AbortController();
+  let abortReason = null;
+  const onExternalAbort = () => {
+    abortReason = "cancelled";
+    controller.abort();
+  };
+  if (signal && typeof signal.addEventListener === "function") {
+    signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timeoutId = setTimeout(() => {
+    if (!abortReason) abortReason = "timeout";
+    controller.abort();
+  }, effectiveTimeoutMs);
+
   const collected = [];
   let pageToken = "";
   let pageGuard = 0;
 
-  while (pageGuard < 20) {
-    pageGuard++;
-    const url = pageToken
-      ? `${GEMINI_API_BASE}/models?pageSize=100&pageToken=${encodeURIComponent(pageToken)}`
-      : `${GEMINI_API_BASE}/models?pageSize=100`;
-
-    const response = await fetcher(url, {
-      method: "GET",
-      headers: {
-        "x-goog-api-key": trimmedKey
-      },
-      signal
-    });
-
-    const text = await response.text();
-    let parsed = null;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
-    }
-
-    if (!response.ok) {
-      const httpStatus = response.status;
-      const errMsg = parsed?.error?.message || `Gagal memuat daftar model (HTTP ${httpStatus})`;
-      const safeErrMsg = String(errMsg).split(trimmedKey).join("[REDACTED_API_KEY]");
-      const err = new Error(safeErrMsg);
-      err.httpStatus = httpStatus;
-      err.status = httpStatus;
-      err.googleStatus = parsed?.error?.status || null;
-      err.code = (httpStatus === 401 || httpStatus === 403 || /API_KEY_INVALID|API key not valid/i.test(safeErrMsg))
-        ? "AUTH_ERROR"
-        : (httpStatus === 429 ? "RATE_LIMIT_EXCEEDED" : "MODEL_DISCOVERY_FAILED");
-      err.isApiKeyError = err.code === "AUTH_ERROR";
-      throw err;
-    }
-
-    const pageModels = Array.isArray(parsed?.models) ? parsed.models : [];
-    for (const rawModel of pageModels) {
-      if (isEligibleTextGenerateModel(rawModel)) {
-        collected.push(classifyModelCapabilities(rawModel));
+  try {
+    while (pageGuard < 20) {
+      if (signal?.aborted || abortReason === "cancelled") {
+        throw createDiscoveryCancelError();
       }
-    }
+      if (abortReason === "timeout") {
+        throw createDiscoveryTimeoutError(effectiveTimeoutMs);
+      }
+      pageGuard++;
+      const url = pageToken
+        ? `${GEMINI_API_BASE}/models?pageSize=100&pageToken=${encodeURIComponent(pageToken)}`
+        : `${GEMINI_API_BASE}/models?pageSize=100`;
 
-    const nextToken = typeof parsed?.nextPageToken === "string" ? parsed.nextPageToken.trim() : "";
-    if (!nextToken) break;
-    pageToken = nextToken;
+      let response;
+      let text;
+      try {
+        response = await fetcher(url, {
+          method: "GET",
+          headers: {
+            "x-goog-api-key": trimmedKey
+          },
+          signal: controller.signal
+        });
+        text = await response.text();
+      } catch (networkErr) {
+        if (signal?.aborted || abortReason === "cancelled") {
+          throw createDiscoveryCancelError();
+        }
+        if (
+          abortReason === "timeout" ||
+          networkErr?.name === "AbortError" ||
+          networkErr?.name === "TimeoutError" ||
+          controller.signal.aborted
+        ) {
+          throw createDiscoveryTimeoutError(effectiveTimeoutMs);
+        }
+        const netErr = new Error("Gagal terhubung ke Google Gemini saat memeriksa daftar model.");
+        netErr.code = "NETWORK_ERROR";
+        throw netErr;
+      }
+
+      let parsed = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+
+      if (!response.ok) {
+        const httpStatus = response.status;
+        const errMsg = parsed?.error?.message || `Gagal memuat daftar model (HTTP ${httpStatus})`;
+        const safeErrMsg = String(errMsg).split(trimmedKey).join("[REDACTED_API_KEY]");
+        const err = new Error(safeErrMsg);
+        err.httpStatus = httpStatus;
+        err.status = httpStatus;
+        err.googleStatus = parsed?.error?.status || null;
+        err.code = (httpStatus === 401 || httpStatus === 403 || /API_KEY_INVALID|API key not valid/i.test(safeErrMsg))
+          ? "AUTH_ERROR"
+          : (httpStatus === 429 ? "RATE_LIMIT_EXCEEDED" : "MODEL_DISCOVERY_FAILED");
+        err.isApiKeyError = err.code === "AUTH_ERROR";
+        throw err;
+      }
+
+      const pageModels = Array.isArray(parsed?.models) ? parsed.models : [];
+      for (const rawModel of pageModels) {
+        if (isEligibleTextGenerateModel(rawModel)) {
+          collected.push(classifyModelCapabilities(rawModel));
+        }
+      }
+
+      const nextToken = typeof parsed?.nextPageToken === "string" ? parsed.nextPageToken.trim() : "";
+      if (!nextToken) break;
+      pageToken = nextToken;
+    }
+  } finally {
+    clearTimeout(timeoutId);
+    if (signal && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
   }
 
-  // Deduplicate by normalized id
   const uniqueMap = new Map();
   for (const model of collected) {
     if (model.id && !uniqueMap.has(model.id)) {
@@ -400,9 +668,11 @@ export async function discoverGeminiModels({
   }
 
   const prefs = getGeminiModelPreferences(trimmedKey);
+  const compatMap = readCompatMap(trimmedKey);
   const ranked = rankDiscoveredModels(Array.from(uniqueMap.values()), {
     preferredModelId: DEFAULT_GEMINI_MODEL,
-    lastSuccessfulModelId: prefs.lastSuccessfulModelId
+    lastSuccessfulModelId: prefs.lastSuccessfulModelId,
+    compatMap
   });
 
   const saved = saveCachedGeminiModelCatalog(trimmedKey, ranked, { ttlMs });
@@ -413,19 +683,57 @@ export async function discoverGeminiModels({
 }
 
 /**
- * Resolves the active Gemini model based on user mode (auto vs manual) and available catalog.
- * Preserves user selection strictly in manual mode (never silently overrides).
+ * Ensures a non-expired model catalog is available when persistent storage is present.
+ * Runs discovery once when missing or expired; never loops per student.
+ */
+export async function ensureGeminiModelCatalog({
+  apiKey,
+  signal,
+  timeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS,
+  forceRefresh = false,
+  fetchImpl,
+  autoDiscover = true
+} = {}) {
+  const trimmedKey = typeof apiKey === "string" ? apiKey.trim() : "";
+  if (!trimmedKey) return null;
+
+  if (!forceRefresh) {
+    const fresh = getCachedGeminiModelCatalog(trimmedKey);
+    if (fresh && fresh.models.length > 0) {
+      return { ...fresh, fromCache: true };
+    }
+  }
+
+  if (autoDiscover === false || !hasPersistentCatalogStorage()) {
+    return getCachedGeminiModelCatalog(trimmedKey, { allowExpired: true });
+  }
+
+  return discoverGeminiModels({
+    apiKey: trimmedKey,
+    forceRefresh,
+    fetchImpl,
+    signal,
+    timeoutMs
+  });
+}
+
+/**
+ * Resolves the active Gemini model based on user mode (auto vs manual), compatibility tier,
+ * token capacity needs, and available catalog. Never silently falls back to incompatible models.
  */
 export function resolveGeminiModel({
   apiKey = "",
   feature = "report",
   catalog = null,
   prefs = null,
-  requiresJsonSchema = false
+  requiresJsonSchema = false,
+  requiredInputTokens = 0,
+  requiredOutputTokens = 0
 } = {}) {
   const resolvedPrefs = prefs || getGeminiModelPreferences(apiKey);
   const resolvedCatalog = catalog || (apiKey ? getCachedGeminiModelCatalog(apiKey) : null);
   const models = Array.isArray(resolvedCatalog?.models) ? resolvedCatalog.models : [];
+  const compatMap = apiKey ? readCompatMap(apiKey) : {};
 
   if (resolvedPrefs.mode === "manual") {
     const manualId = normalizeGeminiModelId(resolvedPrefs.manualModelId || "");
@@ -436,6 +744,7 @@ export function resolveGeminiModel({
         mode: "manual",
         isAvailable: false,
         availabilityStatus: "missing_selection",
+        compatibilityLevel: "incompatible",
         availabilityWarning: "Mode Manual aktif tetapi model belum dipilih. Pilih model di Pengaturan → AI.",
         supportsJsonMode: true,
         supportsJsonSchema: true,
@@ -451,9 +760,35 @@ export function resolveGeminiModel({
         mode: "manual",
         isAvailable: false,
         availabilityStatus: "unavailable",
+        compatibilityLevel: "incompatible",
         availabilityWarning: `Model pilihan manual (${manualId}) tidak tersedia pada daftar model API key ini.`,
         supportsJsonMode: true,
         supportsJsonSchema: true,
+        catalogModels: models
+      };
+    }
+
+    const candidateObj = matched || classifyModelCapabilities({ name: `models/${manualId}` });
+    const evalResult = evaluateModelCompatibility(candidateObj, {
+      apiKey,
+      requiresJsonSchema,
+      requiredInputTokens,
+      requiredOutputTokens,
+      compatMap
+    });
+
+    if (!evalResult.compatible) {
+      return {
+        modelId: manualId,
+        requestedModel: manualId,
+        mode: "manual",
+        isAvailable: false,
+        availabilityStatus: "incompatible",
+        compatibilityLevel: "incompatible",
+        availabilityWarning: `Model pilihan manual (${manualId}) tidak kompatibel: ${evalResult.reason}`,
+        supportsJsonMode: Boolean(candidateObj.supportsJsonMode),
+        supportsJsonSchema: Boolean(candidateObj.supportsJsonSchema),
+        modelInfo: matched || null,
         catalogModels: models
       };
     }
@@ -464,9 +799,11 @@ export function resolveGeminiModel({
       mode: "manual",
       isAvailable: true,
       availabilityStatus: matched ? "available" : "unverified",
+      compatibilityLevel: evalResult.level,
+      compatibilityReason: evalResult.reason,
       availabilityWarning: null,
       supportsJsonMode: matched ? Boolean(matched.supportsJsonMode) : true,
-      supportsJsonSchema: matched ? Boolean(matched.supportsJsonSchema) : (requiresJsonSchema ? true : true),
+      supportsJsonSchema: matched ? Boolean(matched.supportsJsonSchema) : true,
       modelInfo: matched || null,
       catalogModels: models
     };
@@ -475,30 +812,78 @@ export function resolveGeminiModel({
   // Mode: auto
   if (models.length === 0) {
     const fallbackAuto = resolvedPrefs.lastSuccessfulModelId || DEFAULT_GEMINI_MODEL;
+    const defaultCompat = compatMap?.[fallbackAuto];
+    if (defaultCompat?.status === "incompatible") {
+      return {
+        modelId: fallbackAuto,
+        requestedModel: fallbackAuto,
+        mode: "auto",
+        isAvailable: false,
+        availabilityStatus: "no_compatible_model",
+        compatibilityLevel: "incompatible",
+        availabilityWarning: defaultCompat.reason || `Model ${fallbackAuto} tidak kompatibel dan belum ada daftar model pengganti. Perbarui daftar model di Pengaturan → AI.`,
+        supportsJsonMode: true,
+        supportsJsonSchema: true,
+        catalogModels: models,
+        feature
+      };
+    }
+    const compatLevel = defaultCompat?.status === "verified" ? "verified" : "estimated";
     return {
       modelId: fallbackAuto,
       requestedModel: fallbackAuto,
       mode: "auto",
       isAvailable: true,
       availabilityStatus: "default",
+      compatibilityLevel: compatLevel,
+      compatibilityReason: compatLevel === "verified" ? "Terverifikasi berhasil pada API key ini." : "Standar awal sebelum daftar model dimuat.",
       availabilityWarning: null,
       supportsJsonMode: true,
       supportsJsonSchema: true,
-      catalogModels: models
+      catalogModels: models,
+      feature
     };
   }
 
-  const compatiblePool = models.filter((m) => {
-    if (requiresJsonSchema && m.supportsJsonSchema === false) return false;
-    if (m.supportsJsonMode === false) return false;
-    return true;
-  });
-  const pool = compatiblePool.length > 0 ? compatiblePool : models;
+  const annotatedPool = [];
+  for (const m of models) {
+    const evalResult = evaluateModelCompatibility(m, {
+      apiKey,
+      requiresJsonSchema,
+      requiredInputTokens,
+      requiredOutputTokens,
+      compatMap
+    });
+    if (evalResult.compatible) {
+      annotatedPool.push({
+        model: m,
+        compatibilityLevel: evalResult.level,
+        compatibilityReason: evalResult.reason
+      });
+    }
+  }
 
-  // Prefer lastSuccessfulModelId if still available and stable Flash, OR DEFAULT_GEMINI_MODEL if available, else highest autoScore
-  const preferredDefault = pool.find((m) => m.id === DEFAULT_GEMINI_MODEL);
+  // NEVER fall back to incompatible models
+  if (annotatedPool.length === 0) {
+    return {
+      modelId: DEFAULT_GEMINI_MODEL,
+      requestedModel: DEFAULT_GEMINI_MODEL,
+      mode: "auto",
+      isAvailable: false,
+      availabilityStatus: "no_compatible_model",
+      compatibilityLevel: "incompatible",
+      availabilityWarning: "Tidak ada model Gemini yang kompatibel dengan format dan kapasitas permintaan ini. Perbarui daftar model atau periksa akses API key Anda di Pengaturan → AI.",
+      supportsJsonMode: false,
+      supportsJsonSchema: false,
+      catalogModels: models,
+      feature
+    };
+  }
+
+  const poolModels = annotatedPool.map((item) => item.model);
+  const preferredDefault = poolModels.find((m) => m.id === DEFAULT_GEMINI_MODEL);
   const lastSuccess = resolvedPrefs.lastSuccessfulModelId
-    ? pool.find((m) => m.id === resolvedPrefs.lastSuccessfulModelId)
+    ? poolModels.find((m) => m.id === resolvedPrefs.lastSuccessfulModelId)
     : null;
 
   let chosen = null;
@@ -507,12 +892,15 @@ export function resolveGeminiModel({
   } else if (preferredDefault) {
     chosen = preferredDefault;
   } else {
-    const ranked = rankDiscoveredModels(pool, {
+    const ranked = rankDiscoveredModels(poolModels, {
       preferredModelId: DEFAULT_GEMINI_MODEL,
-      lastSuccessfulModelId: resolvedPrefs.lastSuccessfulModelId
+      lastSuccessfulModelId: resolvedPrefs.lastSuccessfulModelId,
+      compatMap
     });
-    chosen = ranked[0] || pool[0];
+    chosen = ranked[0] || poolModels[0];
   }
+
+  const chosenEntry = annotatedPool.find((item) => item.model.id === chosen?.id);
 
   return {
     modelId: chosen?.id || DEFAULT_GEMINI_MODEL,
@@ -520,6 +908,8 @@ export function resolveGeminiModel({
     mode: "auto",
     isAvailable: Boolean(chosen),
     availabilityStatus: "available",
+    compatibilityLevel: chosenEntry?.compatibilityLevel || "estimated",
+    compatibilityReason: chosenEntry?.compatibilityReason || "Diperkirakan kompatibel.",
     availabilityWarning: null,
     supportsJsonMode: chosen ? Boolean(chosen.supportsJsonMode) : true,
     supportsJsonSchema: chosen ? Boolean(chosen.supportsJsonSchema) : true,
@@ -530,13 +920,16 @@ export function resolveGeminiModel({
 }
 
 /**
- * Returns ranked alternative compatible models excluding any models already tried.
+ * Returns ranked alternative compatible models excluding tried & incompatible models.
+ * Strictly returns [] if no compatible models exist (no fallback to incompatible list).
  */
 export function getAlternativeModelCandidates({
   apiKey = "",
   excludeModelIds = [],
   catalog = null,
-  requiresJsonSchema = false
+  requiresJsonSchema = false,
+  requiredInputTokens = 0,
+  requiredOutputTokens = 0
 } = {}) {
   const excludeSet = new Set((excludeModelIds || []).map(normalizeGeminiModelId).filter(Boolean));
   const resolvedCatalog = catalog || (apiKey ? getCachedGeminiModelCatalog(apiKey, { allowExpired: true }) : null);
@@ -544,21 +937,123 @@ export function getAlternativeModelCandidates({
   if (models.length === 0) return [];
 
   const prefs = getGeminiModelPreferences(apiKey);
+  const compatMap = apiKey ? readCompatMap(apiKey) : {};
   const ranked = rankDiscoveredModels(
     models.filter((m) => !excludeSet.has(m.id)),
-    { preferredModelId: DEFAULT_GEMINI_MODEL, lastSuccessfulModelId: prefs.lastSuccessfulModelId }
+    {
+      preferredModelId: DEFAULT_GEMINI_MODEL,
+      lastSuccessfulModelId: prefs.lastSuccessfulModelId,
+      compatMap
+    }
   );
 
-  const compatible = ranked.filter((m) => {
-    if (requiresJsonSchema && m.supportsJsonSchema === false) return false;
-    return m.supportsJsonMode !== false;
-  });
-
-  return compatible.length > 0 ? compatible : ranked;
+  const compatible = [];
+  for (const m of ranked) {
+    const evalResult = evaluateModelCompatibility(m, {
+      apiKey,
+      requiresJsonSchema,
+      requiredInputTokens,
+      requiredOutputTokens,
+      compatMap
+    });
+    if (evalResult.compatible) {
+      compatible.push({
+        ...m,
+        compatibilityLevel: evalResult.level,
+        compatibilityReason: evalResult.reason
+      });
+    }
+  }
+  return compatible;
 }
 
 /**
- * Parses Retry-After HTTP header into seconds (number >= 1) or null.
+ * Re-validates a candidate alternative model before user consent or batch resumption.
+ * Refreshes catalog if missing or expired (or when forceRefresh requested).
+ */
+export async function validateAlternativeModelCandidate({
+  apiKey = "",
+  modelId = "",
+  forceRefresh = false,
+  requiresJsonSchema = false,
+  requiredInputTokens = 0,
+  requiredOutputTokens = 0,
+  excludeModelIds = [],
+  signal,
+  timeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS,
+  fetchImpl,
+  autoDiscover = true
+} = {}) {
+  const normalizedId = normalizeGeminiModelId(modelId);
+  if (!normalizedId) {
+    return {
+      valid: false,
+      model: null,
+      compatibilityLevel: "incompatible",
+      reason: "Belum ada model alternatif yang dipilih.",
+      candidates: []
+    };
+  }
+
+  let catalog = null;
+  try {
+    catalog = await ensureGeminiModelCatalog({
+      apiKey,
+      signal,
+      timeoutMs,
+      forceRefresh,
+      fetchImpl,
+      autoDiscover
+    });
+  } catch (err) {
+    if (err?.isCancelled || err?.isApiKeyError) {
+      throw err;
+    }
+    catalog = getCachedGeminiModelCatalog(apiKey, { allowExpired: true });
+  }
+
+  const candidates = getAlternativeModelCandidates({
+    apiKey,
+    excludeModelIds,
+    catalog,
+    requiresJsonSchema,
+    requiredInputTokens,
+    requiredOutputTokens
+  });
+
+  const matched = candidates.find((c) => c.id === normalizedId);
+  if (!matched) {
+    const rawMatched = (catalog?.models || []).find((m) => m.id === normalizedId);
+    const reason = rawMatched
+      ? evaluateModelCompatibility(rawMatched, {
+          apiKey,
+          requiresJsonSchema,
+          requiredInputTokens,
+          requiredOutputTokens
+        }).reason
+      : `Model ${normalizedId} tidak tersedia atau tidak kompatibel untuk permintaan ini.`;
+    return {
+      valid: false,
+      model: null,
+      compatibilityLevel: "incompatible",
+      reason,
+      catalog,
+      candidates
+    };
+  }
+
+  return {
+    valid: true,
+    model: matched,
+    compatibilityLevel: matched.compatibilityLevel || "estimated",
+    reason: matched.compatibilityReason || `Model ${matched.id} siap digunakan.`,
+    catalog,
+    candidates
+  };
+}
+
+/**
+ * Parses Retry-After HTTP header into seconds (number >= 0) or null.
  */
 export function parseRetryAfterSeconds(retryAfterHeader, nowMs = Date.now()) {
   if (!retryAfterHeader || typeof retryAfterHeader !== "string") return null;
@@ -579,13 +1074,261 @@ export function parseRetryAfterSeconds(retryAfterHeader, nowMs = Date.now()) {
 }
 
 /**
- * Distinguishes quota exhaustion (daily/billing/limit:0) from temporary rate limits on HTTP 429.
+ * Distinguishes per-minute rate limits, daily quota exhaustion, billing limits,
+ * and unidentified quota limits on HTTP 429.
  */
-export function isQuotaExhaustedError({ httpStatus, googleReason = "", googleMessage = "", responseText = "" } = {}) {
-  if (Number(httpStatus) !== 429) return false;
-  const text = `${googleReason || ""} ${googleMessage || ""} ${String(responseText || "").slice(0, 600)}`;
-  if (/QUOTA_EXHAUSTED|RATE_LIMIT_QUOTA_EXCEEDED/i.test(text)) return true;
-  return /(exceeded your current quota|daily limit|quota exceeded|billing|plan and billing|free_tier|limit:\s*0)/i.test(text);
+export function classifyRateLimit({
+  httpStatus,
+  googleStatus = "",
+  googleReason = "",
+  googleMessage = "",
+  responseText = "",
+  retryAfterSeconds = null
+} = {}) {
+  if (Number(httpStatus) !== 429) {
+    return {
+      category: "none",
+      isQuotaExhausted: false,
+      isTemporaryRateLimit: false,
+      label: ""
+    };
+  }
+
+  const combined = `${googleStatus || ""} ${googleReason || ""} ${googleMessage || ""} ${String(responseText || "").slice(0, 700)}`;
+
+  // 1. Billing / inactive plan / limit:0 check
+  if (/(plan and billing|billing account|enable billing|\bbilling\b|limit:\s*0)/i.test(combined)) {
+    return {
+      category: "quota_billing",
+      isQuotaExhausted: true,
+      isTemporaryRateLimit: false,
+      label: "Kuota / Billing Tidak Mencukupi"
+    };
+  }
+
+  // 2. Explicit daily quota check (RPD / TPD / per day / daily limit)
+  if (/(\bper day\b|\bdaily limit\b|requests per day|tokens per day|GenerateRequestsPerDay|\bRPD\b|\bTPD\b|PerDay)/i.test(combined)) {
+    return {
+      category: "quota_daily_exhausted",
+      isQuotaExhausted: true,
+      isTemporaryRateLimit: false,
+      label: "Kuota Harian Habis"
+    };
+  }
+
+  // 3. Explicit per-minute rate limit (RPM / TPM / Retry-After short window)
+  if (/(\bper minute\b|requests per minute|tokens per minute|PerMinute|\bRPM\b|\bTPM\b|RATE_LIMIT_EXCEEDED|rate limit exceeded|rateLimitExceeded)/i.test(combined)) {
+    return {
+      category: "rate_limit_per_minute",
+      isQuotaExhausted: false,
+      isTemporaryRateLimit: true,
+      label: "Batas Permintaan Per Menit (RPM/TPM)"
+    };
+  }
+
+  if (retryAfterSeconds != null && Number.isFinite(Number(retryAfterSeconds)) && Number(retryAfterSeconds) > 0 && Number(retryAfterSeconds) <= 120) {
+    return {
+      category: "rate_limit_per_minute",
+      isQuotaExhausted: false,
+      isTemporaryRateLimit: true,
+      label: "Batas Laju Permintaan Sementara"
+    };
+  }
+
+  // 4. Unidentified quota / generic RESOURCE_EXHAUSTED or "quota exceeded" without clear sub-type
+  return {
+    category: "quota_unidentified",
+    isQuotaExhausted: false,
+    isTemporaryRateLimit: true,
+    label: "Pembatasan Kuota (Kategori Belum Teridentifikasi)"
+  };
+}
+
+export function isQuotaExhaustedError(input = {}) {
+  return classifyRateLimit(input).isQuotaExhausted;
+}
+
+const memoryCooldownMap = new Map();
+
+function readCooldownStore() {
+  const storage = getStorage();
+  if (!storage || typeof storage.getItem !== "function") return null;
+  try {
+    const raw = storage.getItem(RATE_LIMIT_COOLDOWN_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeCooldownStore(storeObj) {
+  const storage = getStorage();
+  if (!storage || typeof storage.setItem !== "function") return;
+  try {
+    storage.setItem(RATE_LIMIT_COOLDOWN_STORAGE_KEY, JSON.stringify(storeObj));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function setApiKeyCooldown(apiKey, { retryAfterSeconds, category = "rate_limit_per_minute", reason = "" } = {}, nowMs = Date.now()) {
+  const fp = computeApiKeyFingerprint(apiKey);
+  const sec = Number(retryAfterSeconds);
+  if (!fp || !Number.isFinite(sec) || sec <= 0) return null;
+
+  const cooldownUntilMs = nowMs + Math.round(sec * 1000);
+  const entry = {
+    keyFingerprint: fp,
+    cooldownUntilMs,
+    retryAfterSeconds: sec,
+    category,
+    reason: typeof reason === "string" ? reason.slice(0, 160) : "",
+    updatedAt: new Date(nowMs).toISOString()
+  };
+
+  memoryCooldownMap.set(fp, entry);
+  const store = readCooldownStore();
+  if (store) {
+    store[fp] = entry;
+    writeCooldownStore(store);
+  }
+  return entry;
+}
+
+export function getApiKeyCooldown(apiKey, nowMs = Date.now()) {
+  const fp = computeApiKeyFingerprint(apiKey);
+  if (!fp) return { active: false, remainingMs: 0, remainingSeconds: 0, cooldownUntilMs: 0, category: "none" };
+
+  let entry = memoryCooldownMap.get(fp) || null;
+  if (!entry) {
+    const store = readCooldownStore();
+    if (store && store[fp]) {
+      entry = store[fp];
+      memoryCooldownMap.set(fp, entry);
+    }
+  }
+
+  if (!entry || !Number.isFinite(Number(entry.cooldownUntilMs))) {
+    return { active: false, remainingMs: 0, remainingSeconds: 0, cooldownUntilMs: 0, category: "none" };
+  }
+
+  const remainingMs = Math.max(0, Number(entry.cooldownUntilMs) - nowMs);
+  if (remainingMs <= 0) {
+    clearApiKeyCooldown(apiKey);
+    return { active: false, remainingMs: 0, remainingSeconds: 0, cooldownUntilMs: 0, category: "none" };
+  }
+
+  return {
+    active: true,
+    cooldownUntilMs: Number(entry.cooldownUntilMs),
+    remainingMs,
+    remainingSeconds: Math.ceil(remainingMs / 1000),
+    retryAfterSeconds: entry.retryAfterSeconds ?? Math.ceil(remainingMs / 1000),
+    category: entry.category || "rate_limit_per_minute",
+    reason: entry.reason || ""
+  };
+}
+
+export function clearApiKeyCooldown(apiKey = "") {
+  if (apiKey) {
+    const fp = computeApiKeyFingerprint(apiKey);
+    if (fp) {
+      memoryCooldownMap.delete(fp);
+      const store = readCooldownStore();
+      if (store && fp in store) {
+        delete store[fp];
+        writeCooldownStore(store);
+      }
+    }
+    return;
+  }
+  memoryCooldownMap.clear();
+  const storage = getStorage();
+  if (storage && typeof storage.removeItem === "function") {
+    try {
+      storage.removeItem(RATE_LIMIT_COOLDOWN_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+/**
+ * Enforces an active Retry-After cooldown for the given API key before dispatching a request.
+ * Supports abort signals cleanly and emits RATE_LIMIT_COOLDOWN_WAITING status for live countdowns.
+ */
+export async function waitForApiKeyCooldown({
+  apiKey,
+  signal,
+  onCooldownWaiting,
+  maxWaitMs = MAX_INLINE_COOLDOWN_WAIT_MS
+} = {}) {
+  const status = getApiKeyCooldown(apiKey);
+  if (!status.active || status.remainingMs <= 0) {
+    return;
+  }
+
+  if (signal?.aborted) {
+    throw createDiscoveryCancelError();
+  }
+
+  if (status.remainingMs > maxWaitMs) {
+    const err = new Error(`Batas waktu tunggu Retry-After masih aktif (${status.remainingSeconds} detik lagi).`);
+    err.code = status.category === "quota_daily_exhausted" || status.category === "quota_billing"
+      ? "QUOTA_EXHAUSTED"
+      : "RATE_LIMIT_EXCEEDED";
+    err.httpStatus = 429;
+    err.status = 429;
+    err.retryAfterSeconds = status.remainingSeconds;
+    err.rateLimitCategory = status.category;
+    err.isQuotaExhausted = status.category === "quota_daily_exhausted" || status.category === "quota_billing";
+    throw err;
+  }
+
+  if (typeof onCooldownWaiting === "function") {
+    onCooldownWaiting({
+      cooldownWaitMs: status.remainingMs,
+      cooldownUntilMs: status.cooldownUntilMs,
+      cooldownStartedAt: new Date().toISOString(),
+      retryAfterSeconds: status.remainingSeconds,
+      rateLimitCategory: status.category
+    });
+  }
+
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    let timerId = null;
+
+    const cleanup = () => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createDiscoveryCancelError());
+    };
+
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    timerId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    }, status.remainingMs);
+  });
 }
 
 /**

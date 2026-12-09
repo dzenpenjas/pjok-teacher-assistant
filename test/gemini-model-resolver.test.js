@@ -7,10 +7,21 @@ import {
   MODEL_CATALOG_TTL_MS,
   computeApiKeyFingerprint,
   discoverGeminiModels,
+  ensureGeminiModelCatalog,
   getCachedGeminiModelCatalog,
   getGeminiModelPreferences,
   setGeminiModelPreferences,
   resolveGeminiModel,
+  getAlternativeModelCandidates,
+  validateAlternativeModelCandidate,
+  evaluateModelCompatibility,
+  recordGeminiModelCompatibility,
+  clearGeminiModelCompatibilityCache,
+  estimateRequiredTokens,
+  classifyRateLimit,
+  setApiKeyCooldown,
+  getApiKeyCooldown,
+  clearApiKeyCooldown,
   parseRetryAfterSeconds,
   isQuotaExhaustedError,
   isModelCompatibilityHttpError
@@ -40,6 +51,8 @@ const originalFetch = globalThis.fetch;
 const originalError = console.error;
 
 test.afterEach(() => {
+  clearApiKeyCooldown();
+  clearGeminiModelCompatibilityCache();
   if (originalWindow === undefined) delete globalThis.window;
   else globalThis.window = originalWindow;
   if (originalLocalStorage === undefined) delete globalThis.localStorage;
@@ -484,3 +497,401 @@ test('batch keeps active model locked, stops on QUOTA_EXHAUSTED without model sw
     assert.equal(backupCheck.valid, true);
   }
 });
+
+test('P2.1 pre-generate discovery runs once when missing/expired, never per student in batch, and respects timeout and AbortSignal', async () => {
+  const storage = createMemoryStorage();
+  globalThis.window = { localStorage: storage };
+  globalThis.localStorage = storage;
+
+  const key = 'synthetic-pre-discover-key';
+  setGeminiApiKey(key);
+
+  let discoveryCalls = 0;
+  let generateCalls = 0;
+  const stages = [];
+  globalThis.fetch = async (url) => {
+    if (url.includes('/v1beta/models?')) {
+      discoveryCalls++;
+      return Response.json({
+        models: [
+          {
+            name: 'models/gemini-2.5-flash',
+            displayName: 'Gemini 2.5 Flash',
+            supportedGenerationMethods: ['generateContent'],
+            inputTokenLimit: 1048576,
+            outputTokenLimit: 8192
+          }
+        ]
+      });
+    }
+    generateCalls++;
+    return Response.json({
+      candidates: [{
+        content: {
+          parts: [{
+            text: JSON.stringify({
+              strengths: 'Gerak seimbang.',
+              developing: 'Tempo.',
+              teacherAction: 'Latihan rutin.',
+              parentSupport: 'Dukungan rumah.',
+              growth: '',
+              nutritionAdvice: '',
+              teacherNote: ''
+            })
+          }]
+        }
+      }]
+    });
+  };
+
+  // First call with missing catalog runs discovery once before generate
+  const draft1 = await generateStudentReportWithAI({
+    apiKey: key,
+    reportContext: { selectedSections: { learning: true, growth: false } },
+    queueOptions: { pacingMs: 0 },
+    onDiagnosticStage: (stage) => stages.push(stage)
+  });
+  assert.equal(discoveryCalls, 1);
+  assert.equal(generateCalls, 1);
+  assert.ok(stages.includes('MODEL_DISCOVERY'));
+  assert.equal(draft1._aiMetadata.model, 'gemini-2.5-flash');
+  assert.equal(draft1._aiMetadata.compatibilityLevel, 'verified');
+
+  // Second call uses fresh cached catalog (0 additional discovery calls)
+  const ensuredFresh = await ensureGeminiModelCatalog({ apiKey: key });
+  assert.equal(ensuredFresh.discoveryStatus, 'CACHE_HIT');
+  await generateStudentReportWithAI({
+    apiKey: key,
+    reportContext: { selectedSections: { learning: true, growth: false } },
+    queueOptions: { pacingMs: 0 }
+  });
+  assert.equal(discoveryCalls, 1);
+  assert.equal(generateCalls, 2);
+
+  // Expired catalog refreshes once via ensureGeminiModelCatalog
+  const cachedEntry = JSON.parse(storage.getItem(MODEL_CATALOG_CACHE_KEY));
+  cachedEntry.expiresAt = Date.now() - 1000;
+  storage.setItem(MODEL_CATALOG_CACHE_KEY, JSON.stringify(cachedEntry));
+  const ensuredExpired = await ensureGeminiModelCatalog({ apiKey: key });
+  assert.equal(ensuredExpired.discoveryStatus, 'DISCOVERED');
+  assert.equal(discoveryCalls, 2);
+
+  // Discovery timeout terminates cleanly without hanging
+  storage.removeItem(MODEL_CATALOG_CACHE_KEY);
+  globalThis.fetch = async (_url, opts) =>
+    new Promise((_resolve, reject) => {
+      opts?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+    });
+  await assert.rejects(
+    generateStudentReportWithAI({
+      apiKey: key,
+      reportContext: { selectedSections: { learning: false, growth: true } },
+      discoveryOptions: { timeoutMs: 30 },
+      queueOptions: { pacingMs: 0 }
+    }),
+    (err) => err.code === 'AI_REQUEST_TIMEOUT'
+  );
+
+  // AbortSignal cancels discovery cleanly
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 15);
+  await assert.rejects(
+    discoverGeminiModels({ apiKey: key, forceRefresh: true, signal: controller.signal, timeoutMs: 5000 }),
+    (err) => err.code === 'BATCH_CANCELLED' && err.isCancelled === true
+  );
+
+  // Batch with missing catalog discovers ONLY ONCE before looping 3 students
+  const source = createInitialState();
+  const classId = 'cls-batch-disc';
+  source.classes = [{ id: classId, name: '3A', grade: 3, status: 'active' }];
+  source.academicYears = [{ id: 'y1', name: '2026' }];
+  source.semesters = [{ id: 's1', name: '1', academicYearId: 'y1' }];
+  source.activeAcademicYearId = 'y1';
+  source.activeSemesterId = 's1';
+  source.students = [
+    { id: 'b-1', name: 'Satu', classId, gender: 'male', birthDate: '2017-01-01' },
+    { id: 'b-2', name: 'Dua', classId, gender: 'female', birthDate: '2017-02-01' },
+    { id: 'b-3', name: 'Tiga', classId, gender: 'male', birthDate: '2017-03-01' }
+  ];
+  source.assessmentDefinitions = [{ id: 'd1', method: 'rubric' }];
+  source.assessmentSessions = [{
+    id: 'as-disc',
+    classId,
+    title: 'Senam',
+    definitionId: 'd1',
+    date: '2026-09-01',
+    itemsSnapshot: [{ id: 'i1', prompt: 'Guling', rubricScale: 3, rubricLevels: [{ level: 3, label: 'Baik', desc: 'Lancar' }] }]
+  }];
+  source.assessmentResults = source.students.map((s) => ({
+    id: `r-${s.id}`,
+    studentId: s.id,
+    assessmentSessionId: 'as-disc',
+    definitionId: 'd1',
+    itemResults: [{ itemId: 'i1', rubricLevel: 3 }]
+  }));
+
+  const env = installReportTestEnvironment(source);
+  setGeminiApiKey('synthetic-batch-disc-key');
+  const app = await import(`../src/app.js?p21-batch-disc=${Date.now()}`);
+  const ui = {
+    selectedClassId: classId,
+    mode: 'detail',
+    activeTab: 'reports',
+    batchReportSelection: { assessmentSessionIds: ['as-disc'], includeGrowth: false, includeObservations: false },
+    batchScoringConfig: { enabled: false },
+    batchReportDetails: { enabled: true, descriptions: true }
+  };
+  let batchDiscoveryCount = 0;
+  let batchGenerateCount = 0;
+  globalThis.fetch = async (url) => {
+    if (url.includes('/v1beta/models?')) {
+      batchDiscoveryCount++;
+      return Response.json({
+        models: [
+          {
+            name: 'models/gemini-2.5-flash',
+            displayName: 'Gemini 2.5 Flash',
+            supportedGenerationMethods: ['generateContent'],
+            inputTokenLimit: 1048576,
+            outputTokenLimit: 8192
+          }
+        ]
+      });
+    }
+    batchGenerateCount++;
+    return Response.json({
+      candidates: [{
+        content: {
+          parts: [{
+            text: JSON.stringify({
+              strengths: 'Baik.',
+              developing: 'Terus berlatih.',
+              teacherAction: 'Pantau latihan.',
+              parentSupport: 'Dukung latihan.',
+              growth: '',
+              nutritionAdvice: '',
+              teacherNote: ''
+            })
+          }]
+        }
+      }]
+    });
+  };
+  const screen = renderClassesScreen(
+    { ...env.read(), uiState: { classes: ui } },
+    { ...app.actions, aiRetryOptions: { backoffMs: [1], maxJitterMs: 0 }, aiQueueOptions: { pacingMs: 0 } }
+  );
+  await findReportButton(screen, 'Generate Semua Laporan').click();
+  await waitForReportBatch(ui);
+  assert.equal(batchDiscoveryCount, 1);
+  assert.equal(batchGenerateCount, 3);
+  assert.equal(ui.batchState.successCount, 3);
+});
+
+test('P2.1 compatibility tiers, token capacity limits, NO_COMPATIBLE_MODEL removal of incompatible fallback, and candidate revalidation before consent', async () => {
+  const storage = createMemoryStorage();
+  globalThis.window = { localStorage: storage };
+  globalThis.localStorage = storage;
+
+  const key = 'synthetic-compat-tier-key';
+  setGeminiApiKey(key);
+
+  const needs = estimateRequiredTokens({ promptChars: 12000, feature: 'report' });
+  assert.ok(needs.requiredInputTokens >= 4000);
+  assert.ok(needs.requiredOutputTokens >= 2048);
+
+  const smallModel = {
+    id: 'gemini-2.5-flash-tiny',
+    supportsJsonMode: true,
+    supportsJsonSchema: true,
+    inputTokenLimit: 2048,
+    outputTokenLimit: 8192
+  };
+  const healthyModel = {
+    id: 'gemini-2.5-flash',
+    tier: 'flash',
+    isFlash: true,
+    isStable: true,
+    supportsJsonMode: true,
+    supportsJsonSchema: true,
+    inputTokenLimit: 1048576,
+    outputTokenLimit: 8192,
+    autoScore: 6600
+  };
+
+  assert.equal(
+    evaluateModelCompatibility(smallModel, { apiKey: key, requiredInputTokens: needs.requiredInputTokens, requiredOutputTokens: needs.requiredOutputTokens }).level,
+    'incompatible'
+  );
+  assert.equal(
+    evaluateModelCompatibility(healthyModel, { apiKey: key, requiredInputTokens: needs.requiredInputTokens, requiredOutputTokens: needs.requiredOutputTokens }).level,
+    'estimated'
+  );
+
+  // When all catalog models are incompatible, resolveGeminiModel returns no_compatible_model and getAlternativeModelCandidates returns []
+  const noCompatResolved = resolveGeminiModel({
+    apiKey: key,
+    catalog: { models: [smallModel] },
+    prefs: { mode: 'auto' },
+    requiredInputTokens: needs.requiredInputTokens,
+    requiredOutputTokens: needs.requiredOutputTokens
+  });
+  assert.equal(noCompatResolved.availabilityStatus, 'no_compatible_model');
+  assert.equal(noCompatResolved.isAvailable, false);
+  assert.deepEqual(
+    getAlternativeModelCandidates({
+      apiKey: key,
+      catalog: { models: [smallModel] },
+      requiredInputTokens: needs.requiredInputTokens,
+      requiredOutputTokens: needs.requiredOutputTokens
+    }),
+    []
+  );
+
+  // generateStudentReportWithAI throws NO_COMPATIBLE_MODEL when catalog contains only incompatible models
+  storage.setItem(
+    MODEL_CATALOG_CACHE_KEY,
+    JSON.stringify({
+      keyFingerprint: computeApiKeyFingerprint(key),
+      fetchedAt: new Date().toISOString(),
+      expiresAt: Date.now() + MODEL_CATALOG_TTL_MS,
+      models: [smallModel]
+    })
+  );
+  await assert.rejects(
+    generateStudentReportWithAI({
+      apiKey: key,
+      reportContext: { selectedSections: { learning: true, growth: false } },
+      queueOptions: { pacingMs: 0 }
+    }),
+    (err) => err.code === 'NO_COMPATIBLE_MODEL'
+  );
+
+  // Runtime incompatibility marking + catalog refresh on 404 + revalidation before user consent
+  recordGeminiModelCompatibility(key, DEFAULT_GEMINI_MODEL, 'incompatible', { httpStatus: 404, reason: 'Not found' });
+  const compatEval = evaluateModelCompatibility({ id: DEFAULT_GEMINI_MODEL, supportsJsonMode: true }, { apiKey: key });
+  assert.equal(compatEval.level, 'incompatible');
+
+  // Seed fresh catalog with gemini-2.5-flash, then simulate expired cache where refreshed catalog drops deprecated model
+  storage.setItem(
+    MODEL_CATALOG_CACHE_KEY,
+    JSON.stringify({
+      keyFingerprint: computeApiKeyFingerprint(key),
+      fetchedAt: new Date(Date.now() - MODEL_CATALOG_TTL_MS - 5000).toISOString(),
+      expiresAt: Date.now() - 1000,
+      models: [healthyModel, { ...healthyModel, id: 'gemini-2.0-flash-deprecated', autoScore: 5000 }]
+    })
+  );
+  globalThis.fetch = async (url) => {
+    assert.ok(url.includes('/v1beta/models?'));
+    return Response.json({
+      models: [
+        {
+          name: 'models/gemini-2.5-flash',
+          displayName: 'Gemini 2.5 Flash',
+          supportedGenerationMethods: ['generateContent'],
+          inputTokenLimit: 1048576,
+          outputTokenLimit: 8192
+        }
+      ]
+    });
+  };
+  const invalidReval = await validateAlternativeModelCandidate({
+    apiKey: key,
+    modelId: 'gemini-2.0-flash-deprecated'
+  });
+  assert.equal(invalidReval.valid, false);
+  const validReval = await validateAlternativeModelCandidate({
+    apiKey: key,
+    modelId: 'gemini-2.5-flash'
+  });
+  assert.equal(validReval.valid, true);
+  assert.equal(validReval.model.id, 'gemini-2.5-flash');
+});
+
+test('P2.1 distinguishes 4 rate limit categories, enforces Retry-After cooldown across calls, and resets cooldown on key change', async () => {
+  const storage = createMemoryStorage();
+  globalThis.window = { localStorage: storage };
+  globalThis.localStorage = storage;
+
+  assert.equal(
+    classifyRateLimit({ httpStatus: 429, googleMessage: 'Quota exceeded for quota metric Generate requests per minute' }).category,
+    'rate_limit_per_minute'
+  );
+  assert.equal(
+    classifyRateLimit({ httpStatus: 429, googleMessage: 'GenerateRequestsPerDay limit exceeded per day' }).category,
+    'quota_daily_exhausted'
+  );
+  assert.equal(
+    classifyRateLimit({ httpStatus: 429, googleMessage: 'You exceeded your current quota, check plan and billing.' }).category,
+    'quota_billing'
+  );
+  // Generic quota exceeded must NOT overclaim as daily exhaustion
+  const unid = classifyRateLimit({ httpStatus: 429, googleStatus: 'RESOURCE_EXHAUSTED', googleMessage: 'Quota exceeded.' });
+  assert.equal(unid.category, 'quota_unidentified');
+  assert.equal(unid.isQuotaExhausted, false);
+
+  const key1 = 'synthetic-cooldown-key-1';
+  const key2 = 'synthetic-cooldown-key-2';
+  setGeminiApiKey(key1);
+  storage.setItem(
+    MODEL_CATALOG_CACHE_KEY,
+    JSON.stringify({
+      keyFingerprint: computeApiKeyFingerprint(key1),
+      fetchedAt: new Date().toISOString(),
+      expiresAt: Date.now() + MODEL_CATALOG_TTL_MS,
+      models: [
+        { id: DEFAULT_GEMINI_MODEL, tier: 'flash', isFlash: true, isStable: true, supportsJsonMode: true, supportsJsonSchema: true, autoScore: 16000 },
+        { id: 'gemini-2.5-flash', tier: 'flash', isFlash: true, isStable: true, supportsJsonMode: true, supportsJsonSchema: true, autoScore: 6600 }
+      ]
+    })
+  );
+
+  // 1) HTTP 429 with Retry-After: 1 must NOT switch models and sets cooldown for key1
+  let callTimes = [];
+  let attempt = 0;
+  globalThis.fetch = async (url) => {
+    assert.ok(url.includes(DEFAULT_GEMINI_MODEL));
+    callTimes.push(Date.now());
+    attempt++;
+    if (attempt === 1) {
+      return Response.json(
+        { error: { status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded.' } },
+        { status: 429, headers: { 'retry-after': '1' } }
+      );
+    }
+    return Response.json({
+      candidates: [{ content: { parts: [{ text: JSON.stringify({ growth: 'Terpantau.', nutritionAdvice: 'Aktif rutin.' }) }] } }]
+    });
+  };
+
+  await assert.rejects(
+    generateStudentReportWithAI({
+      apiKey: key1,
+      reportContext: { selectedSections: { learning: false, growth: true } },
+      queueOptions: { pacingMs: 0 }
+    }),
+    (err) => err.httpStatus === 429 && err.rateLimitCategory === 'quota_unidentified' && err.retryAfterSeconds === 1
+  );
+  assert.equal(getApiKeyCooldown(key1).active, true);
+  assert.equal(getApiKeyCooldown(key2).active, false);
+
+  // Next request on key1 waits for Retry-After cooldown & emits RATE_LIMIT_COOLDOWN_WAITING
+  const waitStages = [];
+  const res = await generateStudentReportWithAI({
+    apiKey: key1,
+    reportContext: { selectedSections: { learning: false, growth: true } },
+    queueOptions: { pacingMs: 0 },
+    onDiagnosticStage: (stage) => waitStages.push(stage)
+  });
+  assert.equal(res.growth, 'Terpantau.');
+  assert.ok(waitStages.includes('RATE_LIMIT_COOLDOWN_WAITING'));
+  assert.ok(callTimes.length === 2 && callTimes[1] - callTimes[0] >= 800);
+
+  // Explicit key change clears old cooldown
+  setApiKeyCooldown(key1, { retryAfterSeconds: 30 });
+  assert.equal(getApiKeyCooldown(key1).active, true);
+  setGeminiApiKey(key2);
+  assert.equal(getApiKeyCooldown(key1).active, false);
+});
+

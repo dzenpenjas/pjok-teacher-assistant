@@ -4,8 +4,8 @@
  * and anonymized human-readable diagnostic text formatting.
  */
 import {
+  classifyRateLimit,
   isModelCompatibilityHttpError,
-  isQuotaExhaustedError,
   parseRetryAfterSeconds
 } from "./gemini-model-service.js";
 
@@ -16,11 +16,13 @@ export const PER_ATTEMPT_TIMEOUT_MS = 60000;
 
 export const BATCH_STAGES = {
   BATCH_STARTED: "BATCH_STARTED",
+  MODEL_DISCOVERY: "MODEL_DISCOVERY",
   STUDENT_SELECTED: "STUDENT_SELECTED",
   CONTEXT_BUILDING: "CONTEXT_BUILDING",
   CONTEXT_READY: "CONTEXT_READY",
   QUEUE_WAITING: "QUEUE_WAITING",
   QUEUE_PACING_WAITING: "QUEUE_PACING_WAITING",
+  RATE_LIMIT_COOLDOWN_WAITING: "RATE_LIMIT_COOLDOWN_WAITING",
   API_REQUEST_START: "API_REQUEST_START",
   API_WAITING: "API_WAITING",
   API_RETRY_WAITING: "API_RETRY_WAITING",
@@ -38,12 +40,16 @@ export const BATCH_STAGES = {
  */
 export function getDiagnosticStageLabel(stage) {
   switch (stage) {
+    case BATCH_STAGES.MODEL_DISCOVERY:
+      return "Memeriksa daftar model AI...";
     case BATCH_STAGES.CONTEXT_BUILDING:
       return "Menyiapkan data siswa...";
     case BATCH_STAGES.QUEUE_WAITING:
       return "Menunggu giliran antrean AI...";
     case BATCH_STAGES.QUEUE_PACING_WAITING:
       return "Menunggu antrean AI sebelum permintaan berikutnya...";
+    case BATCH_STAGES.RATE_LIMIT_COOLDOWN_WAITING:
+      return "Menunggu masa jeda batas permintaan AI...";
     case BATCH_STAGES.API_WAITING:
       return "Menunggu respons AI...";
     case BATCH_STAGES.API_RETRY_WAITING:
@@ -111,16 +117,37 @@ export function getFriendlyErrorMessage(errorCode, originalError, httpStatus, go
   const retryAfterSec = extra?.retryAfterSeconds != null && Number.isFinite(Number(extra.retryAfterSeconds))
     ? Number(extra.retryAfterSeconds)
     : null;
+  const rateLimitCategory = extra?.rateLimitCategory || "";
 
   if (httpStatus === 401 || httpStatus === 403 || errorCode === "AUTH_ERROR") {
     return safeGoogleMsg
       ? `Izin akses AI tidak valid (Periksa API Key). Detail Google: ${safeGoogleMsg}`
       : "Izin akses AI tidak valid (Periksa API Key).";
   }
+  if (errorCode === "NO_COMPATIBLE_MODEL") {
+    return originalError && typeof originalError === "string" && originalError.trim()
+      ? originalError.trim()
+      : "Tidak ada model AI yang kompatibel untuk format dan kapasitas permintaan ini. Periksa daftar model di Pengaturan → AI.";
+  }
+  if (errorCode === "MODEL_DISCOVERY_FAILED") {
+    return safeGoogleMsg
+      ? `Gagal memeriksa daftar model AI dari Google Gemini. Detail Google: ${safeGoogleMsg}`
+      : (originalError && typeof originalError === "string" ? originalError : "Gagal memeriksa daftar model AI dari Google Gemini.");
+  }
   if (httpStatus === 404 || errorCode === "MODEL_NOT_FOUND") {
     return safeGoogleMsg
       ? `Model AI tidak tersedia untuk project/kunci ini. Detail Google: ${safeGoogleMsg}`
       : "Model AI tidak tersedia untuk project/kunci ini.";
+  }
+  if (rateLimitCategory === "quota_billing") {
+    return safeGoogleMsg
+      ? `Kuota atau billing API key Gemini tidak mencukupi. Periksa paket dan penagihan proyek Anda. Detail Google: ${safeGoogleMsg}`
+      : "Kuota atau billing API key Gemini tidak mencukupi. Periksa paket dan penagihan proyek Anda.";
+  }
+  if (rateLimitCategory === "quota_daily_exhausted") {
+    return safeGoogleMsg
+      ? `Kuota harian API key Gemini habis. Coba lagi setelah kuota harian direset atau gunakan API key lain. Detail Google: ${safeGoogleMsg}`
+      : "Kuota harian API key Gemini habis. Coba lagi setelah kuota harian direset atau gunakan API key lain.";
   }
   if (errorCode === "QUOTA_EXHAUSTED" || extra?.isQuotaExhausted) {
     return safeGoogleMsg
@@ -131,9 +158,14 @@ export function getFriendlyErrorMessage(errorCode, originalError, httpStatus, go
     const waitHint = retryAfterSec != null && retryAfterSec > 0
       ? ` Tunggu sekitar ${retryAfterSec} detik sebelum melanjutkan.`
       : " Tunggu sebentar sebelum melanjutkan.";
+    if (rateLimitCategory === "quota_unidentified") {
+      return safeGoogleMsg
+        ? `Batas permintaan atau kuota AI tercapai (kategori kuota belum teridentifikasi).${waitHint} Detail Google: ${safeGoogleMsg}`
+        : `Batas permintaan atau kuota AI tercapai (kategori kuota belum teridentifikasi).${waitHint}`;
+    }
     return safeGoogleMsg
-      ? `Terlalu banyak permintaan (Rate limit).${waitHint} Detail Google: ${safeGoogleMsg}`
-      : `Terlalu banyak permintaan (Rate limit).${waitHint}`;
+      ? `Terlalu banyak permintaan dalam waktu singkat (Rate limit per menit).${waitHint} Detail Google: ${safeGoogleMsg}`
+      : `Terlalu banyak permintaan dalam waktu singkat (Rate limit per menit).${waitHint}`;
   }
   if (
     httpStatus === 400 ||
@@ -319,12 +351,16 @@ export function createGeminiHttpError({
     ? responseHeaders.get("retry-after")
     : (responseHeaders?.["retry-after"] ?? responseHeaders?.["Retry-After"] ?? null);
   const retryAfterSeconds = httpStatus === 429 ? parseRetryAfterSeconds(rawRetryAfter) : null;
-  const quotaExhausted = httpStatus === 429 && isQuotaExhaustedError({
+  const rateLimitInfo = classifyRateLimit({
     httpStatus,
+    googleStatus,
     googleReason,
     googleMessage,
-    responseText
+    responseText,
+    retryAfterSeconds
   });
+  const rateLimitCategory = rateLimitInfo.category;
+  const quotaExhausted = rateLimitInfo.isQuotaExhausted;
   const modelCompatibilityError = isModelCompatibilityHttpError({
     httpStatus,
     googleStatus,
@@ -368,9 +404,17 @@ export function createGeminiHttpError({
   } else if (code === "MODEL_NOT_FOUND") {
     const detail = googleMessage || googleStatus || "NOT_FOUND";
     message = `Model Gemini tidak tersedia untuk API key/project ini. API error (404): ${detail}`;
-  } else if (code === "QUOTA_EXHAUSTED") {
-    const detail = googleMessage || googleStatus || "QUOTA_EXHAUSTED";
-    message = `Kuota API key Gemini habis (HTTP 429): ${detail}`;
+  } else if (httpStatus === 429) {
+    const detail = googleMessage || googleStatus || rateLimitCategory;
+    if (rateLimitCategory === "quota_billing") {
+      message = `Kuota atau billing API key Gemini tidak mencukupi (HTTP 429): ${detail}`;
+    } else if (rateLimitCategory === "quota_daily_exhausted") {
+      message = `Kuota harian API key Gemini habis (HTTP 429): ${detail}`;
+    } else if (rateLimitCategory === "quota_unidentified") {
+      message = `Batas kuota atau laju API key Gemini tercapai (HTTP 429, kategori belum teridentifikasi): ${detail}`;
+    } else {
+      message = `Batas permintaan per menit tercapai (HTTP 429): ${detail}`;
+    }
   } else if (httpStatus === 400) {
     const metaParts = [
       googleReason ? `reason: ${googleReason}` : "",
@@ -397,6 +441,8 @@ export function createGeminiHttpError({
   error.code = code;
   error.isApiKeyError = isApiKeyError;
   error.isQuotaExhausted = quotaExhausted;
+  error.isTemporaryRateLimit = rateLimitInfo.isTemporaryRateLimit;
+  error.rateLimitCategory = rateLimitCategory;
   error.isModelCompatibilityError = modelCompatibilityError;
   error.retryAfterSeconds = retryAfterSeconds;
   error.googleStatus = googleStatus;
@@ -914,7 +960,12 @@ export function buildAiDiagnosticSnapshot({
   actualModel = null,
   modelSelectionMode = null,
   modelSwitchReason = null,
-  batchRecoveryStatus = null
+  batchRecoveryStatus = null,
+  compatibilityLevel = null,
+  discoveryStatus = null,
+  rateLimitCategory = null,
+  cooldownWaitMs = null,
+  cooldownUntilMs = null
 } = {}) {
   const resolvedStage = failureStage || stage || BATCH_STAGES.ERROR;
   const resolvedElapsed = elapsedMs ?? error?.elapsedMs ?? (requestStartedAt
@@ -944,6 +995,11 @@ export function buildAiDiagnosticSnapshot({
     modelSelectionMode: modelSelectionMode || error?.modelSelectionMode || null,
     modelSwitchReason: modelSwitchReason || error?.modelSwitchReason || null,
     batchRecoveryStatus: batchRecoveryStatus || error?.batchRecoveryStatus || null,
+    compatibilityLevel: compatibilityLevel || error?.compatibilityLevel || null,
+    discoveryStatus: discoveryStatus || error?.discoveryStatus || null,
+    rateLimitCategory: rateLimitCategory || error?.rateLimitCategory || null,
+    cooldownWaitMs: cooldownWaitMs ?? error?.cooldownWaitMs ?? null,
+    cooldownUntilMs: cooldownUntilMs ?? error?.cooldownUntilMs ?? null,
     retryAfterSeconds: error?.retryAfterSeconds ?? null,
     isQuotaExhausted: Boolean(error?.isQuotaExhausted),
     isModelCompatibilityError: Boolean(error?.isModelCompatibilityError),
@@ -1018,13 +1074,21 @@ export function formatAiDiagnosticText(diag) {
   const errorCode = diag.errorCode || "-";
   const rawError = diag.errorMessage || "-";
   const retryAfterSeconds = diag.retryAfterSeconds ?? diag.lastFailure?.retryAfterSeconds ?? null;
+  const rateLimitCategory = diag.rateLimitCategory || diag.lastFailure?.rateLimitCategory || null;
+  const compatibilityLevel = diag.compatibilityLevel || diag.lastFailure?.compatibilityLevel || "-";
+  const discoveryStatus = diag.discoveryStatus || diag.lastFailure?.discoveryStatus || "-";
+  const cooldownWaitMs = diag.cooldownWaitMs ?? diag.lastFailure?.cooldownWaitMs ?? null;
   const friendlyError = getFriendlyErrorMessage(
     diag.errorCode,
     diag.errorMessage,
     diag.httpStatus,
     diag.googleStatus,
     rawGoogleMsg,
-    { retryAfterSeconds, isQuotaExhausted: diag.isQuotaExhausted || diag.lastFailure?.isQuotaExhausted }
+    {
+      retryAfterSeconds,
+      isQuotaExhausted: diag.isQuotaExhausted || diag.lastFailure?.isQuotaExhausted,
+      rateLimitCategory
+    }
   );
   const sanitizedError = sanitizeDiagnosticErrorMessage(rawError);
 
@@ -1060,7 +1124,9 @@ export function formatAiDiagnosticText(diag) {
     ? "QUEUED"
     : diag.stage === BATCH_STAGES.QUEUE_PACING_WAITING
       ? "PACING_WAIT"
-      : (diag.lastFailure?.queueStatus || "-"));
+      : diag.stage === BATCH_STAGES.RATE_LIMIT_COOLDOWN_WAITING
+        ? "COOLDOWN_WAIT"
+        : (diag.lastFailure?.queueStatus || "-"));
   const pacingDurationText = diag.pacingMs != null
     ? `${diag.pacingMs}ms`
     : (diag.lastFailure?.pacingMs != null ? `${diag.lastFailure.pacingMs}ms` : "-");
@@ -1076,7 +1142,10 @@ export function formatAiDiagnosticText(diag) {
     `Progres: ${progress}`,
     `Status Antrean: ${queueStatusText}`,
     `Durasi Pacing Antrean: ${pacingDurationText}`,
+    ...(cooldownWaitMs != null ? [`Durasi Cooldown Rate Limit: ${Math.ceil(cooldownWaitMs / 1000)} detik (${cooldownWaitMs}ms)`] : []),
     `Mode Pemilihan Model: ${modelSelectionMode}`,
+    `Status Discovery Model: ${discoveryStatus}`,
+    `Tingkat Kompatibilitas Model: ${compatibilityLevel}`,
     `Model Diminta: ${requestedModel}`,
     `Model Aktual: ${apiModel}`,
     `Model API: ${apiModel}`,
@@ -1091,6 +1160,7 @@ export function formatAiDiagnosticText(diag) {
     `Waktu Mulai Request: ${diag.requestStartedAt ? new Date(diag.requestStartedAt).toLocaleTimeString() : "-"}`,
     `Data: ${diag.assessmentCount || 0} asesmen, ${diag.growthCount || 0} pertumbuhan, ${diag.observationCount || 0} observasi`,
     `HTTP Status: ${httpStatus}`,
+    ...(rateLimitCategory && rateLimitCategory !== "none" ? [`Kategori Rate Limit: ${rateLimitCategory}`] : []),
     ...(retryAfterSeconds != null ? [`Retry-After Header: ${retryAfterSeconds} detik`] : []),
     `Google Error Status: ${googleStatus}`,
     `Google Error Message: ${googleMessage}`,
@@ -1119,7 +1189,12 @@ export function formatAiDiagnosticText(diag) {
       lf.errorMessage,
       lf.httpStatus,
       lf.googleStatus,
-      lf.googleMessage
+      lf.googleMessage,
+      {
+        retryAfterSeconds: lf.retryAfterSeconds ?? null,
+        isQuotaExhausted: Boolean(lf.isQuotaExhausted),
+        rateLimitCategory: lf.rateLimitCategory || null
+      }
     );
     const sanitizedLfError = sanitizeDiagnosticErrorMessage(lf.errorMessage);
     const lfHistory = Array.isArray(lf.attemptHistory) ? lf.attemptHistory : [];
@@ -1138,9 +1213,12 @@ export function formatAiDiagnosticText(diag) {
       `Tahap Kegagalan: ${getDiagnosticStageLabel(lf.stage) || lf.stage || "-"}`,
       `Tahap Sebelumnya: ${lf.lastCompletedStage || "-"}`,
       `Model API: ${lf.apiModel || apiModel}`,
+      `Tingkat Kompatibilitas Model: ${lf.compatibilityLevel || compatibilityLevel}`,
       `Endpoint API: ${lf.apiEndpoint || apiEndpoint}`,
       `Ukuran Request: ${lfRequestBytes}`,
       `HTTP Status: ${lf.httpStatus != null ? String(lf.httpStatus) : "-"}`,
+      ...(lf.rateLimitCategory && lf.rateLimitCategory !== "none" ? [`Kategori Rate Limit: ${lf.rateLimitCategory}`] : []),
+      ...(lf.retryAfterSeconds != null ? [`Retry-After Header: ${lf.retryAfterSeconds} detik`] : []),
       `Google Error Status: ${lf.googleStatus || "-"}`,
       `Google Error Message: ${lfGoogleMessage}`,
       `Google Error Reason: ${lf.googleReason || "-"}`,

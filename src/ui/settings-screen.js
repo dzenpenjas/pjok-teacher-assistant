@@ -8,11 +8,14 @@ import {
 } from "../services/gemini-api-key-storage.js";
 import {
   DEFAULT_GEMINI_MODEL,
+  DEFAULT_DISCOVERY_TIMEOUT_MS,
   discoverGeminiModels,
   getCachedGeminiModelCatalog,
   getGeminiModelPreferences,
   setGeminiModelPreferences,
-  resolveGeminiModel
+  resolveGeminiModel,
+  evaluateModelCompatibility,
+  getApiKeyCooldown
 } from "../services/gemini-model-service.js";
 import {
   getPwaInstallState,
@@ -229,6 +232,13 @@ export function renderSettingsScreen(state, actions, options = {}) {
       prefs: modelPrefs
     });
     const catalogModels = Array.isArray(cachedCatalog?.models) ? cachedCatalog.models : [];
+    const activeCooldown = hasKey ? getApiKeyCooldown(storedKey) : { active: false };
+
+    const getCompatLabel = (level) => {
+      if (level === "verified") return "Terverifikasi";
+      if (level === "incompatible") return "Tidak Kompatibel";
+      return "Diperkirakan";
+    };
 
     const modelSection = createElement(
       "div",
@@ -236,10 +246,21 @@ export function renderSettingsScreen(state, actions, options = {}) {
     );
     modelSection.append(createElement("h3", "font-bold text-sm", "Model AI Gemini"));
 
+    if (activeCooldown.active && activeCooldown.remainingSeconds > 0) {
+      modelSection.append(
+        createElement(
+          "div",
+          "p-2.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 dark:bg-amber-950/40 dark:border-amber-800 dark:text-amber-200 text-xs font-medium",
+          `⏳ Masa jeda batas permintaan (Retry-After) sedang aktif untuk API key ini: sekitar ${activeCooldown.remainingSeconds} detik lagi.`
+        )
+      );
+    }
+
     const activeModelInfo = createElement(
       "div",
       `p-3 rounded-lg border text-xs space-y-1 ${
-        resolvedModel.mode === "manual" && resolvedModel.isAvailable === false
+        (resolvedModel.mode === "manual" && resolvedModel.isAvailable === false) ||
+        resolvedModel.availabilityStatus === "no_compatible_model"
           ? "bg-amber-50 border-amber-200 text-amber-900 dark:bg-amber-950/40 dark:border-amber-800 dark:text-amber-200"
           : "bg-slate-50 border-slate-200 text-slate-800 dark:bg-slate-800/60 dark:border-slate-700 dark:text-slate-200"
       }`
@@ -248,9 +269,18 @@ export function renderSettingsScreen(state, actions, options = {}) {
       createElement(
         "p",
         "font-semibold",
-        `Model Aktif: ${resolvedModel.modelId || DEFAULT_GEMINI_MODEL} (${resolvedModel.mode === "manual" ? "Manual" : "Otomatis"})`
+        `Model Aktif: ${resolvedModel.modelId || DEFAULT_GEMINI_MODEL} (${resolvedModel.mode === "manual" ? "Manual" : "Otomatis"}) • Kompatibilitas: ${getCompatLabel(resolvedModel.compatibilityLevel)}`
       )
     );
+    if (resolvedModel.modelInfo?.inputTokenLimit || resolvedModel.modelInfo?.outputTokenLimit) {
+      activeModelInfo.append(
+        createElement(
+          "p",
+          "text-subtle text-xs",
+          `Kapasitas token: Input ${resolvedModel.modelInfo.inputTokenLimit ?? "-"} • Output ${resolvedModel.modelInfo.outputTokenLimit ?? "-"}`
+        )
+      );
+    }
 
     if (cachedCatalog && catalogModels.length > 0) {
       const updatedLabel = cachedCatalog.fetchedAt
@@ -337,8 +367,10 @@ export function renderSettingsScreen(state, actions, options = {}) {
         const tierLabel = m.tier === "flash"
           ? "Flash Stabil"
           : (m.tier === "flash-lite" ? "Flash Lite" : (m.tier === "pro" ? "Pro" : "Teks"));
-        const compatLabel = m.isStable ? tierLabel : `${tierLabel} / Preview`;
-        selectOptionsMap.set(m.id, `${m.displayName || m.id} (${m.id} • ${compatLabel})`);
+        const stabilityLabel = m.isStable ? tierLabel : `${tierLabel} / Preview`;
+        const evalCompat = evaluateModelCompatibility(m, { apiKey: storedKey });
+        const compatLabel = getCompatLabel(evalCompat.level);
+        selectOptionsMap.set(m.id, `${m.displayName || m.id} (${m.id} • ${stabilityLabel} • ${compatLabel})`);
       });
     } else {
       selectOptionsMap.set(DEFAULT_GEMINI_MODEL, `${DEFAULT_GEMINI_MODEL} (Default awal)`);
@@ -388,7 +420,8 @@ export function renderSettingsScreen(state, actions, options = {}) {
       try {
         const result = await discoverGeminiModels({
           apiKey: storedKey,
-          forceRefresh: true
+          forceRefresh: true,
+          timeoutMs: DEFAULT_DISCOVERY_TIMEOUT_MS
         });
         const count = Array.isArray(result?.models) ? result.models.length : 0;
         showToast(

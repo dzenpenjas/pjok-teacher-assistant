@@ -20,10 +20,16 @@ import { getGeminiApiKey } from "../services/gemini-api-key-storage.js";
 import { sharedAiRequestQueue } from "../services/ai-request-queue.js";
 import {
   DEFAULT_GEMINI_MODEL,
+  DEFAULT_DISCOVERY_TIMEOUT_MS,
   buildGeminiEndpoint,
   resolveGeminiModel,
   discoverGeminiModels,
-  getAlternativeModelCandidates
+  ensureGeminiModelCatalog,
+  validateAlternativeModelCandidate,
+  getAlternativeModelCandidates,
+  getApiKeyCooldown,
+  estimateRequiredTokens,
+  hasPersistentCatalogStorage
 } from "../services/gemini-model-service.js";
 import {
   showToast,
@@ -50,6 +56,16 @@ import {
 } from "./final-report-page-builder.js";
 
 const activeBatchControllers = new Map();
+const activeCooldownTimers = new Map();
+
+function clearClassCooldownTimer(classId) {
+  if (!classId) return;
+  const timerId = activeCooldownTimers.get(classId);
+  if (timerId) {
+    clearInterval(timerId);
+    activeCooldownTimers.delete(classId);
+  }
+}
 
 function showReportPdfFailure(studentName, stage, cause) {
   const error = reportPdfFailure(studentName, stage, cause);
@@ -1470,6 +1486,7 @@ export function renderClassesScreen(state, actions) {
     batchPanel.append(batchActionRow);
 
     // Batch Status / Progress Indicator Box
+    clearClassCooldownTimer(classRoom.id);
     const hasDiagError = Boolean(
       classUi.batchState.diagnostic?.lastFailure ||
       classUi.batchState.diagnostic?.errorCode ||
@@ -1511,8 +1528,11 @@ export function renderClassesScreen(state, actions) {
         const activeModeLabel = diag?.modelSelectionMode === "manual"
           ? "Manual"
           : (diag?.modelSelectionMode === "auto" ? "Otomatis" : "");
+        const compatLabel = diag?.compatibilityLevel === "verified"
+          ? "Terverifikasi"
+          : (diag?.compatibilityLevel === "estimated" ? "Diperkirakan" : "");
         const modelInfoP = activeModelLabel
-          ? createElement("p", "text-subtle text-xs", `Model aktif: ${activeModelLabel}${activeModeLabel ? ` (${activeModeLabel})` : ""}`)
+          ? createElement("p", "text-subtle text-xs", `Model aktif: ${activeModelLabel}${activeModeLabel ? ` (${activeModeLabel}${compatLabel ? ` • ${compatLabel}` : ""})` : ""}`)
           : null;
 
         progressBox.append(progressP, currentStudentP);
@@ -1523,7 +1543,14 @@ export function renderClassesScreen(state, actions) {
         const timerEl = createElement("p", "text-xs font-medium mt-2");
         timerEl.id = "batch-student-timer";
 
-        if (diag?.stage === BATCH_STAGES.QUEUE_PACING_WAITING && diag.pacingStartedAt) {
+        if (diag?.stage === BATCH_STAGES.MODEL_DISCOVERY) {
+          timerEl.textContent = "Memeriksa daftar dan kompatibilitas model Gemini...";
+          timerEl.className = "text-xs font-medium mt-2 text-blue-700 dark:text-blue-300";
+        } else if (diag?.stage === BATCH_STAGES.RATE_LIMIT_COOLDOWN_WAITING && diag.cooldownUntilMs) {
+          const remainingSec = Math.max(0, Math.ceil((diag.cooldownUntilMs - Date.now()) / 1000));
+          timerEl.textContent = `Menunggu masa jeda batas permintaan AI (Retry-After) dalam ${remainingSec} detik.`;
+          timerEl.className = "text-xs font-medium mt-2 text-amber-700 dark:text-amber-300";
+        } else if (diag?.stage === BATCH_STAGES.QUEUE_PACING_WAITING && diag.pacingStartedAt) {
           const targetEndMs = new Date(diag.pacingStartedAt).getTime() + (diag.pacingWaitMs || 0);
           const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
           timerEl.textContent = `Menunggu antrean AI dalam ${remainingSec} detik.`;
@@ -1577,7 +1604,7 @@ export function renderClassesScreen(state, actions) {
           }
         }
         const diagFailure = classUi.batchState.diagnostic?.lastFailure || classUi.batchState.diagnostic;
-        if (hasDiagError && diagFailure && (diagFailure.googleMessage || diagFailure.googleReason || (diagFailure.googleFields && diagFailure.googleFields.length) || diagFailure.isQuotaExhausted || diagFailure.retryAfterSeconds != null)) {
+        if (hasDiagError && diagFailure && (diagFailure.googleMessage || diagFailure.googleReason || (diagFailure.googleFields && diagFailure.googleFields.length) || diagFailure.isQuotaExhausted || diagFailure.retryAfterSeconds != null || diagFailure.rateLimitCategory || diagFailure.errorCode === "NO_COMPATIBLE_MODEL")) {
           const googleInfo = getFriendlyErrorMessage(
             diagFailure.errorCode,
             diagFailure.errorMessage,
@@ -1586,14 +1613,37 @@ export function renderClassesScreen(state, actions) {
             diagFailure.googleMessage,
             {
               retryAfterSeconds: diagFailure.retryAfterSeconds ?? null,
-              isQuotaExhausted: Boolean(diagFailure.isQuotaExhausted)
+              isQuotaExhausted: Boolean(diagFailure.isQuotaExhausted),
+              rateLimitCategory: diagFailure.rateLimitCategory || null
             }
           );
           progressBox.append(createElement("p", "text-xs text-amber-900 dark:text-amber-200 mt-1", googleInfo));
         }
 
+        const currentKey = getGeminiApiKey();
+        const keyCooldown = currentKey ? getApiKeyCooldown(currentKey) : { active: false };
+        if (keyCooldown.active && keyCooldown.remainingSeconds > 0) {
+          const cooldownCountdownP = createElement(
+            "p",
+            "text-xs font-semibold text-amber-800 dark:text-amber-200 mt-1",
+            `⏳ Masa jeda Retry-After aktif: tunggu ${keyCooldown.remainingSeconds} detik lagi sebelum melanjutkan.`
+          );
+          progressBox.append(cooldownCountdownP);
+          const intervalId = setInterval(() => {
+            const latest = getApiKeyCooldown(currentKey);
+            if (!latest.active || latest.remainingSeconds <= 0) {
+              clearClassCooldownTimer(classRoom.id);
+              cooldownCountdownP.textContent = "✓ Masa jeda Retry-After selesai. Anda dapat melanjutkan batch.";
+              cooldownCountdownP.className = "text-xs font-semibold text-emerald-700 dark:text-emerald-300 mt-1";
+            } else {
+              cooldownCountdownP.textContent = `⏳ Masa jeda Retry-After aktif: tunggu ${latest.remainingSeconds} detik lagi sebelum melanjutkan.`;
+            }
+          }, 1000);
+          activeCooldownTimers.set(classRoom.id, intervalId);
+        }
+
         const recovery = classUi.batchState.modelRecovery;
-        if (recovery && recovery.canOfferModelSwitch && !recovery.isQuotaExhausted) {
+        if (recovery && recovery.canOfferModelSwitch && !recovery.isQuotaExhausted && !recovery.isRateLimited) {
           const remainingStudents = students.filter((s) => {
             const st = classUi.batchState.studentStatuses?.[s.id];
             return st !== "Berhasil" && !(typeof st === "string" && st.startsWith("Dilewati"));
@@ -1616,7 +1666,8 @@ export function renderClassesScreen(state, actions) {
               candidates.forEach((cand) => {
                 const opt = document.createElement("option");
                 opt.value = cand.id;
-                opt.textContent = `${cand.displayName || cand.id} (${cand.id})`;
+                const candCompat = cand.compatibilityLevel === "verified" ? "Terverifikasi" : "Diperkirakan";
+                opt.textContent = `${cand.displayName || cand.id} (${cand.id} • ${candCompat})`;
                 opt.selected = cand.id === chosenAltId;
                 altSelect.append(opt);
               });
@@ -1630,16 +1681,48 @@ export function renderClassesScreen(state, actions) {
                 `✨ Gunakan Model Alternatif & Lanjutkan (${remainingStudents.length})`
               );
               applyAltBtn.type = "button";
-              applyAltBtn.addEventListener("click", () => {
+              applyAltBtn.addEventListener("click", async () => {
                 const chosenId = recovery.selectedModelId || candidates[0].id;
-                void runBatchReportGeneration(remainingStudents, {
-                  isModelRecoveryContinue: true,
-                  overrideModelId: chosenId,
-                  modelSwitchReason: `Pengguna menyetujui peralihan ke model alternatif ${chosenId} setelah kendala pada ${recovery.failedModelId || "model sebelumnya"}`
-                });
+                const key = getGeminiApiKey();
+                if (!key) {
+                  showToast("API key belum diatur.");
+                  return;
+                }
+                applyAltBtn.disabled = true;
+                applyAltBtn.textContent = "Memvalidasi model alternatif...";
+                try {
+                  const validation = await validateAlternativeModelCandidate({
+                    apiKey: key,
+                    modelId: chosenId,
+                    forceRefresh: false,
+                    excludeModelIds: recovery.triedModels || [],
+                    autoDiscover: actions?.aiDiscoveryOptions?.autoDiscover !== false,
+                    timeoutMs: actions?.aiDiscoveryOptions?.timeoutMs || DEFAULT_DISCOVERY_TIMEOUT_MS
+                  });
+                  if (!validation.valid) {
+                    recovery.candidates = validation.candidates || [];
+                    recovery.selectedModelId = recovery.candidates[0]?.id || "";
+                    recovery.discoveryMessage = validation.reason || `Model ${chosenId} tidak tersedia atau tidak kompatibel.`;
+                    showToast(recovery.discoveryMessage);
+                    render();
+                    return;
+                  }
+                  await runBatchReportGeneration(remainingStudents, {
+                    isModelRecoveryContinue: true,
+                    overrideModelId: chosenId,
+                    modelSwitchReason: `Pengguna menyetujui peralihan ke model alternatif ${chosenId} setelah kendala pada ${recovery.failedModelId || "model sebelumnya"}`
+                  });
+                } catch (valErr) {
+                  recovery.discoveryMessage = valErr?.message || "Gagal memvalidasi model alternatif.";
+                  showToast(recovery.discoveryMessage);
+                  render();
+                }
               });
               controlsRow.append(altSelect, applyAltBtn);
               recoveryBox.append(controlsRow);
+              if (recovery.discoveryMessage) {
+                recoveryBox.append(createElement("p", "text-xs text-amber-800 dark:text-amber-300", recovery.discoveryMessage));
+              }
             } else {
               const discoverRow = createElement("div", "flex flex-wrap items-center gap-2");
               const discoverBtn = createElement(
@@ -1659,7 +1742,11 @@ export function renderClassesScreen(state, actions) {
                 recovery.discoveryMessage = "";
                 render();
                 try {
-                  const catalog = await discoverGeminiModels({ apiKey: key, forceRefresh: true });
+                  const catalog = await discoverGeminiModels({
+                    apiKey: key,
+                    forceRefresh: true,
+                    timeoutMs: actions?.aiDiscoveryOptions?.timeoutMs || DEFAULT_DISCOVERY_TIMEOUT_MS
+                  });
                   const found = getAlternativeModelCandidates({
                     apiKey: key,
                     excludeModelIds: recovery.triedModels || [],
@@ -1820,17 +1907,6 @@ export function renderClassesScreen(state, actions) {
         }
         classUi.batchState.modelRecovery = null;
       } else {
-        const resolvedBatchModel = resolveGeminiModel({ apiKey, feature: "report" });
-        if (resolvedBatchModel.mode === "manual" && resolvedBatchModel.isAvailable === false) {
-          void showInfoModal({
-            title: "Model AI Manual Tidak Tersedia",
-            message: resolvedBatchModel.availabilityWarning || `Model pilihan manual (${resolvedBatchModel.modelId}) tidak tersedia pada API key ini. Perbarui di Pengaturan → AI.`,
-            buttonText: "Mengerti",
-            tone: "warning"
-          });
-          return;
-        }
-
         frozenScoringConfig = { enabled: false };
         if (classUi.batchScoringConfig && classUi.batchScoringConfig.enabled) {
           const minStr = String(classUi.batchScoringConfig.minScore ?? "").trim();
@@ -1868,10 +1944,11 @@ export function renderClassesScreen(state, actions) {
         classUi.batchState.frozenScoringConfig = frozenScoringConfig;
         classUi.batchState.frozenReportDetails = { ...classUi.batchReportDetails };
         classUi.batchState.batchStudentIds = students.map((s) => s.id);
-        classUi.batchState.frozenModelId = resolvedBatchModel.modelId || DEFAULT_GEMINI_MODEL;
-        classUi.batchState.frozenModelMode = resolvedBatchModel.mode || "auto";
+        classUi.batchState.frozenModelId = null;
+        classUi.batchState.frozenModelMode = "auto";
+        classUi.batchState.frozenCompatibilityLevel = "estimated";
         classUi.batchState.modelSwitchReason = null;
-        classUi.batchState.triedModels = [classUi.batchState.frozenModelId];
+        classUi.batchState.triedModels = [];
         classUi.batchState.modelRecovery = null;
       }
 
@@ -1970,10 +2047,13 @@ export function renderClassesScreen(state, actions) {
       }
       activeBatchControllers.set(classRoom.id, batchAbortController);
 
-      const activeModelId = classUi.batchState.frozenModelId || DEFAULT_GEMINI_MODEL;
-      const activeModelMode = classUi.batchState.frozenModelMode || "auto";
-      const activeEp = buildGeminiEndpoint(activeModelId);
+      let activeModelId = classUi.batchState.frozenModelId || DEFAULT_GEMINI_MODEL;
+      let activeModelMode = classUi.batchState.frozenModelMode || "auto";
+      let activeCompatLevel = classUi.batchState.frozenCompatibilityLevel || "estimated";
+      let activeEp = buildGeminiEndpoint(activeModelId);
       const activeSwitchReason = classUi.batchState.modelSwitchReason || null;
+      const estimatedTokenNeeds = estimateRequiredTokens({ feature: "report" });
+      let batchDiscoveryStatus = "SKIPPED";
 
       classUi.batchState.isBatchGenerating = true;
       classUi.batchState.currentStudentIndex = 0;
@@ -2014,6 +2094,11 @@ export function renderClassesScreen(state, actions) {
         retryReasonText: null,
         retryAfterSeconds: null,
         isQuotaExhausted: false,
+        rateLimitCategory: null,
+        cooldownUntilMs: null,
+        cooldownWaitMs: null,
+        compatibilityLevel: activeCompatLevel,
+        discoveryStatus: batchDiscoveryStatus,
         isModelCompatibilityError: false,
         httpStatus: null,
         googleStatus: null,
@@ -2050,6 +2135,19 @@ export function renderClassesScreen(state, actions) {
         const diag = classUi.batchState.diagnostic;
         if (!diag) {
           timerEl.textContent = "";
+          return;
+        }
+
+        if (diag.stage === BATCH_STAGES.MODEL_DISCOVERY) {
+          timerEl.textContent = "Memeriksa daftar dan kompatibilitas model Gemini...";
+          timerEl.className = "text-xs font-medium mt-2 text-blue-700 dark:text-blue-300";
+          return;
+        }
+
+        if (diag.stage === BATCH_STAGES.RATE_LIMIT_COOLDOWN_WAITING && diag.cooldownUntilMs) {
+          const remainingSec = Math.max(0, Math.ceil((diag.cooldownUntilMs - Date.now()) / 1000));
+          timerEl.textContent = `Menunggu masa jeda batas permintaan AI (Retry-After) dalam ${remainingSec} detik.`;
+          timerEl.className = "text-xs font-medium mt-2 text-amber-700 dark:text-amber-300";
           return;
         }
 
@@ -2123,11 +2221,12 @@ export function renderClassesScreen(state, actions) {
         }
         Object.assign(diag, updates);
         
-        // Reset timer if starting API waiting, retry wait, or pacing countdown
+        // Reset timer if starting API waiting, retry wait, pacing, or cooldown countdown
         if (
           newStage === BATCH_STAGES.API_WAITING ||
           newStage === BATCH_STAGES.API_RETRY_WAITING ||
-          newStage === BATCH_STAGES.QUEUE_PACING_WAITING
+          newStage === BATCH_STAGES.QUEUE_PACING_WAITING ||
+          newStage === BATCH_STAGES.RATE_LIMIT_COOLDOWN_WAITING
         ) {
           clearBatchTimer();
           updateAiWaitingIndicator();
@@ -2144,6 +2243,126 @@ export function renderClassesScreen(state, actions) {
         render();
         if (actions?.requestAppRender) {
           actions.requestAppRender();
+        }
+
+        if (!isContinuing) {
+          let batchCatalog = null;
+          if (actions?.aiDiscoveryOptions?.autoDiscover !== false && hasPersistentCatalogStorage()) {
+            updateDiag(BATCH_STAGES.MODEL_DISCOVERY, { discoveryStatus: "CHECKING" });
+            render();
+            if (actions?.requestAppRender) {
+              actions.requestAppRender();
+            }
+            try {
+              batchCatalog = await ensureGeminiModelCatalog({
+                apiKey,
+                signal: batchAbortController.signal,
+                timeoutMs: actions?.aiDiscoveryOptions?.timeoutMs || DEFAULT_DISCOVERY_TIMEOUT_MS,
+                autoDiscover: true
+              });
+              batchDiscoveryStatus = batchCatalog?.fromCache ? "CACHED" : "DISCOVERED";
+            } catch (discErr) {
+              if (discErr?.isCancelled || batchAbortController.signal.aborted) {
+                const cancelReason = "Batch dibatalkan oleh pengguna.";
+                updateDiag(BATCH_STAGES.BATCH_HALTED, {
+                  errorCode: "BATCH_CANCELLED",
+                  errorMessage: cancelReason,
+                  stopReason: "Batch dibatalkan saat memeriksa daftar model",
+                  discoveryStatus: "CANCELLED"
+                });
+                classUi.batchState.statusSummary = `${cancelReason} (0 berhasil, 0 gagal, 0 dilewati, ${targetStudents.length} belum diproses)`;
+                return;
+              }
+              batchDiscoveryStatus = discErr?.code === "AI_REQUEST_TIMEOUT" ? "TIMEOUT" : "FAILED";
+              const discCode = discErr?.isApiKeyError ? "AUTH_ERROR" : (discErr?.code || "MODEL_DISCOVERY_FAILED");
+              const discMsg = discErr?.message || "Gagal memeriksa daftar model AI.";
+              updateDiag(BATCH_STAGES.ERROR, {
+                errorCode: discCode,
+                errorMessage: discMsg,
+                httpStatus: discErr?.httpStatus ?? null,
+                googleStatus: discErr?.googleStatus ?? null,
+                failureStage: BATCH_STAGES.MODEL_DISCOVERY,
+                stopReason: discErr?.stopReason || discMsg,
+                discoveryStatus: batchDiscoveryStatus
+              });
+              classUi.batchState.statusSummary = `Batch dihentikan: ${getFriendlyErrorMessage(discCode, discMsg, discErr?.httpStatus, discErr?.googleStatus, discMsg)}`;
+              void showInfoModal({
+                title: discErr?.isApiKeyError ? "API Key AI Tidak Valid" : "Gagal Memeriksa Daftar Model AI",
+                message: getFriendlyErrorMessage(discCode, discMsg, discErr?.httpStatus, discErr?.googleStatus, discMsg),
+                buttonText: "Mengerti",
+                tone: discErr?.isApiKeyError ? "danger" : "warning"
+              });
+              return;
+            }
+          }
+
+          const resolvedBatchModel = resolveGeminiModel({
+            apiKey,
+            feature: "report",
+            catalog: batchCatalog,
+            requiresJsonSchema: false,
+            requiredInputTokens: estimatedTokenNeeds.requiredInputTokens,
+            requiredOutputTokens: estimatedTokenNeeds.requiredOutputTokens
+          });
+
+          if (resolvedBatchModel.mode === "manual" && resolvedBatchModel.isAvailable === false) {
+            const manualMsg = resolvedBatchModel.availabilityWarning || `Model pilihan manual (${resolvedBatchModel.modelId}) tidak tersedia pada API key ini. Perbarui di Pengaturan → AI.`;
+            const manualCode = resolvedBatchModel.availabilityStatus === "incompatible" ? "NO_COMPATIBLE_MODEL" : "MODEL_NOT_FOUND";
+            updateDiag(BATCH_STAGES.ERROR, {
+              errorCode: manualCode,
+              errorMessage: manualMsg,
+              compatibilityLevel: "incompatible",
+              discoveryStatus: batchDiscoveryStatus,
+              stopReason: manualMsg
+            });
+            classUi.batchState.statusSummary = `Batch dihentikan: ${manualMsg}`;
+            void showInfoModal({
+              title: manualCode === "NO_COMPATIBLE_MODEL" ? "Model AI Manual Tidak Kompatibel" : "Model AI Manual Tidak Tersedia",
+              message: manualMsg,
+              buttonText: "Mengerti",
+              tone: "warning"
+            });
+            return;
+          }
+
+          if (resolvedBatchModel.availabilityStatus === "no_compatible_model") {
+            const compatMsg = resolvedBatchModel.availabilityWarning || "Tidak ada model Gemini yang kompatibel dengan format dan kapasitas permintaan ini.";
+            updateDiag(BATCH_STAGES.ERROR, {
+              errorCode: "NO_COMPATIBLE_MODEL",
+              errorMessage: compatMsg,
+              compatibilityLevel: "incompatible",
+              discoveryStatus: batchDiscoveryStatus,
+              stopReason: compatMsg
+            });
+            classUi.batchState.statusSummary = `Batch dihentikan: ${compatMsg}`;
+            void showInfoModal({
+              title: "Tidak Ada Model AI Kompatibel",
+              message: compatMsg,
+              buttonText: "Mengerti",
+              tone: "warning"
+            });
+            return;
+          }
+
+          activeModelId = resolvedBatchModel.modelId || DEFAULT_GEMINI_MODEL;
+          activeModelMode = resolvedBatchModel.mode || "auto";
+          activeCompatLevel = resolvedBatchModel.compatibilityLevel || "estimated";
+          activeEp = buildGeminiEndpoint(activeModelId);
+
+          classUi.batchState.frozenModelId = activeModelId;
+          classUi.batchState.frozenModelMode = activeModelMode;
+          classUi.batchState.frozenCompatibilityLevel = activeCompatLevel;
+          classUi.batchState.triedModels = [activeModelId];
+
+          updateDiag(BATCH_STAGES.BATCH_STARTED, {
+            requestedModel: activeEp.apiModel,
+            actualModel: activeEp.apiModel,
+            apiModel: activeEp.apiModel,
+            apiEndpoint: activeEp.apiEndpoint,
+            modelSelectionMode: activeModelMode,
+            compatibilityLevel: activeCompatLevel,
+            discoveryStatus: batchDiscoveryStatus
+          });
         }
 
         for (let i = 0; i < targetStudents.length; i++) {
@@ -2329,10 +2548,23 @@ export function renderClassesScreen(state, actions) {
               modelId: activeEp.apiModel,
               modelMode: activeModelMode,
               allowAutoModelFallback: false,
+              discoveryOptions: { autoDiscover: false },
               onDiagnosticStage: (stageName, meta = {}) => {
                 const stageModel = meta?.actualModel || meta?.apiModel || activeEp.apiModel;
                 const stageEndpoint = meta?.apiEndpoint || activeEp.apiEndpoint;
-                if (stageName === "QUEUE_WAITING") {
+                if (stageName === "RATE_LIMIT_COOLDOWN_WAITING") {
+                  updateDiag(BATCH_STAGES.RATE_LIMIT_COOLDOWN_WAITING, {
+                    queueStatus: "COOLDOWN_WAIT",
+                    cooldownWaitMs: meta?.cooldownWaitMs ?? null,
+                    cooldownUntilMs: meta?.cooldownUntilMs ?? null,
+                    retryAfterSeconds: meta?.retryAfterSeconds ?? null,
+                    rateLimitCategory: meta?.rateLimitCategory ?? null,
+                    requestedModel: meta?.requestedModel || activeEp.apiModel,
+                    actualModel: stageModel,
+                    apiModel: stageModel,
+                    apiEndpoint: stageEndpoint
+                  });
+                } else if (stageName === "QUEUE_WAITING") {
                   updateDiag(BATCH_STAGES.QUEUE_WAITING, {
                     queueStatus: meta?.queueStatus || "QUEUED",
                     queuePosition: meta?.queuePosition ?? null,
@@ -2602,15 +2834,18 @@ export function renderClassesScreen(state, actions) {
               (err?.code === "INVALID_ARGUMENT" || googleStatus === "INVALID_ARGUMENT" || /INVALID_ARGUMENT/i.test(err?.message || ""));
 
             const isQuotaExhausted = Boolean(err?.isQuotaExhausted || err?.code === "QUOTA_EXHAUSTED");
+            const rateLimitCategory = err?.rateLimitCategory || (isQuotaExhausted ? "quota_billing" : (httpStatus === 429 ? "rate_limit_per_minute" : null));
             const retryAfterSeconds = err?.retryAfterSeconds ?? null;
             const isModelCompatErr = Boolean(err?.isModelCompatibilityError);
+            const compatibilityLevel = err?.compatibilityLevel || activeCompatLevel || null;
+            const discoveryStatus = err?.discoveryStatus || batchDiscoveryStatus || null;
 
             let errorCode;
             if (isKeyError) {
               errorCode = "AUTH_ERROR";
             } else if (isTimeout) {
               errorCode = "AI_REQUEST_TIMEOUT";
-            } else if (err?.code === "INVALID_AI_RESPONSE" || err?.code === "NETWORK_ERROR") {
+            } else if (err?.code === "NO_COMPATIBLE_MODEL" || err?.code === "INVALID_AI_RESPONSE" || err?.code === "NETWORK_ERROR") {
               errorCode = err.code;
             } else if (isQuotaExhausted) {
               errorCode = "QUOTA_EXHAUSTED";
@@ -2643,6 +2878,7 @@ export function renderClassesScreen(state, actions) {
 
             if (httpStatus === 404 || isModelCompatErr) {
               hasModelCompatFailureInRun = true;
+              classUi.batchState.frozenCompatibilityLevel = "incompatible";
             }
 
             if (is400InvalidArgument) {
@@ -2671,6 +2907,9 @@ export function renderClassesScreen(state, actions) {
               stopReason,
               retryAfterSeconds,
               isQuotaExhausted,
+              rateLimitCategory,
+              compatibilityLevel: isModelCompatErr ? "incompatible" : compatibilityLevel,
+              discoveryStatus,
               isModelCompatibilityError: isModelCompatErr,
               requestedModel: err?.requestedModel || activeEp.apiModel,
               actualModel: failedModel,
@@ -2704,6 +2943,9 @@ export function renderClassesScreen(state, actions) {
               stopReason,
               retryAfterSeconds,
               isQuotaExhausted,
+              rateLimitCategory,
+              compatibilityLevel: isModelCompatErr ? "incompatible" : compatibilityLevel,
+              discoveryStatus,
               isModelCompatibilityError: isModelCompatErr,
               requestedModel: err?.requestedModel || activeEp.apiModel,
               actualModel: failedModel,
@@ -2718,7 +2960,7 @@ export function renderClassesScreen(state, actions) {
               elapsedMs: resolvedElapsedMs
             };
 
-            classUi.batchState.studentStatuses[student.id] = `Gagal — ${getFriendlyErrorMessage(errorCode, errorMessage, httpStatus, googleStatus, googleMessage, { retryAfterSeconds, isQuotaExhausted })}`;
+            classUi.batchState.studentStatuses[student.id] = `Gagal — ${getFriendlyErrorMessage(errorCode, errorMessage, httpStatus, googleStatus, googleMessage, { retryAfterSeconds, isQuotaExhausted, rateLimitCategory })}`;
             syncBatchStateCounts();
 
             if (isKeyError) {
@@ -2753,15 +2995,24 @@ export function renderClassesScreen(state, actions) {
               const waitHint = retryAfterSeconds != null && retryAfterSeconds > 0
                 ? ` Tunggu sekitar ${retryAfterSeconds} detik sebelum melanjutkan.`
                 : " Tunggu sebentar sebelum melanjutkan.";
-              const haltReason = isQuotaExhausted
-                ? "Batch dihentikan: kuota API key Gemini habis (HTTP 429). Periksa kuota atau billing API key Anda."
-                : httpStatus === 429
-                  ? `Batch dihentikan: batas permintaan sementara tercapai (HTTP 429).${waitHint}`
-                  : isTransientRetryExhausted
-                    ? `Batch dijeda: layanan AI tetap tidak tersedia setelah ${retryCount || 3} percobaan ulang (HTTP ${httpStatus}). Lanjutkan saat layanan kembali normal.`
-                    : consecutiveServerErrorCount >= 3
-                      ? "Batch dihentikan: layanan AI gagal merespons tiga permintaan berturut-turut. Coba lanjutkan nanti."
-                      : `Batch dihentikan: permintaan AI ditolak berulang (${consecutiveHttp400Count} kegagalan HTTP 400 berturut-turut).`;
+              let haltReason;
+              if (httpStatus === 429) {
+                if (rateLimitCategory === "quota_billing") {
+                  haltReason = "Batch dihentikan: kuota atau billing API key Gemini tidak mencukupi (HTTP 429). Periksa paket dan penagihan proyek Anda.";
+                } else if (rateLimitCategory === "quota_daily_exhausted") {
+                  haltReason = "Batch dihentikan: kuota harian API key Gemini habis (HTTP 429). Coba lagi setelah kuota harian direset atau gunakan API key lain.";
+                } else if (rateLimitCategory === "quota_unidentified") {
+                  haltReason = `Batch dihentikan sementara: batas permintaan atau kuota AI tercapai (HTTP 429, kategori kuota belum teridentifikasi).${waitHint}`;
+                } else {
+                  haltReason = `Batch dihentikan sementara: batas permintaan per menit tercapai (HTTP 429).${waitHint}`;
+                }
+              } else if (isTransientRetryExhausted) {
+                haltReason = `Batch dijeda: layanan AI tetap tidak tersedia setelah ${retryCount || 3} percobaan ulang (HTTP ${httpStatus}). Lanjutkan saat layanan kembali normal.`;
+              } else if (consecutiveServerErrorCount >= 3) {
+                haltReason = "Batch dihentikan: layanan AI gagal merespons tiga permintaan berturut-turut. Coba lanjutkan nanti.";
+              } else {
+                haltReason = `Batch dihentikan: permintaan AI ditolak berulang (${consecutiveHttp400Count} kegagalan HTTP 400 berturut-turut).`;
+              }
               const remainingStudents = targetStudents.slice(i + 1);
               for (const rem of remainingStudents) {
                 if (!classUi.batchState.studentStatuses[rem.id] || classUi.batchState.studentStatuses[rem.id] === "Belum diproses") {
@@ -2771,27 +3022,45 @@ export function renderClassesScreen(state, actions) {
               syncBatchStateCounts();
 
               let batchRecoveryStatus = null;
-              if (isQuotaExhausted) {
-                batchRecoveryStatus = "HALTED_QUOTA_EXHAUSTED";
+              if (httpStatus === 429 || isQuotaExhausted) {
+                batchRecoveryStatus = isQuotaExhausted ? "HALTED_QUOTA_EXHAUSTED" : "HALTED_RATE_LIMIT";
                 classUi.batchState.modelRecovery = {
                   canOfferModelSwitch: false,
-                  isQuotaExhausted: true,
+                  isQuotaExhausted: Boolean(isQuotaExhausted),
+                  isRateLimited: true,
+                  rateLimitCategory,
                   reasonText: haltReason
                 };
-              } else if (httpStatus === 429) {
-                batchRecoveryStatus = "HALTED_RATE_LIMIT";
               } else if (isTransientRetryExhausted || (consecutiveHttp400Count >= 3 && hasModelCompatFailureInRun)) {
                 batchRecoveryStatus = "AWAITING_MODEL_RECOVERY_CONSENT";
                 const tried = classUi.batchState.triedModels || [failedModel];
+                let refreshedCatalog = null;
+                if ((httpStatus === 404 || errorCode === "MODEL_NOT_FOUND") && actions?.aiDiscoveryOptions?.autoDiscover !== false && hasPersistentCatalogStorage()) {
+                  try {
+                    refreshedCatalog = await ensureGeminiModelCatalog({
+                      apiKey,
+                      forceRefresh: true,
+                      timeoutMs: actions?.aiDiscoveryOptions?.timeoutMs || DEFAULT_DISCOVERY_TIMEOUT_MS
+                    });
+                  } catch {
+                    refreshedCatalog = null;
+                  }
+                }
                 const candidates = getAlternativeModelCandidates({
                   apiKey,
-                  excludeModelIds: tried
+                  excludeModelIds: tried,
+                  catalog: refreshedCatalog,
+                  requiredInputTokens: estimatedTokenNeeds.requiredInputTokens,
+                  requiredOutputTokens: estimatedTokenNeeds.requiredOutputTokens
                 });
                 classUi.batchState.modelRecovery = {
                   canOfferModelSwitch: true,
                   isQuotaExhausted: false,
+                  isRateLimited: false,
                   failedModelId: failedModel,
-                  reasonText: `Model ${failedModel} gagal memproses (${httpStatus}). Anda dapat memilih model alternatif untuk melanjutkan siswa yang gagal dan belum diproses.`,
+                  reasonText: candidates.length > 0
+                    ? `Model ${failedModel} gagal memproses (${httpStatus}). Anda dapat memilih model alternatif untuk melanjutkan siswa yang gagal dan belum diproses.`
+                    : `Model ${failedModel} gagal memproses (${httpStatus}) dan belum ada model alternatif kompatibel yang siap digunakan. Perbarui daftar model atau coba lagi nanti.`,
                   triedModels: tried,
                   candidates,
                   selectedModelId: candidates[0]?.id || ""
@@ -2804,6 +3073,7 @@ export function renderClassesScreen(state, actions) {
                 errorMessage: haltReason,
                 stopReason: stopReason || haltReason,
                 batchRecoveryStatus,
+                rateLimitCategory,
                 consecutiveHttp400Count
               });
 
@@ -2816,15 +3086,33 @@ export function renderClassesScreen(state, actions) {
         if (!wasBatchHalted) {
           if (hasModelCompatFailureInRun && !classUi.batchState.modelRecovery) {
             const tried = classUi.batchState.triedModels || [activeEp.apiModel];
+            let refreshedCatalog = null;
+            if (actions?.aiDiscoveryOptions?.autoDiscover !== false && hasPersistentCatalogStorage()) {
+              try {
+                refreshedCatalog = await ensureGeminiModelCatalog({
+                  apiKey,
+                  forceRefresh: true,
+                  timeoutMs: actions?.aiDiscoveryOptions?.timeoutMs || DEFAULT_DISCOVERY_TIMEOUT_MS
+                });
+              } catch {
+                refreshedCatalog = null;
+              }
+            }
             const candidates = getAlternativeModelCandidates({
               apiKey,
-              excludeModelIds: tried
+              excludeModelIds: tried,
+              catalog: refreshedCatalog,
+              requiredInputTokens: estimatedTokenNeeds.requiredInputTokens,
+              requiredOutputTokens: estimatedTokenNeeds.requiredOutputTokens
             });
             classUi.batchState.modelRecovery = {
               canOfferModelSwitch: true,
               isQuotaExhausted: false,
+              isRateLimited: false,
               failedModelId: activeEp.apiModel,
-              reasonText: `Model ${activeEp.apiModel} tidak tersedia atau tidak kompatibel. Pilih model alternatif untuk mencoba ulang siswa yang gagal.`,
+              reasonText: candidates.length > 0
+                ? `Model ${activeEp.apiModel} tidak tersedia atau tidak kompatibel. Pilih model alternatif untuk mencoba ulang siswa yang gagal.`
+                : `Model ${activeEp.apiModel} tidak tersedia atau tidak kompatibel dan belum ada model alternatif yang kompatibel.`,
               triedModels: tried,
               candidates,
               selectedModelId: candidates[0]?.id || ""
@@ -4464,11 +4752,26 @@ export function renderClassesScreen(state, actions) {
           retryOptions: actions?.aiRetryOptions,
           queueScope: "single-report",
           queueOptions: actions?.aiQueueOptions,
+          discoveryOptions: actions?.aiDiscoveryOptions,
           onDiagnosticStage: (stageName, meta = {}) => {
             singleLastStage = singleFailureStage;
             singleFailureStage = stageName;
             singleMeta = { ...singleMeta, ...meta };
-            if (stageName === "QUEUE_WAITING") {
+            if (stageName === "MODEL_DISCOVERY") {
+              clearSingleRetryTimer();
+              aiHelperText.textContent = "⏳ Memeriksa daftar dan kompatibilitas model Gemini...";
+              aiHelperText.className = "text-blue-700 dark:text-blue-300 text-xs mt-2 font-medium";
+            } else if (stageName === "RATE_LIMIT_COOLDOWN_WAITING") {
+              clearSingleRetryTimer();
+              const targetEndMs = meta?.cooldownUntilMs || (Date.now() + (meta?.cooldownWaitMs || 0));
+              const updateCooldownHelper = () => {
+                const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
+                aiHelperText.textContent = `⏳ Masa jeda batas permintaan AI (Retry-After) aktif: menunggu ${remainingSec} detik...`;
+                aiHelperText.className = "text-amber-700 dark:text-amber-300 text-xs mt-2 font-medium";
+              };
+              updateCooldownHelper();
+              singleRetryTimer = setInterval(updateCooldownHelper, 1000);
+            } else if (stageName === "QUEUE_WAITING") {
               clearSingleRetryTimer();
               const posText = meta?.queuePosition && meta?.queueLength
                 ? ` (posisi ${meta.queuePosition} dari ${meta.queueLength})`
@@ -4614,7 +4917,8 @@ export function renderClassesScreen(state, actions) {
           singleAiDiag.googleMessage,
           {
             retryAfterSeconds: singleAiDiag.retryAfterSeconds ?? null,
-            isQuotaExhausted: Boolean(singleAiDiag.isQuotaExhausted)
+            isQuotaExhausted: Boolean(singleAiDiag.isQuotaExhausted),
+            rateLimitCategory: singleAiDiag.rateLimitCategory || null
           }
         );
         if (err?.isApiKeyError || err?.code === "AUTH_ERROR") {
@@ -6153,11 +6457,24 @@ export function renderClassesScreen(state, actions) {
               retryOptions: actions?.aiRetryOptions,
               queueScope: "rubric",
               queueOptions: actions?.aiQueueOptions,
+              discoveryOptions: actions?.aiDiscoveryOptions,
               onDiagnosticStage: (stageName, meta = {}) => {
                 rubricLastStage = rubricFailureStage;
                 rubricFailureStage = stageName;
                 rubricMeta = { ...rubricMeta, ...meta };
-                if (stageName === "QUEUE_WAITING") {
+                if (stageName === "MODEL_DISCOVERY") {
+                  clearRubricRetryTimer();
+                  aiStatus.textContent = "Memeriksa daftar dan kompatibilitas model Gemini...";
+                } else if (stageName === "RATE_LIMIT_COOLDOWN_WAITING") {
+                  clearRubricRetryTimer();
+                  const targetEndMs = meta?.cooldownUntilMs || (Date.now() + (meta?.cooldownWaitMs || 0));
+                  const updateRubricCooldown = () => {
+                    const remainingSec = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
+                    aiStatus.textContent = `Masa jeda batas permintaan AI (Retry-After) aktif: menunggu ${remainingSec} detik...`;
+                  };
+                  updateRubricCooldown();
+                  rubricRetryTimer = setInterval(updateRubricCooldown, 1000);
+                } else if (stageName === "QUEUE_WAITING") {
                   clearRubricRetryTimer();
                   const posText = meta?.queuePosition && meta?.queueLength
                     ? ` (posisi ${meta.queuePosition} dari ${meta.queueLength})`
@@ -6241,7 +6558,8 @@ export function renderClassesScreen(state, actions) {
               rubricAiDiag.googleMessage,
               {
                 retryAfterSeconds: rubricAiDiag.retryAfterSeconds ?? null,
-                isQuotaExhausted: Boolean(rubricAiDiag.isQuotaExhausted)
+                isQuotaExhausted: Boolean(rubricAiDiag.isQuotaExhausted),
+                rateLimitCategory: rubricAiDiag.rateLimitCategory || null
               }
             );
             aiStatus.textContent = `AI gagal: ${friendlyMsg}`;

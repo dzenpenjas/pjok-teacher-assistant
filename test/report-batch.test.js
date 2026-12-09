@@ -154,6 +154,7 @@ async function setup({ fetchResponse = () => provider(), asyncSave = false, onSa
     ...app.actions,
     aiRetryOptions: aiRetryOptions || { backoffMs: [5, 10, 15], maxJitterMs: 0 },
     aiQueueOptions: aiQueueOptions || { pacingMs: 0 },
+    aiDiscoveryOptions: { autoDiscover: false },
     saveStudentReport: asyncSave
       ? async (report) => {
           await new Promise((resolve) => setTimeout(resolve, 1));
@@ -680,7 +681,11 @@ test('single student draft is saved with growth through the personal Gemini key'
     return provider();
   };
 
-  const screen = renderClassesScreen(state, { ...app.actions, aiQueueOptions: { pacingMs: 0 } });
+  const screen = renderClassesScreen(state, {
+    ...app.actions,
+    aiQueueOptions: { pacingMs: 0 },
+    aiDiscoveryOptions: { autoDiscover: false }
+  });
   const button = findReportButton(screen, '✨ Buat Laporan AI');
   assert.ok(button);
   assert.equal(button.disabled, false);

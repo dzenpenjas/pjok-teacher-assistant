@@ -14,6 +14,13 @@ import {
   resolveGeminiModel,
   getAlternativeModelCandidates,
   getCachedGeminiModelCatalog,
+  ensureGeminiModelCatalog,
+  discoverGeminiModels,
+  estimateRequiredTokens,
+  recordGeminiModelCompatibility,
+  setApiKeyCooldown,
+  waitForApiKeyCooldown,
+  hasPersistentCatalogStorage,
   getGeminiModelPreferences,
   recordGeminiModelSuccess,
   normalizeGeminiModelId
@@ -219,28 +226,16 @@ export async function generateStudentReportWithAI({
   useQueue = true,
   modelId = null,
   modelMode = null,
-  allowAutoModelFallback = true
+  allowAutoModelFallback = true,
+  discoveryOptions = {}
 }) {
-  const prefs = getGeminiModelPreferences(apiKey || "");
-  const effectiveMode = modelMode || prefs.mode || "auto";
-  const resolved = modelId
-    ? {
-        modelId: normalizeGeminiModelId(modelId),
-        requestedModel: normalizeGeminiModelId(modelId),
-        mode: effectiveMode,
-        isAvailable: true,
-        supportsJsonMode: true
-      }
-    : resolveGeminiModel({ apiKey: apiKey || "", feature: "report", prefs });
-
-  const initialModelId = resolved.modelId || DEFAULT_GEMINI_MODEL;
-  const initialEp = buildGeminiEndpoint(initialModelId);
+  const defaultEp = buildGeminiEndpoint(modelId || DEFAULT_GEMINI_MODEL);
 
   if (!apiKey || !apiKey.trim()) {
     throw createGeminiMissingApiKeyError({
       feature: "Laporan AI",
-      apiModel: initialEp.apiModel,
-      apiEndpoint: initialEp.apiEndpoint
+      apiModel: defaultEp.apiModel,
+      apiEndpoint: defaultEp.apiEndpoint
     });
   }
 
@@ -248,24 +243,111 @@ export async function generateStudentReportWithAI({
     throw new Error("Invalid reportContext provided");
   }
 
+  const promptText = buildReportPrompt(reportContext);
+  const redactStrings = collectReportRedactStrings(reportContext);
+  const { requiredInputTokens, requiredOutputTokens } = estimateRequiredTokens({
+    promptChars: promptText.length,
+    feature: "report"
+  });
+
+  const prefs = getGeminiModelPreferences(apiKey || "");
+  const effectiveMode = modelMode || prefs.mode || "auto";
+
+  let catalog = hasPersistentCatalogStorage()
+    ? getCachedGeminiModelCatalog(apiKey, { allowExpired: false })
+    : null;
+  let discoveryStatus = catalog?.models?.length ? "CACHED" : "SKIPPED";
+
+  if (
+    !modelId &&
+    discoveryOptions?.autoDiscover !== false &&
+    hasPersistentCatalogStorage() &&
+    (!catalog || !Array.isArray(catalog.models) || catalog.models.length === 0)
+  ) {
+    if (typeof onDiagnosticStage === "function") {
+      onDiagnosticStage("MODEL_DISCOVERY", {
+        feature: "Laporan AI",
+        modelSelectionMode: effectiveMode
+      });
+    }
+    try {
+      const discovered = await ensureGeminiModelCatalog({
+        apiKey,
+        signal,
+        timeoutMs: discoveryOptions?.timeoutMs,
+        autoDiscover: discoveryOptions?.autoDiscover
+      });
+      if (discovered?.models) {
+        catalog = discovered;
+        discoveryStatus = discovered.fromCache ? "CACHED" : "DISCOVERED";
+      }
+    } catch (discErr) {
+      if (discErr && typeof discErr === "object") {
+        discErr.discoveryStatus = discErr.code === "AI_REQUEST_TIMEOUT" ? "TIMEOUT" : "FAILED";
+        discErr.feature = "Laporan AI";
+      }
+      throw discErr;
+    }
+  } else if (!catalog && hasPersistentCatalogStorage()) {
+    catalog = getCachedGeminiModelCatalog(apiKey, { allowExpired: true });
+    if (catalog?.models?.length) {
+      discoveryStatus = catalog.isExpired ? "EXPIRED_CACHE" : "CACHED";
+    }
+  }
+
+  const resolved = modelId
+    ? {
+        modelId: normalizeGeminiModelId(modelId),
+        requestedModel: normalizeGeminiModelId(modelId),
+        mode: effectiveMode,
+        isAvailable: true,
+        compatibilityLevel: "estimated",
+        supportsJsonMode: true
+      }
+    : resolveGeminiModel({
+        apiKey: apiKey || "",
+        feature: "report",
+        catalog,
+        prefs,
+        requiresJsonSchema: false,
+        requiredInputTokens,
+        requiredOutputTokens
+      });
+
+  const initialModelId = resolved.modelId || DEFAULT_GEMINI_MODEL;
+  const initialEp = buildGeminiEndpoint(initialModelId);
+
+  if (!modelId && resolved.availabilityStatus === "no_compatible_model") {
+    const compatErr = new Error(
+      resolved.availabilityWarning || "Tidak ada model Gemini yang kompatibel dengan format dan kapasitas permintaan laporan ini."
+    );
+    compatErr.code = "NO_COMPATIBLE_MODEL";
+    compatErr.requestedModel = resolved.modelId;
+    compatErr.actualModel = resolved.modelId;
+    compatErr.apiModel = resolved.modelId;
+    compatErr.apiEndpoint = initialEp.apiEndpoint;
+    compatErr.modelSelectionMode = resolved.mode;
+    compatErr.compatibilityLevel = "incompatible";
+    compatErr.discoveryStatus = discoveryStatus;
+    throw compatErr;
+  }
+
   if (!modelId && resolved.mode === "manual" && resolved.isAvailable === false) {
     const manualErr = new Error(
       resolved.availabilityWarning || `Model pilihan manual (${resolved.modelId}) tidak tersedia.`
     );
-    manualErr.code = "MODEL_NOT_FOUND";
-    manualErr.httpStatus = 404;
-    manualErr.status = 404;
+    manualErr.code = resolved.availabilityStatus === "incompatible" ? "NO_COMPATIBLE_MODEL" : "MODEL_NOT_FOUND";
+    manualErr.httpStatus = resolved.availabilityStatus === "incompatible" ? 400 : 404;
+    manualErr.status = manualErr.httpStatus;
     manualErr.requestedModel = resolved.modelId;
     manualErr.actualModel = resolved.modelId;
     manualErr.apiModel = resolved.modelId;
     manualErr.apiEndpoint = initialEp.apiEndpoint;
     manualErr.modelSelectionMode = "manual";
+    manualErr.compatibilityLevel = resolved.compatibilityLevel || "incompatible";
+    manualErr.discoveryStatus = discoveryStatus;
     throw manualErr;
   }
-
-  const promptText = buildReportPrompt(reportContext);
-  const redactStrings = collectReportRedactStrings(reportContext);
-  const catalog = getCachedGeminiModelCatalog(apiKey, { allowExpired: true });
 
   const initialMeta = createReportRequestPayload(promptText, {
     supportsJsonMode: resolved.supportsJsonMode !== false
@@ -275,6 +357,7 @@ export async function generateStudentReportWithAI({
     const triedModels = [];
     let currentModelId = initialModelId;
     let currentSupportsJsonMode = resolved.supportsJsonMode !== false;
+    let currentCompatibilityLevel = resolved.compatibilityLevel || "estimated";
     let modelSwitchReason = null;
     let switchCount = 0;
 
@@ -286,6 +369,28 @@ export async function generateStudentReportWithAI({
         : createReportRequestPayload(promptText, { supportsJsonMode: currentSupportsJsonMode });
 
       try {
+        await waitForApiKeyCooldown({
+          apiKey,
+          signal: effectiveSignal,
+          onCooldownWaiting: (cooldownMeta) => {
+            if (typeof onDiagnosticStage === "function") {
+              onDiagnosticStage("RATE_LIMIT_COOLDOWN_WAITING", {
+                ...cooldownMeta,
+                requestedModel: initialModelId,
+                actualModel: ep.apiModel,
+                apiModel: ep.apiModel,
+                apiEndpoint: ep.apiEndpoint,
+                modelSelectionMode: resolved.mode,
+                modelSwitchReason,
+                compatibilityLevel: currentCompatibilityLevel,
+                discoveryStatus,
+                queueStatus: "COOLDOWN_WAIT",
+                pacingMs: effectivePacingMs ?? null
+              });
+            }
+          }
+        });
+
         const result = await executeGeminiWithRetry({
           endpoint: ep.endpoint,
           apiKey,
@@ -305,6 +410,8 @@ export async function generateStudentReportWithAI({
                 apiEndpoint: ep.apiEndpoint,
                 modelSelectionMode: resolved.mode,
                 modelSwitchReason,
+                compatibilityLevel: currentCompatibilityLevel,
+                discoveryStatus,
                 queueStatus: stageName === "API_RETRY_WAITING" ? "RETRY_WAIT" : "ACTIVE",
                 pacingMs: effectivePacingMs ?? meta?.pacingMs ?? null
               })
@@ -321,6 +428,8 @@ export async function generateStudentReportWithAI({
           actualModel: ep.apiModel,
           modelSelectionMode: resolved.mode,
           modelSwitchReason,
+          compatibilityLevel: "verified",
+          discoveryStatus,
           requestBytes: payload.requestBytes,
           requestChars: payload.requestChars
         };
@@ -336,6 +445,23 @@ export async function generateStudentReportWithAI({
           err.actualModel = ep.apiModel;
           err.modelSelectionMode = resolved.mode;
           err.modelSwitchReason = modelSwitchReason;
+          err.compatibilityLevel = currentCompatibilityLevel;
+          err.discoveryStatus = discoveryStatus;
+        }
+
+        if (err?.httpStatus === 429 && err?.retryAfterSeconds > 0) {
+          setApiKeyCooldown(apiKey, {
+            retryAfterSeconds: err.retryAfterSeconds,
+            category: err.rateLimitCategory || "rate_limit_per_minute",
+            reason: err.googleMessage || ""
+          });
+        }
+
+        if (err?.isModelCompatibilityError) {
+          recordGeminiModelCompatibility(apiKey, ep.apiModel, "incompatible", {
+            reason: err.googleMessage || err.message,
+            httpStatus: err.httpStatus
+          });
         }
 
         const canAutoFallback =
@@ -345,24 +471,54 @@ export async function generateStudentReportWithAI({
           !err?.isCancelled &&
           !err?.isApiKeyError &&
           !err?.isQuotaExhausted &&
+          !err?.isTemporaryRateLimit &&
+          err?.httpStatus !== 429 &&
           Boolean(err?.isModelCompatibilityError);
 
-        if (canAutoFallback && catalog?.models?.length) {
-          const candidates = getAlternativeModelCandidates({
-            apiKey,
-            excludeModelIds: triedModels,
-            catalog,
-            requiresJsonSchema: false
-          });
-          if (candidates.length > 0) {
-            const nextCandidate = candidates[0];
-            switchCount++;
-            modelSwitchReason = err?.httpStatus === 404
-              ? `Model ${currentModelId} tidak tersedia (404), beralih ke ${nextCandidate.id}`
-              : `Model ${currentModelId} tidak kompatibel (${err?.httpStatus || err?.code}), beralih ke ${nextCandidate.id}`;
-            currentModelId = nextCandidate.id;
-            currentSupportsJsonMode = nextCandidate.supportsJsonMode !== false;
-            continue;
+        if (canAutoFallback) {
+          if (
+            (err?.httpStatus === 404 || err?.code === "MODEL_NOT_FOUND") &&
+            hasPersistentCatalogStorage() &&
+            discoveryOptions?.autoDiscover !== false
+          ) {
+            try {
+              const refreshed = await discoverGeminiModels({
+                apiKey,
+                forceRefresh: true,
+                signal: effectiveSignal,
+                timeoutMs: discoveryOptions?.timeoutMs
+              });
+              if (refreshed?.models) {
+                catalog = refreshed;
+                discoveryStatus = "REFRESHED";
+              }
+            } catch (refreshErr) {
+              if (refreshErr?.isCancelled || refreshErr?.isApiKeyError) {
+                throw refreshErr;
+              }
+            }
+          }
+
+          if (catalog?.models?.length) {
+            const candidates = getAlternativeModelCandidates({
+              apiKey,
+              excludeModelIds: triedModels,
+              catalog,
+              requiresJsonSchema: false,
+              requiredInputTokens,
+              requiredOutputTokens
+            });
+            if (candidates.length > 0) {
+              const nextCandidate = candidates[0];
+              switchCount++;
+              modelSwitchReason = err?.httpStatus === 404
+                ? `Model ${currentModelId} tidak tersedia (404), beralih ke ${nextCandidate.id}`
+                : `Model ${currentModelId} tidak kompatibel (${err?.httpStatus || err?.code}), beralih ke ${nextCandidate.id}`;
+              currentModelId = nextCandidate.id;
+              currentSupportsJsonMode = nextCandidate.supportsJsonMode !== false;
+              currentCompatibilityLevel = nextCandidate.compatibilityLevel || "estimated";
+              continue;
+            }
           }
         }
         throw err;
@@ -384,6 +540,8 @@ export async function generateStudentReportWithAI({
               apiModel: initialEp.apiModel,
               apiEndpoint: initialEp.apiEndpoint,
               modelSelectionMode: resolved.mode,
+              compatibilityLevel: resolved.compatibilityLevel || "estimated",
+              discoveryStatus,
               requestBytes: initialMeta.requestBytes,
               requestChars: initialMeta.requestChars
             });
@@ -407,6 +565,7 @@ export async function generateStudentReportWithAI({
     actualModel,
     modelSelectionMode,
     modelSwitchReason,
+    compatibilityLevel,
     requestBytes,
     requestChars
   } = execution;
@@ -418,7 +577,9 @@ export async function generateStudentReportWithAI({
       apiModel,
       apiEndpoint,
       modelSelectionMode,
-      modelSwitchReason
+      modelSwitchReason,
+      compatibilityLevel,
+      discoveryStatus
     });
   }
 
@@ -551,6 +712,8 @@ export async function generateStudentReportWithAI({
       requestedModel,
       selectionMode: modelSelectionMode,
       modelSwitchReason,
+      compatibilityLevel: compatibilityLevel || "verified",
+      discoveryStatus,
       apiEndpoint
     },
     enumerable: false,
