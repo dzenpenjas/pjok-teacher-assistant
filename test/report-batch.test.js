@@ -586,12 +586,13 @@ test('failing regeneration after retry exhaustion preserves previously saved rep
 test('corrupt student context data fails in isolation without halting remaining students', async () => {
   console.error = () => {};
   const source = fixture();
-  Object.defineProperty(source.students[1], 'gender', {
+  const h = await setup({ sourceState: source });
+  Object.defineProperty(h.state.students[1], 'gender', {
+    configurable: true,
     get() {
       throw new Error('Corrupt gender field');
     }
   });
-  const h = await setup({ sourceState: source });
   await h.click('Generate Semua Laporan');
   assert.equal(h.ui.batchState.successCount, 5);
   assert.equal(h.ui.batchState.failedCount, 1);

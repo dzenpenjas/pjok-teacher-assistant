@@ -1579,18 +1579,31 @@ function loadDefaultActivitiesForSession(sessionId) {
 }
 
 function exportData() {
-  const filename = generateBackupFilename();
-  const jsonContent = exportStateAsJson();
-  const blob = new Blob([jsonContent], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.click();
-  URL.revokeObjectURL(url);
-  recordManualExport({ filename, state: appState });
-  showToast(`✓ Cadangan diekspor: ${filename}`, 2500);
-  return { filename, content: jsonContent };
+  try {
+    const filename = generateBackupFilename();
+    const jsonContent = exportStateAsJson();
+    const blob = new Blob([jsonContent], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+    URL.revokeObjectURL(url);
+    recordManualExport({ filename, state: appState });
+    showToast(`✓ Cadangan diekspor: ${filename}`, 2500);
+    return { success: true, filename, content: jsonContent };
+  } catch (error) {
+    console.warn("Gagal mengekspor data cadangan:", error);
+    const errMsg = formatSafeStartupError(error);
+    showToast(`Ekspor cadangan gagal: ${errMsg}`, 4000);
+    void showInfoModal({
+      title: "Ekspor Cadangan Gagal",
+      message: `Cadangan tidak dibuat karena data lokal tidak dapat dibaca secara aman (${errMsg}).`,
+      buttonText: "Tutup",
+      tone: "error"
+    });
+    return { success: false, error };
+  }
 }
 
 let isImportingBackup = false;

@@ -176,7 +176,53 @@ export function getModelCompatibilityRecord(apiKey, modelId) {
   return map[safeId] || null;
 }
 
-export function recordGeminiModelCompatibility(apiKey, modelId, status, { reason = "", httpStatus = null } = {}) {
+export function classifyCompatibilityScope({
+  httpStatus,
+  googleStatus = "",
+  googleReason = "",
+  googleFields = [],
+  googleMessage = "",
+  responseText = ""
+} = {}) {
+  const status = Number(httpStatus);
+  if (status === 404 || googleStatus === "NOT_FOUND" || googleReason === "MODEL_NOT_FOUND") {
+    return "all";
+  }
+  if (status !== 400) {
+    return "all";
+  }
+
+  const fields = Array.isArray(googleFields) ? googleFields : [];
+  const text = `${googleMessage || ""} ${String(responseText || "").slice(0, 500)}`;
+  const mentionsSchemaField = fields.some((f) =>
+    /^generationConfig\.(responseJsonSchema|responseSchema)$/i.test(String(f || ""))
+  );
+  const mentionsGeneralCompatField = fields.some((f) =>
+    /^(generationConfig\.(responseMimeType|thinkingConfig)|model)$/i.test(String(f || ""))
+  );
+  const mentionsSchemaText = /(responseJsonSchema|response_schema|responseSchema|structured output)/i.test(text);
+  const mentionsGeneralCompatText = /(JSON mode is not enabled|response_mime_type|responseMimeType|Developer instruction is not enabled|model .* is not found|models\/.* is not supported)/i.test(text);
+
+  if ((mentionsSchemaField || mentionsSchemaText) && !mentionsGeneralCompatField && !mentionsGeneralCompatText) {
+    return "json_schema";
+  }
+  return "all";
+}
+
+export function recordGeminiModelCompatibility(
+  apiKey,
+  modelId,
+  status,
+  {
+    reason = "",
+    httpStatus = null,
+    scope = null,
+    googleStatus = "",
+    googleReason = "",
+    googleFields = [],
+    googleMessage = ""
+  } = {}
+) {
   const fp = computeApiKeyFingerprint(apiKey);
   const safeId = normalizeGeminiModelId(modelId);
   if (!fp || !safeId) return null;
@@ -187,11 +233,24 @@ export function recordGeminiModelCompatibility(apiKey, modelId, status, { reason
     return null;
   }
 
+  const resolvedScope = status === "incompatible"
+    ? (scope === "json_schema" || scope === "all"
+        ? scope
+        : classifyCompatibilityScope({
+            httpStatus,
+            googleStatus,
+            googleReason,
+            googleFields,
+            googleMessage: googleMessage || reason
+          }))
+    : "all";
+
   const currentEntries = readCompatMap(apiKey);
   const nextEntries = {
     ...currentEntries,
     [safeId]: {
       status,
+      scope: resolvedScope,
       reason: typeof reason === "string" ? reason.slice(0, 180) : "",
       httpStatus: httpStatus != null ? Number(httpStatus) : null,
       updatedAt: new Date().toISOString()
@@ -256,11 +315,14 @@ export function evaluateModelCompatibility(model, {
   const resolvedCompatMap = compatMap || readCompatMap(apiKey);
   const runtimeEntry = resolvedCompatMap?.[model.id] || null;
   if (runtimeEntry?.status === "incompatible") {
-    return {
-      compatible: false,
-      level: "incompatible",
-      reason: runtimeEntry.reason || `Model ${model.id} tercatat tidak kompatibel.`
-    };
+    const entryScope = runtimeEntry.scope || "all";
+    if (entryScope !== "json_schema" || requiresJsonSchema) {
+      return {
+        compatible: false,
+        level: "incompatible",
+        reason: runtimeEntry.reason || `Model ${model.id} tercatat tidak kompatibel.`
+      };
+    }
   }
 
   if (model.supportsJsonMode === false) {
@@ -325,10 +387,12 @@ export function rankDiscoveredModels(models = [], {
   );
 
   return [...normalized].sort((a, b) => {
-    const aRuntime = compatMap?.[a.id]?.status || a.compatibilityLevel || "estimated";
-    const bRuntime = compatMap?.[b.id]?.status || b.compatibilityLevel || "estimated";
-    const aIncompat = aRuntime === "incompatible" ? 1 : 0;
-    const bIncompat = bRuntime === "incompatible" ? 1 : 0;
+    const aEntry = compatMap?.[a.id];
+    const bEntry = compatMap?.[b.id];
+    const aRuntime = aEntry?.status || a.compatibilityLevel || "estimated";
+    const bRuntime = bEntry?.status || b.compatibilityLevel || "estimated";
+    const aIncompat = aRuntime === "incompatible" && (aEntry?.scope || "all") !== "json_schema" ? 1 : 0;
+    const bIncompat = bRuntime === "incompatible" && (bEntry?.scope || "all") !== "json_schema" ? 1 : 0;
     if (aIncompat !== bIncompat) return aIncompat - bIncompat;
 
     const aPreferred = preferredModelId && a.id === preferredModelId ? 1 : 0;
@@ -547,7 +611,8 @@ export async function discoverGeminiModels({
     if (cached && cached.models.length > 0) {
       return {
         ...cached,
-        fromCache: true
+        fromCache: true,
+        discoveryStatus: "CACHE_HIT"
       };
     }
   } else {
@@ -678,7 +743,8 @@ export async function discoverGeminiModels({
   const saved = saveCachedGeminiModelCatalog(trimmedKey, ranked, { ttlMs });
   return {
     ...saved,
-    fromCache: false
+    fromCache: false,
+    discoveryStatus: "DISCOVERED"
   };
 }
 
@@ -700,12 +766,18 @@ export async function ensureGeminiModelCatalog({
   if (!forceRefresh) {
     const fresh = getCachedGeminiModelCatalog(trimmedKey);
     if (fresh && fresh.models.length > 0) {
-      return { ...fresh, fromCache: true };
+      return { ...fresh, fromCache: true, discoveryStatus: "CACHE_HIT" };
     }
   }
 
   if (autoDiscover === false || !hasPersistentCatalogStorage()) {
-    return getCachedGeminiModelCatalog(trimmedKey, { allowExpired: true });
+    const fallbackCached = getCachedGeminiModelCatalog(trimmedKey, { allowExpired: true });
+    if (!fallbackCached) return null;
+    return {
+      ...fallbackCached,
+      fromCache: true,
+      discoveryStatus: fallbackCached.isExpired ? "EXPIRED_CACHE" : "CACHE_HIT"
+    };
   }
 
   return discoverGeminiModels({
@@ -813,7 +885,10 @@ export function resolveGeminiModel({
   if (models.length === 0) {
     const fallbackAuto = resolvedPrefs.lastSuccessfulModelId || DEFAULT_GEMINI_MODEL;
     const defaultCompat = compatMap?.[fallbackAuto];
-    if (defaultCompat?.status === "incompatible") {
+    const defaultCompatApplies =
+      defaultCompat?.status === "incompatible" &&
+      ((defaultCompat.scope || "all") !== "json_schema" || requiresJsonSchema);
+    if (defaultCompatApplies) {
       return {
         modelId: fallbackAuto,
         requestedModel: fallbackAuto,
@@ -1116,22 +1191,13 @@ export function classifyRateLimit({
     };
   }
 
-  // 3. Explicit per-minute rate limit (RPM / TPM / Retry-After short window)
+  // 3. Explicit per-minute rate limit (RPM / TPM)
   if (/(\bper minute\b|requests per minute|tokens per minute|PerMinute|\bRPM\b|\bTPM\b|RATE_LIMIT_EXCEEDED|rate limit exceeded|rateLimitExceeded)/i.test(combined)) {
     return {
       category: "rate_limit_per_minute",
       isQuotaExhausted: false,
       isTemporaryRateLimit: true,
       label: "Batas Permintaan Per Menit (RPM/TPM)"
-    };
-  }
-
-  if (retryAfterSeconds != null && Number.isFinite(Number(retryAfterSeconds)) && Number(retryAfterSeconds) > 0 && Number(retryAfterSeconds) <= 120) {
-    return {
-      category: "rate_limit_per_minute",
-      isQuotaExhausted: false,
-      isTemporaryRateLimit: true,
-      label: "Batas Laju Permintaan Sementara"
     };
   }
 

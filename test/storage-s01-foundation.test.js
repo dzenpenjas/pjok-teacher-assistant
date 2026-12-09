@@ -29,17 +29,37 @@ globalThis.window = {
 };
 globalThis.localStorage = globalThis.window.localStorage;
 if (!globalThis.document) {
-  globalThis.document = {
-    body: { append: () => {}, querySelector: () => null },
+  const createMockElement = () => ({
+    style: {},
+    dataset: {},
+    className: "",
+    children: [],
+    classList: { add: () => {}, remove: () => {}, contains: () => false, toggle: () => {} },
+    append: () => {},
+    appendChild: (child) => child,
+    removeChild: () => {},
+    remove: () => {},
+    replaceChildren: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setAttribute: () => {},
+    getAttribute: () => null,
+    removeAttribute: () => {},
     querySelector: () => null,
-    createElement: () => ({
-      style: {},
-      classList: { add: () => {}, remove: () => {}, toggle: () => {} },
+    querySelectorAll: () => [],
+    focus: () => {}
+  });
+  globalThis.document = {
+    body: {
       append: () => {},
-      replaceChildren: () => {},
-      addEventListener: () => {},
-      setAttribute: () => {}
-    }),
+      appendChild: (child) => child,
+      removeChild: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => []
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: createMockElement,
     createTextNode: (t) => ({ textContent: String(t) })
   };
 }
@@ -277,22 +297,33 @@ test("S01-8: Restore rollback protects prior state and verifyPersistedIntegrity 
   const safeRaw = memoryStorage.get(getStorageKey());
 
   const customBacking = new Map(memoryStorage);
-  let injectBadReadBack = false;
+  let armBadReadBack = false;
+  let corruptNextReadBack = false;
   setStorageAdapter({
     getItem: (k) => {
-      if (injectBadReadBack && k === getStorageKey()) {
+      if (corruptNextReadBack && k === getStorageKey()) {
+        corruptNextReadBack = false;
         return JSON.stringify({ ...createInitialState(), students: [] });
       }
       return customBacking.has(k) ? customBacking.get(k) : null;
     },
-    setItem: (k, v) => customBacking.set(k, String(v)),
+    setItem: (k, v) => {
+      const strVal = String(v);
+      customBacking.set(k, strVal);
+      if (armBadReadBack && k === getStorageKey() && strVal.includes("s-new")) {
+        armBadReadBack = false;
+        corruptNextReadBack = true;
+      }
+    },
     removeItem: (k) => customBacking.delete(k)
   });
 
-  injectBadReadBack = true;
+  armBadReadBack = true;
   const restoreFail = replaceState({ ...createInitialState(), students: [{ id: "s-new", name: "Baru" }] });
   assert.equal(restoreFail.success, false);
-  injectBadReadBack = false;
+  assert.equal(restoreFail.rollbackVerified, true);
+  armBadReadBack = false;
+  corruptNextReadBack = false;
   assert.equal(customBacking.get(getStorageKey()), safeRaw);
   assert.ok(getSafetySnapshot());
 

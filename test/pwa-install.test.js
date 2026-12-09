@@ -38,7 +38,13 @@ test('PWA update retains old cache until precache succeeds and serves offline mo
   const transitions = [];
   let failInstall = true;
   let offline = true;
-  vm.runInNewContext(fs.readFileSync(new URL('../service-worker.js', import.meta.url), 'utf8'), {
+  const swSource = fs.readFileSync(new URL('../service-worker.js', import.meta.url), 'utf8');
+  const cacheMatch = swSource.match(/const CACHE_NAME\s*=\s*["'](pjok-teacher-assistant-v(\d+))["']/);
+  assert.ok(cacheMatch, 'service-worker.js must declare a versioned CACHE_NAME');
+  const currentCacheName = cacheMatch[1];
+  const previousCacheName = `pjok-teacher-assistant-v${Number(cacheMatch[2]) - 1}`;
+
+  vm.runInNewContext(swSource, {
     URL,
     Response,
     self: {
@@ -57,7 +63,7 @@ test('PWA update retains old cache until precache succeeds and serves offline mo
         cached.set(modulePath, script);
         transitions.push('ready');
       } }),
-      keys: async () => ['pjok-teacher-assistant-v52', 'pjok-teacher-assistant-v53', 'unrelated'],
+      keys: async () => [previousCacheName, currentCacheName, 'unrelated'],
       delete: async name => transitions.push(name),
       match: async request => cached.get(typeof request === 'string' ? request : request.path)
     }
@@ -73,7 +79,7 @@ test('PWA update retains old cache until precache succeeds and serves offline mo
   failInstall = false;
   await dispatch('install');
   await dispatch('activate');
-  assert.deepEqual(transitions, ['ready', 'waiting', 'pjok-teacher-assistant-v52', 'claimed']);
+  assert.deepEqual(transitions, ['ready', 'waiting', previousCacheName, 'claimed']);
 
   const request = (path, mode) => dispatch('fetch', {
     path, mode, method: 'GET', url: new URL(path, 'https://pjok.test/').href
@@ -323,8 +329,9 @@ test('Targeted Test: Manifest dan daftar aset offline mencakup modul yang diperl
     swContent.includes('./icons/icon-512.png'),
     'service-worker.js APP_ASSETS must include ./icons/icon-512.png'
   );
+  const swCacheMatch = swContent.match(/const CACHE_NAME\s*=\s*["']pjok-teacher-assistant-v(\d+)["']/);
   assert.ok(
-    swContent.includes('pjok-teacher-assistant-v53'),
+    swCacheMatch && Number(swCacheMatch[1]) >= 58,
     'service-worker.js must have cache version bumped'
   );
 });

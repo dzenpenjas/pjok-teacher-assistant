@@ -95,6 +95,18 @@ function stripSensitiveAndRuntimeFields(value) {
 // --- 2. BACKUP EXPORT (Pure generation, does NOT mark remote destination backup as done) ---
 export function exportStateAsJson() {
   const state = loadState();
+  if (
+    state?._storageReadOnly === true ||
+    state?._storageStatus === "storage_unavailable" ||
+    state?._storageStatus === "corrupt" ||
+    state?._storageStatus === "unsupported_version"
+  ) {
+    const reason = state?._storageError?.message || state?._storageStatus || "storage_read_failed";
+    const err = new Error(`Gagal mengekspor cadangan: data lokal tidak dapat dibaca secara aman (${reason}).`);
+    err.code = "BACKUP_EXPORT_STORAGE_READ_FAILED";
+    err.storageStatus = state?._storageStatus || "read_only";
+    throw err;
+  }
   const sanitized = stripSensitiveAndRuntimeFields(state);
   return JSON.stringify(sanitized, null, 2);
 }

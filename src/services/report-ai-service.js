@@ -17,6 +17,7 @@ import {
   ensureGeminiModelCatalog,
   discoverGeminiModels,
   estimateRequiredTokens,
+  classifyCompatibilityScope,
   recordGeminiModelCompatibility,
   setApiKeyCooldown,
   waitForApiKeyCooldown,
@@ -460,7 +461,12 @@ export async function generateStudentReportWithAI({
         if (err?.isModelCompatibilityError) {
           recordGeminiModelCompatibility(apiKey, ep.apiModel, "incompatible", {
             reason: err.googleMessage || err.message,
-            httpStatus: err.httpStatus
+            httpStatus: err.httpStatus,
+            scope: classifyCompatibilityScope(err),
+            googleStatus: err.googleStatus,
+            googleReason: err.googleReason,
+            googleFields: err.googleFields,
+            googleMessage: err.googleMessage
           });
         }
 

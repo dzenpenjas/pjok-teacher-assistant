@@ -200,12 +200,17 @@ test("cancelling batch scope aborts queued batch jobs without cancelling unrelat
     }
   });
 
+  const batch1Assertion = assert.rejects(batchJob1, /Simulated failure|dibatalkan/);
+  const batch2Assertion = assert.rejects(
+    batchJob2,
+    (err) => err.code === "BATCH_CANCELLED" && err.isCancelled === true
+  );
+
   batchController.abort();
   queue.cancelScope("batch:c1:r1");
 
-  await assert.rejects(batchJob1, /Simulated failure|dibatalkan/);
-  await assert.rejects(batchJob2, (err) => err.code === "BATCH_CANCELLED" && err.isCancelled === true);
-  assert.equal(await rubricJob, "rubric-done");
+  const [, , rubricResult] = await Promise.all([batch1Assertion, batch2Assertion, rubricJob]);
+  assert.equal(rubricResult, "rubric-done");
   assert.deepEqual(order, ["batch-1-fail", "rubric-ok"]);
 });
 

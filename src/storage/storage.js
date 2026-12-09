@@ -723,6 +723,16 @@ function rollbackStorageState({
     return { success: true, verified: true, concurrentTabConflict: false, error: null };
   }
 
+  if (observedRaw === previousRaw) {
+    return {
+      success: true,
+      verified: true,
+      concurrentTabConflict: false,
+      skippedWrite: true,
+      error: null
+    };
+  }
+
   if (observedRaw !== null && observedRaw !== previousRaw && observedRaw !== attemptedRaw) {
     const observedRev = getPersistedRevisionFromRawStrict(observedRaw);
     const baseRev = Number.isFinite(Number(baseRevision)) ? Number(baseRevision) : 0;
@@ -1077,6 +1087,15 @@ export function restoreSafetySnapshot(options = {}) {
     }
 
     if (snapshotRaw === "__EMPTY__") {
+      if (observedRaw === null || observedRaw === undefined || observedRaw === "") {
+        return {
+          success: true,
+          verified: true,
+          concurrentTabConflict: false,
+          skippedWrite: true,
+          state: createInitialState()
+        };
+      }
       adapterRemoveItem(STORAGE_KEY);
       const afterClear = safeTryReadRaw(STORAGE_KEY);
       if (!afterClear.ok || (afterClear.value !== null && afterClear.value !== undefined && afterClear.value !== "")) {
@@ -1088,6 +1107,16 @@ export function restoreSafetySnapshot(options = {}) {
         };
       }
       return { success: true, verified: true, concurrentTabConflict: false, state: createInitialState() };
+    }
+
+    if (observedRaw === snapshotRaw) {
+      return {
+        success: true,
+        verified: true,
+        concurrentTabConflict: false,
+        skippedWrite: true,
+        state: JSON.parse(snapshotRaw)
+      };
     }
 
     adapterSetItem(STORAGE_KEY, snapshotRaw);
@@ -1370,13 +1399,14 @@ export function runSafeStartupMigration(initialLoad) {
     };
   }
 
-  const migratedSave = saveState(initialLoad.state, { force: true });
+  const expectedRevision = parseFiniteNonNegativeRevision(initialLoad.revision) ?? 0;
+  const migratedSave = saveState(initialLoad.state, { expectedRevision });
   if (!migratedSave || migratedSave.success === false) {
     let rolledBack = Boolean(migratedSave?.rolledBack);
     let rollbackVerified = Boolean(migratedSave?.rollbackVerified);
-    let rollbackConflict = Boolean(migratedSave?.rollbackConflict);
+    let rollbackConflict = Boolean(migratedSave?.rollbackConflict || migratedSave?.staleConflict);
 
-    if (!rollbackVerified && !rollbackConflict) {
+    if (!rollbackVerified && !rollbackConflict && !migratedSave?.staleConflict) {
       const snapRestore = restoreSafetySnapshot();
       rolledBack = Boolean(snapRestore.success);
       rollbackVerified = Boolean(snapRestore.verified);
