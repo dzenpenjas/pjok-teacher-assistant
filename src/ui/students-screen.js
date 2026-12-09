@@ -231,7 +231,8 @@ export function renderStudentsScreen(state, actions) {
             return;
           }
           if (actions?.deleteStudent) {
-            const result = actions.deleteStudent(student.id, true);
+            let result = actions.deleteStudent(student.id, true);
+            if (result?.then) result = await result;
             if (result && result.success) {
               showToast("Siswa berhasil dihapus");
               render();
@@ -310,15 +311,16 @@ export function renderStudentsScreen(state, actions) {
     btnRow.append(submitBtn);
     form.append(btnRow);
 
-    form.addEventListener("submit", (e) => {
+    form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const payload = formToObject(form);
       const photo = photoPicker.getPhoto();
       if (actions?.createStudent) {
-        const result = actions.createStudent({
+        let result = actions.createStudent({
           ...payload,
           photo
         });
+        if (result?.then) result = await result;
         if (result?.success === true) {
           showAddModal = false;
           render();

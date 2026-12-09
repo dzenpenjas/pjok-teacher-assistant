@@ -1,4 +1,4 @@
-import { SCREENS } from "./data/schema.js";
+import { COLLECTIONS, SCREENS } from "./data/schema.js";
 import {
   createStudent,
   createStudentNote,
@@ -17,15 +17,19 @@ import {
   loadState,
   loadStateWithStatus,
   saveState,
-  runSafeStartupMigration
+  runSafeStartupMigration,
+  setIndexedReadModel,
+  stageWorkspaceCommand
 } from "./storage/storage.js";
+import { getWorkspaceView, getWorkspaceState, migrateLocalStorageToIndexedDB, mutateWorkspace } from "./storage/indexed-db-storage.js";
+import { exportWorkspaceBackup, restoreWorkspaceBackup } from "./storage/workspace-backup.js";
 import { createRepositoryContext } from "./repositories/repository-context.js";
 import { SessionManager } from "./services/session-manager.js";
 import { createNavigation } from "./ui/navigation.js";
 import { renderScreen } from "./ui/screens.js";
 import { renderStudentDetailModal } from "./ui/student-detail-modal.js";
 import { createSeedData } from "./data/seed.js";
-import { confirmIfDirty, showToast, showConfirmModal, showInfoModal } from "./ui/feedback.js";
+import { confirmIfDirty, showToast as showImmediateToast, showConfirmModal, showInfoModal } from "./ui/feedback.js";
 import { BATCH_STAGES, getDiagnosticStageLabel } from "./services/ai-diagnostic-service.js";
 import { initPwaInstallService, isNativeAndroid } from "./services/pwa-install-service.js";
 
@@ -44,7 +48,15 @@ if (typeof window !== "undefined" && !isNativeAndroid()) {
 const appRoot = typeof document !== "undefined" && typeof document.querySelector === "function" ? document.querySelector("#app") : null;
 
 let startupIssue = null;
-const initialStorageLoad = loadStateWithStatus();
+const usesIndexedDB = typeof window !== "undefined" &&
+  typeof document !== "undefined" && document.defaultView === window;
+let storageStarting = usesIndexedDB;
+let storageStatus = "Menyiapkan penyimpanan lokal…";
+let storageReady = false;
+let pendingChanges = 0;
+let commandEffects = null;
+if (usesIndexedDB) setIndexedReadModel(null);
+const initialStorageLoad = usesIndexedDB ? {} : loadStateWithStatus();
 let appState = initialStorageLoad.state;
 if (
   initialStorageLoad.status === "corrupt" ||
@@ -197,7 +209,7 @@ function getSessionContext() {
 }
 
 function createCrudActions() {
-  return {
+  const commands = {
     // MODAL DIALOG
     openStudentDetail: (studentId) => {
       activeModalStudentId = studentId;
@@ -305,6 +317,11 @@ function createCrudActions() {
     loadDemoData: () => {
       const seed = createSeedData();
       const latestState = loadState();
+      if (usesIndexedDB && Object.values(COLLECTIONS).some((collection) => latestState[collection].length)) {
+        const error = new Error("Data demo hanya dapat dimuat pada workspace baru.");
+        showToast(error.message);
+        return { success: false, error };
+      }
       const saved = saveState(
         {
           ...latestState,
@@ -436,7 +453,7 @@ function createCrudActions() {
     },
 
     quickStartClassSession: (classId, overrides = {}) => {
-      actions.startSessionForClass(classId, overrides);
+      return actions.startSessionForClass(classId, overrides);
     },
 
     // SINGLETON PROFILES
@@ -1217,7 +1234,24 @@ function createCrudActions() {
       refreshState();
       return { success: true, error: null };
     },
-    saveAssessmentResult: (input) => {
+    createClassAssessment: (definition, session) => {
+      const created = commands.createAssessmentDefinition(definition);
+      if (!created?.id) return { success: false };
+      const scheduled = commands.createAssessmentSession({
+        ...session,
+        definitionId: created.id,
+        itemsSnapshot: created.items
+      });
+      return scheduled ? { success: true, data: scheduled } : { success: false };
+    },
+    saveAssessmentResult: (input, assessmentSetup) => {
+      if (assessmentSetup) {
+        const existing = repositories.assessmentSessions.findBySession(assessmentSetup.sessionId)
+          .find((session) => session.definitionId === assessmentSetup.definitionId);
+        const assessment = existing ?? commands.createAssessmentSession(assessmentSetup);
+        if (!assessment?.id) return { success: false, error: new Error("Sesi asesmen gagal disimpan.") };
+        input = { ...input, assessmentSessionId: assessment.id };
+      }
       // 1. Resolve parent teaching session and validate input consistency
       let parentSessionId = input.sessionId;
 
@@ -1299,6 +1333,14 @@ function createCrudActions() {
           console.warn("Gagal: Assessment session tidak ditemukan.");
           return { success: false, error: new Error("Assessment session tidak ditemukan.") };
         }
+      }
+
+      // A rubric button computes a replacement array from the score shown on screen.
+      // Compare its base after reading the current record inside the transaction.
+      if (input.expectedItemResults && JSON.stringify(input.expectedItemResults) !== JSON.stringify(existing?.itemResults || [])) {
+        const error = new Error("Nilai telah diubah. Muat ulang asesmen sebelum menyimpan kembali.");
+        showToast(error.message);
+        return { success: false, error };
       }
 
       // 4. Perform update/create with write verification
@@ -1499,6 +1541,7 @@ function createCrudActions() {
       const allowed = ["school-teacher", "academic", "tags", "assessments", "ai", "backup"];
       settingsActiveTab = allowed.includes(tabId) ? tabId : "school-teacher";
       renderApp();
+      if (usesIndexedDB && settingsActiveTab === "backup") void refreshIndexedReadModel();
     },
     requestAppRender: () => {
       renderApp();
@@ -1512,6 +1555,7 @@ function createCrudActions() {
       setScreen(SCREENS.classes);
     }
   };
+  return commands;
 }
 
 function loadDefaultActivitiesForSession(sessionId) {
@@ -1578,10 +1622,12 @@ function loadDefaultActivitiesForSession(sessionId) {
   return { success: true, error: null };
 }
 
-function exportData() {
+async function exportData() {
   try {
     const filename = generateBackupFilename();
-    const jsonContent = exportStateAsJson();
+    const backup = usesIndexedDB ? await exportWorkspaceBackup() : null;
+    const persisted = backup?.state ?? loadState();
+    const jsonContent = backup?.json ?? exportStateAsJson(persisted);
     const blob = new Blob([jsonContent], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -1589,7 +1635,7 @@ function exportData() {
     link.download = filename;
     link.click();
     URL.revokeObjectURL(url);
-    recordManualExport({ filename, state: appState });
+    recordManualExport({ filename, state: persisted });
     showToast(`✓ Cadangan diekspor: ${filename}`, 2500);
     return { success: true, filename, content: jsonContent };
   } catch (error) {
@@ -1677,6 +1723,7 @@ async function importData(fileOrText) {
     );
 
     const confirmMessage = summaryLines.join("\n");
+    const restoreRevision = usesIndexedDB ? (await readAuthoritativeState())._storageRevision : null;
     const userConfirmed = await showConfirmModal({
       title: "Pulihkan Data Cadangan",
       message: confirmMessage,
@@ -1691,7 +1738,9 @@ async function importData(fileOrText) {
       return { success: false, cancelled: true };
     }
 
-    const result = importStateFromJson(text);
+    const result = usesIndexedDB
+      ? await restoreWorkspace(text, restoreRevision)
+      : importStateFromJson(text);
     if (!result || !result.success) {
       const errMsg = formatSafeRestoreError(result?.error);
       const rollbackNote = result?.rollbackConflict
@@ -1709,8 +1758,11 @@ async function importData(fileOrText) {
       return { success: false, error: result?.error || new Error(errMsg) };
     }
 
-    appState = result.state || loadState();
-    refreshState();
+    if (usesIndexedDB) renderApp();
+    else {
+      appState = result.state || loadState();
+      refreshState();
+    }
     showToast("✓ Data cadangan berhasil dipulihkan.", 3000);
     await showInfoModal({
       title: "Pemulihan Data Berhasil",
@@ -1735,11 +1787,84 @@ async function importData(fileOrText) {
   }
 }
 
-Object.assign(actions, {
-  navigate: setScreen,
-  exportData,
-  importData
-}, createCrudActions());
+function acceptWorkspaceState(state, pendingCount) {
+  if (!appState || state._storageRevision >= appState._storageRevision) {
+    appState = state;
+    setIndexedReadModel(state);
+    pendingChanges = pendingCount;
+  }
+}
+
+async function readAuthoritativeState() {
+  if (!storageReady) throw new Error("IndexedDB belum siap.");
+  const state = await getWorkspaceState();
+  if (!state) throw new Error("Workspace IndexedDB tidak ditemukan.");
+  return state;
+}
+
+async function restoreWorkspace(text, expectedRevision) {
+  const result = await restoreWorkspaceBackup(text, { expectedRevision });
+  acceptWorkspaceState(result.state, result.pendingCount);
+  return { success: true, state: result.state };
+}
+
+function showToast(message, duration) {
+  if (commandEffects) commandEffects.toasts.push([message, duration]);
+  else showImmediateToast(message, duration);
+}
+
+async function runWorkspaceCommand(name, command, args) {
+  if (!storageReady) return { success: false, error: new Error("IndexedDB belum siap.") };
+  const effects = { render: false, toasts: [] };
+  try {
+    const result = await mutateWorkspace((current) => {
+      const previous = { appState, activeModalStudentId, explicitSessionId };
+      commandEffects = effects;
+      appState = current;
+      try {
+        const draft = stageWorkspaceCommand(current, () => command(...args));
+        if (draft.value?.success !== false) {
+          effects.selection = { activeModalStudentId, explicitSessionId };
+        }
+        return draft;
+      } finally {
+        ({ appState, activeModalStudentId, explicitSessionId } = previous);
+        commandEffects = null;
+      }
+    });
+    acceptWorkspaceState(result.state, result.pendingCount);
+    if (effects.selection) ({ activeModalStudentId, explicitSessionId } = effects.selection);
+    if (effects.render) renderApp();
+    for (const [message, duration] of effects.toasts) showToast(message, duration);
+    return result.value;
+  } catch (error) {
+    showToast("Penyimpanan gagal. " + formatSafeStartupError(error), 4000);
+    if (name === "finishSession") throw error;
+    if (name === "createAssessmentSession" || name === "createAssessmentDefinition") return null;
+    return { success: false, error };
+  }
+}
+
+const viewActions = new Set([
+  "openStudentDetail", "closeStudentDetail", "setSettingsActiveTab", "requestAppRender"
+]);
+
+function createAppActions(sessionContext = {}) {
+  const commands = { navigate: setScreen, ...createCrudActions() };
+  if (!usesIndexedDB) delete commands.createClassAssessment;
+  if (usesIndexedDB) {
+    for (const [name, command] of Object.entries(commands)) {
+      if (!viewActions.has(name)) {
+        commands[name] = (...args) => commandEffects
+          ? command(...args)
+          : runWorkspaceCommand(name, command, args);
+      }
+    }
+  }
+  return { ...sessionContext, exportData, importData, ...commands, atomicAssessmentSetup: usesIndexedDB };
+}
+
+Object.assign(actions, createAppActions());
 
 function formatSafeStartupError(error) {
   if (!error) {
@@ -1892,6 +2017,19 @@ function renderStartupDiagnostic(root, issue, { onOpenDashboard } = {}) {
 }
 
 export function renderApp(options = {}) {
+  if (commandEffects) {
+    commandEffects.render = true;
+    return;
+  }
+  if (storageStarting) {
+    if (appRoot) {
+      const status = document.createElement("p");
+      status.setAttribute("role", "status");
+      status.textContent = storageStatus;
+      appRoot.replaceChildren(status);
+    }
+    return { ok: false, stage: "storage-starting" };
+  }
   if (startupIssue) {
     setBootDiagnosticState(startupIssue.stage, false, formatSafeStartupError(startupIssue.error));
     if (appRoot) {
@@ -1902,13 +2040,7 @@ export function renderApp(options = {}) {
 
   const sessionContext = getSessionContext();
 
-  const appActions = {
-    navigate: setScreen,
-    exportData,
-    importData,
-    ...sessionContext,
-    ...createCrudActions()
-  };
+  const appActions = createAppActions(sessionContext);
 
   actions = appActions;
   if (typeof window !== "undefined") {
@@ -1953,12 +2085,13 @@ export function renderApp(options = {}) {
         session: sessionContext.session,
         sessionContext,
         settingsActiveTab,
+        pendingStorageChanges: usesIndexedDB ? pendingChanges : undefined,
         uiState
       },
       appActions
     );
 
-    const navNode = navRenderer(appState.currentScreen, setScreen);
+    const navNode = navRenderer(appState.currentScreen, appActions.navigate);
 
     if (!screenNode || !navNode) {
       throw new Error("Komponen layar atau navigasi mengembalikan elemen kosong.");
@@ -2048,7 +2181,7 @@ function createResumeBanner(session) {
   button.type = "button";
   button.className = "text-button";
   button.textContent = "Lanjutkan Sesi";
-  button.addEventListener("click", () => setScreen(SCREENS.session));
+  button.addEventListener("click", () => actions.navigate(SCREENS.session));
 
   banner.append(text, button);
   return banner;
@@ -2185,11 +2318,50 @@ function registerServiceWorker() {
   });
 }
 
+async function startIndexedStorage() {
+  let rawState = null;
+  try {
+    await migrateLocalStorageToIndexedDB({
+      onMigration(raw) {
+        rawState = raw;
+        if (raw !== null) {
+          storageStatus = "Memigrasikan data lokal ke IndexedDB…";
+          renderApp();
+        }
+      }
+    });
+    const { state, pendingCount } = await getWorkspaceView();
+    acceptWorkspaceState(state, pendingCount);
+    storageReady = true;
+    window.addEventListener("focus", () => void refreshIndexedReadModel());
+  } catch (error) {
+    if (rawState === null) {
+      try { rawState = window.localStorage.getItem("pjokTeacherAssistant.state"); } catch {}
+    }
+    startupIssue = { stage: "storage-init", status: "indexeddb_error", rawState, error };
+  } finally {
+    storageStarting = false;
+    renderApp();
+  }
+}
+
+async function refreshIndexedReadModel() {
+  try {
+    const { state, pendingCount } = await getWorkspaceView();
+    acceptWorkspaceState(state, pendingCount);
+    if (settingsActiveTab === "backup" && appState.currentScreen === SCREENS.settings) renderApp();
+  } catch (error) {
+    showToast("Gagal membaca penyimpanan. " + formatSafeStartupError(error), 4000);
+  }
+}
+
+export const storageInitialization = usesIndexedDB ? startIndexedStorage() : Promise.resolve();
+
 if (typeof window !== "undefined") {
   window.addEventListener("online", () => renderApp());
   window.addEventListener("offline", () => renderApp());
 
-  if (!startupIssue && initialStorageLoad.status === "ok" && initialStorageLoad.needsMigration) {
+  if (!usesIndexedDB && !startupIssue && initialStorageLoad.status === "ok" && initialStorageLoad.needsMigration) {
     const migRes = runSafeStartupMigration(initialStorageLoad);
     if (!migRes.success) {
       startupIssue = {

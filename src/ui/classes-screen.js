@@ -684,10 +684,11 @@ export function renderClassesScreen(state, actions) {
         const restoreBtn = createElement("button", "primary-action");
         restoreBtn.type = "button";
         restoreBtn.append(document.createTextNode("♻️ Pulihkan"));
-        restoreBtn.addEventListener("click", (e) => {
+        restoreBtn.addEventListener("click", async (e) => {
           e.stopPropagation();
           if (actions?.restoreClass) {
-            const res = actions.restoreClass(c.id);
+            let res = actions.restoreClass(c.id);
+            if (res?.then) res = await res;
             if (!res || res.success === false) {
               return;
             }
@@ -5033,7 +5034,7 @@ export function renderClassesScreen(state, actions) {
     btnRow.append(cancelBtn, submitBtn);
     form.append(btnRow);
 
-    form.addEventListener("submit", (e) => {
+    form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const payload = formToObject(form);
       const name = String(payload.name || "").trim();
@@ -5063,7 +5064,8 @@ export function renderClassesScreen(state, actions) {
       };
 
       if (actions?.createClass) {
-        const result = actions.createClass(createPayload);
+        let result = actions.createClass(createPayload);
+        if (result?.then) result = await result;
         if (!result || result.success === false) {
           showError(result?.error?.message || "Gagal menyimpan kelas.");
           return;
@@ -5166,7 +5168,7 @@ export function renderClassesScreen(state, actions) {
     btnRow.append(cancelBtn, submitBtn);
     form.append(btnRow);
 
-    form.addEventListener("submit", (e) => {
+    form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const payload = formToObject(form);
       const name = String(payload.name || "").trim();
@@ -5196,7 +5198,8 @@ export function renderClassesScreen(state, actions) {
       };
 
       if (actions?.updateClass) {
-        const result = actions.updateClass(classRoom.id, updateData);
+        let result = actions.updateClass(classRoom.id, updateData);
+        if (result?.then) result = await result;
         if (!result || result.success === false) {
           showError(result?.error?.message || "Gagal menyimpan perubahan kelas.");
           return;
@@ -5230,10 +5233,11 @@ export function renderClassesScreen(state, actions) {
       isArchived ? "♻️ Pulihkan Kelas" : "📦 Arsipkan Kelas"
     );
     statusActionBtn.type = "button";
-    statusActionBtn.addEventListener("click", () => {
+    statusActionBtn.addEventListener("click", async () => {
       if (isArchived) {
         if (actions?.restoreClass) {
-          const res = actions.restoreClass(classRoom.id);
+          let res = actions.restoreClass(classRoom.id);
+          if (res?.then) res = await res;
           if (!res || res.success === false) {
             showError(res?.error?.message || "Gagal memulihkan kelas.");
             return;
@@ -5249,7 +5253,8 @@ export function renderClassesScreen(state, actions) {
         );
         if (confirmArchive) {
           if (actions?.archiveClass) {
-            const res = actions.archiveClass(classRoom.id);
+            let res = actions.archiveClass(classRoom.id);
+            if (res?.then) res = await res;
             if (!res || res.success === false) {
               showError(res?.error?.message || "Gagal mengarsipkan kelas.");
               return;
@@ -5287,7 +5292,8 @@ export function renderClassesScreen(state, actions) {
         return;
       }
       if (actions?.deleteClass) {
-        const res = actions.deleteClass(classRoom.id, true);
+        let res = actions.deleteClass(classRoom.id, true);
+        if (res?.then) res = await res;
         if (res?.cancelled) {
           return;
         }
@@ -5414,16 +5420,17 @@ export function renderClassesScreen(state, actions) {
       btnRow.append(submitBtn);
       form.append(btnRow);
 
-      form.addEventListener("submit", (e) => {
+      form.addEventListener("submit", async (e) => {
         e.preventDefault();
         const payload = formToObject(form);
         const photo = photoPicker.getPhoto();
         if (actions?.createStudent) {
-          const result = actions.createStudent({
+          let result = actions.createStudent({
             ...payload,
             classId: classRoom.id,
             photo
           });
+          if (result?.then) result = await result;
           if (result?.success === true) {
             showAddStudentModal = false;
             render();
@@ -5666,7 +5673,7 @@ export function renderClassesScreen(state, actions) {
         );
         importBtn.type = "button";
         importBtn.disabled = summary.importable === 0;
-        importBtn.addEventListener("click", () => {
+        importBtn.addEventListener("click", async () => {
           const importableRows = rows.filter(
             (r) => r.status === "valid" || r.status === "warning"
           );
@@ -5678,9 +5685,10 @@ export function renderClassesScreen(state, actions) {
             classId: classRoom.id
           }));
 
-          const result = actions?.batchCreateStudents
+          let result = actions?.batchCreateStudents
             ? actions.batchCreateStudents(studentsToImport)
             : null;
+          if (result?.then) result = await result;
 
           if (result?.success === true) {
             showToast(`✓ ${studentsToImport.length} siswa berhasil ditambahkan ke ${classRoom.name}`);
@@ -5873,7 +5881,7 @@ export function renderClassesScreen(state, actions) {
     });
     registerDirtyGuard(() => isGrowthDirty);
 
-    form.addEventListener("submit", (e) => {
+    form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const measureDate = dateInput.value || new Date().toISOString().slice(0, 10);
       const recordsToSave = [];
@@ -5902,7 +5910,8 @@ export function renderClassesScreen(state, actions) {
       }
 
       if (actions?.createGrowthRecord) {
-        const saveRes = actions.createGrowthRecord(recordsToSave);
+        let saveRes = actions.createGrowthRecord(recordsToSave);
+        if (saveRes?.then) saveRes = await saveRes;
         if (saveRes && saveRes.success === false) {
           return;
         }
@@ -5923,12 +5932,13 @@ export function renderClassesScreen(state, actions) {
         classRoom: targetClass,
         existingDefinitions: state.assessmentDefinitions || [],
         existingSessions: state.assessmentSessions || [],
-        onImport: ({ newDefinitions, newSessions, count }) => {
+        onImport: async ({ newDefinitions, newSessions, count }) => {
           if (count > 0 || (newDefinitions && newDefinitions.length > 0)) {
             if (actions?.batchImportAssessmentPackage) {
-              const importRes = actions.batchImportAssessmentPackage({ newDefinitions, newSessions });
+              let importRes = actions.batchImportAssessmentPackage({ newDefinitions, newSessions });
+              if (importRes?.then) importRes = await importRes;
               if (importRes && importRes.success === false) {
-                return;
+                return importRes;
               }
             }
             showToast(`✓ ${count} asesmen berhasil ditambahkan.`);
@@ -6674,7 +6684,7 @@ export function renderClassesScreen(state, actions) {
     btnRow.append(submitBtn, cancelBtn);
     form.append(btnRow);
 
-    form.addEventListener("submit", (e) => {
+    form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const payload = formToObject(form);
       const name = (payload.name || "").trim();
@@ -6731,9 +6741,28 @@ export function renderClassesScreen(state, actions) {
         }))
       };
 
-      const createdDef = actions?.createAssessmentDefinition
+      const today = new Date().toISOString().slice(0, 10);
+      if (actions?.createClassAssessment) {
+        const result = await actions.createClassAssessment(definitionPayload, {
+          classId: classRoom.id,
+          date: today,
+          title: definitionPayload.name,
+          purpose: definitionPayload.purpose,
+          materials: definitionPayload.materials,
+          questions: definitionPayload.questions,
+          rubricSnapshot: { scale: currentScale || 5, levels: [] }
+        });
+        if (!result?.success) return;
+        isCreateDirty = false;
+        unregisterDirtyGuard();
+        navigateBackToClassDetail("assessments", true);
+        return;
+      }
+
+      let createdDef = actions?.createAssessmentDefinition
         ? actions.createAssessmentDefinition(definitionPayload)
         : null;
+      if (createdDef?.then) createdDef = await createdDef;
 
       if (actions?.createAssessmentDefinition && !createdDef) {
         return;
@@ -6750,9 +6779,8 @@ export function renderClassesScreen(state, actions) {
         rubricScale: definitionPayload.rubricScale
       };
 
-      const today = new Date().toISOString().slice(0, 10);
       if (actions?.createAssessmentSession) {
-        const createdSess = actions.createAssessmentSession({
+        let createdSess = actions.createAssessmentSession({
           classId: classRoom.id,
           definitionId: defToUse.id,
           date: today,
@@ -6767,6 +6795,7 @@ export function renderClassesScreen(state, actions) {
             levels: []
           }
         });
+        if (createdSess?.then) createdSess = await createdSess;
         if (!createdSess) {
           return;
         }
@@ -7133,7 +7162,7 @@ export function renderClassesScreen(state, actions) {
             helpText.textContent = getHelpTextContent(null);
           });
 
-          rBtn.addEventListener("click", () => {
+          rBtn.addEventListener("click", async () => {
             const chosenLevel = Number(lvl.level);
             const noteVal = itemNoteInput.value.trim();
 
@@ -7174,11 +7203,13 @@ export function renderClassesScreen(state, actions) {
             const isLastItem = currentItemIdx === assessmentItems.length - 1;
 
             if (actions?.saveAssessmentResult) {
-              const saveRes = actions.saveAssessmentResult({
+              if (classUi.assessmentSavePending) return;
+              let saveRes = actions.saveAssessmentResult({
                 assessmentSessionId: as.id,
                 definitionId: as.definitionId || "",
                 studentId: currentStudent.id,
                 itemResults: nextItemResults,
+                expectedItemResults: currentResult?.itemResults || [],
                 averageRubricScore: avg,
                 numericScore,
                 value: isAllComplete ? String(numericScore) : "",
@@ -7186,6 +7217,16 @@ export function renderClassesScreen(state, actions) {
                 formattedValue,
                 note: currentResult?.note || ""
               });
+              const pending = Boolean(saveRes?.then);
+              if (pending) {
+                classUi.assessmentSavePending = true;
+                try {
+                  saveRes = await saveRes;
+                } finally {
+                  classUi.assessmentSavePending = false;
+                }
+                if (classUi.activeAssessmentSessionId !== as.id) return;
+              }
               if (saveRes && saveRes.success === false) {
                 return;
               }
@@ -7196,6 +7237,7 @@ export function renderClassesScreen(state, actions) {
                 classUi.completedStudentId = null;
                 showToast(`✓ Butir ${currentItemIdx + 1} tersimpan • lanjut ke Butir ${currentItemIdx + 2}`, 1800);
               }
+              if (pending) actions.requestAppRender?.();
             } else {
               if (isLastItem) {
                 classUi.completedStudentId = currentStudent.id;
@@ -7291,9 +7333,10 @@ export function renderClassesScreen(state, actions) {
             createElement("span", "scoring-rubric-label", lvl.label)
           );
 
-          rBtn.addEventListener("click", () => {
+          rBtn.addEventListener("click", async () => {
             if (actions?.saveAssessmentResult) {
-              const saveRes = actions.saveAssessmentResult({
+              if (classUi.assessmentSavePending) return;
+              let saveRes = actions.saveAssessmentResult({
                 assessmentSessionId: as.id,
                 definitionId: as.definitionId || "",
                 studentId: currentStudent.id,
@@ -7303,6 +7346,16 @@ export function renderClassesScreen(state, actions) {
                 formattedValue: `Skala ${lvl.level} (${lvl.label})`,
                 note: noteInput.value.trim()
               });
+              const pending = Boolean(saveRes?.then);
+              if (pending) {
+                classUi.assessmentSavePending = true;
+                try {
+                  saveRes = await saveRes;
+                } finally {
+                  classUi.assessmentSavePending = false;
+                }
+                if (classUi.activeAssessmentSessionId !== as.id) return;
+              }
               if (saveRes && saveRes.success === false) {
                 return;
               }
@@ -7310,6 +7363,7 @@ export function renderClassesScreen(state, actions) {
                 classUi.activeAssessmentStudentIndex++;
               }
               showToast("✓ Nilai tersimpan", 1800);
+              if (pending) actions.requestAppRender?.();
             } else if (classUi.activeAssessmentStudentIndex < classStudents.length - 1) {
               classUi.activeAssessmentStudentIndex++;
             }
@@ -7337,12 +7391,13 @@ export function renderClassesScreen(state, actions) {
 
         const saveBtn = createElement("button", "primary-action compact-action", "Simpan Nilai");
         saveBtn.type = "button";
-        saveBtn.addEventListener("click", () => {
+        saveBtn.addEventListener("click", async () => {
           const val = valInput.value.trim();
           if (!val) return;
           const num = parseFloat(val);
           if (actions?.saveAssessmentResult) {
-            const saveRes = actions.saveAssessmentResult({
+            if (classUi.assessmentSavePending) return;
+            let saveRes = actions.saveAssessmentResult({
               assessmentSessionId: as.id,
               definitionId: as.definitionId || "",
               studentId: currentStudent.id,
@@ -7351,6 +7406,16 @@ export function renderClassesScreen(state, actions) {
               formattedValue: `${val} ${def?.unit || ""}`.trim(),
               note: noteInput.value.trim()
             });
+            const pending = Boolean(saveRes?.then);
+            if (pending) {
+              classUi.assessmentSavePending = true;
+              try {
+                saveRes = await saveRes;
+              } finally {
+                classUi.assessmentSavePending = false;
+              }
+              if (classUi.activeAssessmentSessionId !== as.id) return;
+            }
             if (saveRes && saveRes.success === false) {
               return;
             }
@@ -7358,6 +7423,7 @@ export function renderClassesScreen(state, actions) {
               classUi.activeAssessmentStudentIndex++;
             }
             showToast("✓ Nilai tersimpan", 1800);
+            if (pending) actions.requestAppRender?.();
           } else if (classUi.activeAssessmentStudentIndex < classStudents.length - 1) {
             classUi.activeAssessmentStudentIndex++;
           }

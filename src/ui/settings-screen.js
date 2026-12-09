@@ -474,11 +474,12 @@ export function renderSettingsScreen(state, actions, options = {}) {
     sSubmitBtn.type = "submit";
 
     schoolForm.append(sNameField, sAddrField, sPhoneField, sSubmitBtn);
-    schoolForm.addEventListener("submit", (e) => {
+    schoolForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const payload = formToObject(schoolForm);
       if (actions?.saveSchoolProfile) {
-        const res = actions.saveSchoolProfile(payload);
+        let res = actions.saveSchoolProfile(payload);
+        if (res?.then) res = await res;
         if (!res || res.success !== false) {
           showToast("Profil tersimpan");
         }
@@ -506,11 +507,12 @@ export function renderSettingsScreen(state, actions, options = {}) {
     tSubmitBtn.type = "submit";
 
     teacherForm.append(tNameField, tNipField, tPhoneField, tSubmitBtn);
-    teacherForm.addEventListener("submit", (e) => {
+    teacherForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const payload = formToObject(teacherForm);
       if (actions?.saveTeacherProfile) {
-        const res = actions.saveTeacherProfile(payload);
+        let res = actions.saveTeacherProfile(payload);
+        if (res?.then) res = await res;
         if (!res || res.success !== false) {
           showToast("Profil tersimpan");
         }
@@ -1292,6 +1294,11 @@ export function renderSettingsScreen(state, actions, options = {}) {
         "Semua data aplikasi tersimpan di perangkat lokal Anda tanpa memerlukan koneksi internet. Lakukan export secara berkala untuk menyimpan salinan cadangan."
       )
     );
+
+    if (Number.isInteger(state.pendingStorageChanges)) {
+      card.append(createElement("p", "screen-copy",
+        `Perubahan lokal menunggu sinkronisasi: ${state.pendingStorageChanges}`));
+    }
 
     const actionsRow = createElement("div", "data-actions");
 

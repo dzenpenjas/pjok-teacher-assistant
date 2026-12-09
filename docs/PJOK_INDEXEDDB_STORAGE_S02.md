@@ -1,29 +1,28 @@
-# PJOK Teacher Assistant — S02 IndexedDB Storage & Persistent Outbox Implementation
+# S02 IndexedDB dan persistent outbox
 
-## 1. Overview
+Aplikasi web, PWA, dan Capacitor menunggu IndexedDB sebelum merender data bisnis V8. Database `pjok_teacher_assistant_db` versi 1 menyimpan empat object store.
 
-S02 establishes IndexedDB as the single authoritative storage engine for PJOK Teacher Assistant, replacing LocalStorage as the active write target while retaining LocalStorage as a recovery reserve. It introduces an atomic state and outbox transaction model as the foundation for future Supabase automatic sync (S03+).
+| Store | Isi |
+| --- | --- |
+| `workspaces` | State V8 dan revisi terakhir per workspace. |
+| `metadata` | Status migrasi terverifikasi, revisi, referensi baseline, dan penanda kebutuhan unggah awal. |
+| `outbox` | Operasi pending per workspace dan kelompok mutasi, termasuk perubahan konteks akademik dan tombstone. |
+| `recovery` | Baseline awal dan snapshot terverifikasi sebelum pemulihan terakhir. |
 
-## 2. Architecture
+Workspace `default-workspace` menampung data pra-login. Gateway menerima namespace eksplisit untuk workspace independen. Setiap perubahan memperoleh revisi lokal dan setiap entri memperoleh ID operasi unik. Filter workspace diterapkan saat membaca antrean. Perangkat ini hanya menyimpan antrean lokal. S03 dapat menggunakan baseline dan revisinya sebagai titik awal pengunggahan penuh, kemudian melanjutkan dari outbox.
 
-- **Database Name**: `pjok_teacher_assistant_db` (Version 1)
-- **Object Stores**:
-  - `workspaces`: Stores V8 business state per workspace (default namespace: `default-workspace`).
-  - `outbox`: Stores pending mutation entries (`operationId`, `mutationGroupId`, `workspaceId`, `collectionName`, `recordId`, `operation`, `payload`, `baseRevision`, `localRevision`, `status`, `recordedAt`).
-  - `metadata`: Stores migration flags (`migratedToIndexedDB`) and revision metadata.
-  - `recovery`: Stores safety snapshots (`safety_snapshot`).
+## Migrasi dan startup
 
-## 3. Safe Migration
+Gateway memeriksa marker dalam transaksi, lalu membaca `pjokTeacherAssistant.state` untuk workspace pra-login yang belum diinisialisasi. Payload diperiksa untuk versi, bentuk koleksi, ID, dan invarian. Versi lama naik melalui normalisasi skema yang sudah ada. Data V8 mempertahankan isi 18 koleksi dan konteks akademik, termasuk referensi yang sudah tersimpan. Gateway memisahkan kredensial dan cache perangkat dari state bisnis.
 
-- Migrates existing `pjokTeacherAssistant.state` from LocalStorage idempotently.
-- Verifies integrity before committing to IndexedDB.
-- Marks migration complete in `metadata` store without deleting LocalStorage (retained as recovery reserve).
+Transaksi menulis dan membaca ulang snapshot baseline, lalu menulis dan membaca ulang workspace secara menyeluruh sebelum mencatat marker. Pembatalan transaksi menggagalkan seluruh migrasi. Startup berikutnya menggunakan marker dan revisi IndexedDB. Salinan asli tetap tersedia di LocalStorage sebagai cadangan pemulihan. Apabila startup gagal, pengguna dapat memuat ulang atau mengunduh data mentah lama bila tersedia. Salinan lama mencerminkan kondisi saat migrasi. Gunakan ekspor JSON untuk menyimpan perubahan yang dibuat sesudahnya.
 
-## 4. Persistent Outbox
+## Mutasi, UI, dan backup
 
-- Utilizes `change-detection.js` to compute structural diffs (`create`, `update`, `delete` with tombstone).
-- Commits state updates and outbox entries in a **single atomic IndexedDB transaction**.
+Repository dan pengelola sesi menjalankan perintah sinkron terhadap draf yang berasal dari pembacaan terbaru di dalam transaksi IndexedDB. Pembacaan untuk tampilan memakai state dalam memori yang diperbarui setelah transaksi selesai. Transaksi baca-tulis IndexedDB menyerialkan penulisan lintas tab, termasuk perubahan majemuk seperti penghapusan berantai dan pembuatan sesi asesmen bersama penyimpanan nilai pertama. Gateway menyimpan state yang sudah diverifikasi, revisi, dan perubahan substantif dari `change-detection.js` dalam transaksi yang sama. Navigasi dan pointer UI tidak menambah antrean. Form dan auto-next asesmen menunggu konfirmasi penyimpanan.
 
-## 5. Cross-Platform Compatibility
+Ekspor JSON membaca state terkomit dari IndexedDB. Restore memvalidasi backup V8 dan versi lama, memeriksa revisi ketika konfirmasi terbuka, lalu menyimpan snapshot sebelum restore, state pengganti, dan operasi outbox dalam satu transaksi. Panel Cadangan Data menampilkan jumlah perubahan pending.
 
-- Fully compatible with browser IndexedDB, PWA desktop/iOS, Capacitor Android, and headless Node.js test environments (via in-memory fallback adapter).
+## Verifikasi
+
+Service worker v59 mencakup seluruh modul storage dan backup yang dipakai untuk startup offline. Pengujian regresi menargetkan transaksi IndexedDB melalui `fake-indexeddb`, termasuk injeksi pembatalan transaksi dan jalur penyimpanan aplikasi dengan DOM tiruan. GitHub Actions menjalankan pengujian resmi. Verifikasi perangkat fisik tetap diperlukan untuk iPhone, Capacitor Android, dan penggunaan Electron. Kapasitas dan retensi IndexedDB ditentukan oleh browser dan sistem operasi.

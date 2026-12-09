@@ -5,6 +5,27 @@ const STORAGE_KEY = "pjokTeacherAssistant.state";
 const SAFETY_SNAPSHOT_KEY = "pjokTeacherAssistant.safetySnapshot";
 
 let customStorageAdapter = null;
+let indexedReadModel;
+let workspaceDraft = null;
+
+// Synchronous repository commands run against a draft opened by the IndexedDB gateway.
+// The draft is visible only during the request callback, never while a commit is pending.
+export function setIndexedReadModel(state) {
+  indexedReadModel = state;
+}
+
+export function stageWorkspaceCommand(current, command) {
+  const draft = { state: current, changed: false, failure: null };
+  workspaceDraft = draft;
+  try {
+    const value = command();
+    if (value?.then) throw new Error("Perintah storage harus selesai dalam callback transaksi.");
+    if (draft.failure) throw draft.failure;
+    return { value, nextState: draft.changed && value?.success !== false ? draft.state : null };
+  } finally {
+    workspaceDraft = null;
+  }
+}
 
 function resolveDefaultStorage() {
   if (typeof window !== "undefined" && window.localStorage) {
@@ -636,6 +657,11 @@ export function loadStateWithStatus() {
 }
 
 export function loadState() {
+  if (workspaceDraft || indexedReadModel !== undefined) {
+    const state = workspaceDraft?.state ?? indexedReadModel;
+    if (!state) throw new Error("IndexedDB belum siap.");
+    return JSON.parse(JSON.stringify(state));
+  }
   const inspection = inspectStoredStorage();
 
   if (inspection.status === "empty") {
@@ -794,6 +820,22 @@ function buildStaleConflictResponse(inspection, error) {
 }
 
 export function saveState(state, options = {}) {
+  if (workspaceDraft) {
+    const revision = workspaceDraft.state._storageRevision;
+    const expected = options.expectedRevision ?? state?._storageRevision;
+    if (expected !== revision) {
+      const error = new Error("Revisi draf penyimpanan tidak cocok.");
+      workspaceDraft.failure = error;
+      return { success: false, staleConflict: true, error };
+    }
+    const next = normalizeState({ ...state, _storageRevision: revision });
+    workspaceDraft.state = next;
+    workspaceDraft.changed = true;
+    return { ...next, success: true, revision, error: null };
+  }
+  if (indexedReadModel !== undefined) {
+    return { success: false, error: new Error("Penulisan memerlukan transaksi IndexedDB.") };
+  }
   const forceWrite = Boolean(options && options.force);
 
   if (!forceWrite && state && state._storageReadOnly === true) {
@@ -1255,6 +1297,9 @@ export function verifyPersistedIntegrity(candidate, readBack) {
 }
 
 export function replaceState(state) {
+  if (indexedReadModel !== undefined) {
+    return { success: false, error: new Error("Pemulihan memerlukan transaksi IndexedDB.") };
+  }
   let previousRaw = null;
   let currentRevision = 0;
   try {

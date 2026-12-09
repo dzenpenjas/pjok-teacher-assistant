@@ -271,7 +271,7 @@ export function renderActivityPanel(context) {
         if (act.status === "active") nextStatus = "completed";
         else if (act.status === "completed") nextStatus = "pending";
         if (context.onUpdateActivity) {
-          context.onUpdateActivity(act.id, { ...act, status: nextStatus });
+          context.onUpdateActivity(act.id, { status: nextStatus });
         }
       });
 
@@ -344,11 +344,11 @@ export function renderActivityPanel(context) {
   submitBtn.type = "submit";
 
   form.append(nameField, typeField, durField, notesField, submitBtn);
-  form.addEventListener("submit", (e) => {
+  form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const data = Object.fromEntries(new FormData(form).entries());
     if (context.onCreateActivity) {
-      context.onCreateActivity({
+      let result = context.onCreateActivity({
         sessionId,
         name: data.name,
         type: data.type,
@@ -356,6 +356,8 @@ export function renderActivityPanel(context) {
         notes: data.notes || "",
         status: "pending"
       });
+      if (result?.then) result = await result;
+      if (result?.success === false) return;
     }
     form.reset();
     addFormCard.open = false;

@@ -1,33 +1,99 @@
-import test from "node:test";
+import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { createInitialState } from "../src/data/schema.js";
+import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
+import { COLLECTIONS, createInitialState } from "../src/data/schema.js";
+import { createRepositoryContext } from "../src/repositories/repository-context.js";
+import { stageWorkspaceCommand } from "../src/storage/storage.js";
 import {
   openPjokDatabase,
   migrateLocalStorageToIndexedDB,
   getWorkspaceState,
+  getWorkspaceView,
+  initializeWorkspace,
+  mutateWorkspace,
   saveWorkspaceStateAtomic,
   getOutboxEntries
 } from "../src/storage/indexed-db-storage.js";
+import { exportWorkspaceBackup, restoreWorkspaceBackup } from "../src/storage/workspace-backup.js";
+import { renderClassesScreen } from "../src/ui/classes-screen.js";
+import { installReportTestEnvironment, findReportButton } from "./helpers/report-test-environment.js";
+
+const key = "pjokTeacherAssistant.state";
+
+beforeEach(() => {
+  globalThis.indexedDB = new IDBFactory();
+});
+
+function adapter(state) {
+  const raw = typeof state === "string" ? state : (state ? JSON.stringify(state) : null);
+  return { getItem: (name) => name === key ? raw : null };
+}
+
+function abortOnWrite(t, method, storeName) {
+  const original = IDBObjectStore.prototype[method];
+  let armed = true;
+  t.after(() => { IDBObjectStore.prototype[method] = original; });
+  IDBObjectStore.prototype[method] = function (...args) {
+    const request = original.apply(this, args);
+    if (armed && this.name === storeName) {
+      armed = false;
+      request.addEventListener("success", () => this.transaction.abort());
+    }
+    return request;
+  };
+}
+
+async function readSnapshot(key) {
+  const db = await openPjokDatabase();
+  try {
+    return await new Promise((resolve, reject) => {
+      const req = db.transaction("recovery").objectStore("recovery").get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  } finally {
+    db.close();
+  }
+}
 
 test("S02-1: IndexedDB connection and store initialization", async () => {
   const db = await openPjokDatabase();
   assert.ok(db, "Database connection must open successfully");
+  assert.deepEqual([...db.objectStoreNames], ["metadata", "outbox", "recovery", "workspaces"]);
+  db.close();
 });
 
-test("S02-2: Safe migration from LocalStorage to IndexedDB is idempotent and preserves state equivalence", async () => {
-  const memoryStorage = new Map();
+test("unavailable IndexedDB and a blocked upgrade report errors", async () => {
+  const factory = globalThis.indexedDB;
+  globalThis.indexedDB = undefined;
+  await assert.rejects(openPjokDatabase(), /tidak tersedia/i);
+  globalThis.indexedDB = factory;
+  const first = await openPjokDatabase();
+  first.onversionchange = null;
+  globalThis.indexedDB = { open: (name) => factory.open(name, 2) };
+  try {
+    await assert.rejects(openPjokDatabase(), /diblokir/i);
+  } finally {
+    first.close();
+    globalThis.indexedDB = factory;
+  }
+});
+
+test("S02-2: migration preserves all V8 records and context, verifies a baseline, and is idempotent", async () => {
   const initialState = {
     ...createInitialState(),
-    students: [{ id: "s1", name: "Budi Santoso", classId: "c1" }]
+    _storageRevision: 7,
+    activeAcademicYearId: "year-1",
+    activeSemesterId: "sem-1",
+    ...Object.fromEntries(Object.values(COLLECTIONS).map((name) => [name, [{ id: `${name}-1` }]])),
+    academicYears: [{ id: "year-1" }],
+    semesters: [{ id: "sem-1", academicYearId: "year-1" }],
+    classes: [{ id: "c1" }],
+    students: [{ id: "s1", name: "Budi Santoso", classId: "c1", photo: "data:image/png;base64,dGVzdA==" }],
+    assessmentResults: [{ id: "score-1", studentId: "s1", itemResults: [{ itemId: "item-1", rubricLevel: 4 }] }],
+    studentReports: [{ id: "report-1", studentId: "s1", narrative: "Perkembangan baik." }]
   };
-  memoryStorage.set("pjokTeacherAssistant.state", JSON.stringify(initialState));
-
-  const storageAdapter = {
-    getItem: (k) => memoryStorage.get(k) || null,
-    setItem: (k, v) => memoryStorage.set(k, String(v)),
-    removeItem: (k) => memoryStorage.delete(k)
-  };
-
+  const storageAdapter = adapter(initialState);
   const res1 = await migrateLocalStorageToIndexedDB({ storageAdapter });
   assert.equal(res1.success, true);
   assert.equal(res1.migrated, true);
@@ -36,20 +102,27 @@ test("S02-2: Safe migration from LocalStorage to IndexedDB is idempotent and pre
   assert.ok(wsState);
   assert.equal(wsState.students.length, 1);
   assert.equal(wsState.students[0].name, "Budi Santoso");
+  assert.deepEqual(wsState, initialState);
+  const baseline = await readSnapshot("workspace:default-workspace:baseline");
+  assert.equal(baseline.raw, storageAdapter.getItem(key));
+  assert.deepEqual(baseline.state, initialState);
+  assert.deepEqual(await getOutboxEntries(), []);
 
-  // Idempotent second run
-  const res2 = await migrateLocalStorageToIndexedDB({ storageAdapter });
+  const res2 = await migrateLocalStorageToIndexedDB({
+    storageAdapter: { getItem() { throw new Error("Already migrated"); } }
+  });
   assert.equal(res2.success, true);
   assert.equal(res2.alreadyMigrated, true);
+  assert.deepEqual(await getWorkspaceState(), initialState);
 });
 
-test("S02-3: Atomic state + outbox transaction records create, update, and delete mutations with outbox entries", async () => {
+test("S02-3: state and outbox commit together, with unique IDs and grouped tombstones", async () => {
   const prevState = {
     ...createInitialState(),
     _storageRevision: 1,
     students: [{ id: "std-1", name: "Andi", classId: "cls-1" }]
   };
-
+  await migrateLocalStorageToIndexedDB({ storageAdapter: adapter(prevState) });
   const nextState = {
     ...prevState,
     _storageRevision: 2,
@@ -59,18 +132,171 @@ test("S02-3: Atomic state + outbox transaction records create, update, and delet
     ]
   };
 
-  const saveRes = await saveWorkspaceStateAtomic({
-    workspaceId: "default-workspace",
-    prevState,
-    nextState
-  });
+  const saveRes = await saveWorkspaceStateAtomic({ workspaceId: "default-workspace", prevState, nextState });
   assert.equal(saveRes.success, true);
   assert.ok(saveRes.outboxCount >= 2);
 
   const pendingOutbox = await getOutboxEntries("default-workspace");
   assert.ok(pendingOutbox.length >= 2);
-
-  const operations = pendingOutbox.map((e) => e.operation);
+  const operations = pendingOutbox.map((entry) => entry.operation);
   assert.ok(operations.includes("update"));
   assert.ok(operations.includes("create"));
+  assert.equal(new Set(pendingOutbox.map((entry) => entry.mutationGroupId)).size, 1);
+  assert.equal(new Set(pendingOutbox.map((entry) => entry.operationId)).size, 2);
+  assert.ok(pendingOutbox.every((entry) => entry.baseRevision === 1 && entry.localRevision === 2 && entry.status === "pending"));
+  const reloaded = await import("../src/storage/indexed-db-storage.js?outbox-reload");
+  assert.deepEqual(await reloaded.getOutboxEntries(), pendingOutbox);
+});
+
+test("migration rejects corrupt, incomplete and unreadable data without creating a workspace", async () => {
+  for (const storageAdapter of [
+    adapter("{bad json"),
+    adapter({ schemaVersion: 8, students: [] }),
+    { getItem: () => { throw new Error("LocalStorage blocked"); } }
+  ]) {
+    await assert.rejects(migrateLocalStorageToIndexedDB({ storageAdapter }));
+    assert.equal(await getWorkspaceState(), null);
+    assert.equal(await readSnapshot("workspace:default-workspace:baseline"), undefined);
+  }
+});
+
+test("aborted migration leaves recovery reserve intact and can resume on reload", async (t) => {
+  abortOnWrite(t, "put", "workspaces");
+  const storageAdapter = adapter({ ...createInitialState(), students: [{ id: "s" }] });
+  const raw = storageAdapter.getItem(key);
+  await assert.rejects(migrateLocalStorageToIndexedDB({ storageAdapter }), /dibatalkan/i);
+  assert.equal(storageAdapter.getItem(key), raw);
+  assert.equal(await getWorkspaceState(), null);
+  assert.equal(await readSnapshot("workspace:default-workspace:baseline"), undefined);
+  await migrateLocalStorageToIndexedDB({ storageAdapter });
+  assert.equal((await getWorkspaceState()).students[0].id, "s");
+});
+
+test("outbox abort rolls back state, revision, and earlier entries in the transaction", async (t) => {
+  const { state } = await migrateLocalStorageToIndexedDB({ storageAdapter: adapter() });
+  abortOnWrite(t, "add", "outbox");
+  await assert.rejects(mutateWorkspace((current) => ({
+    nextState: { ...current, students: [{ id: "s1" }, { id: "s2" }] }
+  })));
+  assert.deepEqual(await getWorkspaceState(), state);
+  assert.deepEqual(await getOutboxEntries(), []);
+  assert.equal((await getWorkspaceView()).pendingCount, 0);
+});
+
+test("concurrent commands re-read the latest state and stale whole-state writes fail", async () => {
+  const { state } = await migrateLocalStorageToIndexedDB({ storageAdapter: adapter() });
+  await Promise.all(["s1", "s2"].map((id) => mutateWorkspace((current) => ({
+    nextState: { ...current, students: [...current.students, { id }] }
+  }))));
+  const current = await getWorkspaceState();
+  assert.deepEqual(current.students.map((s) => s.id).sort(), ["s1", "s2"]);
+  assert.equal(current._storageRevision, state._storageRevision + 2);
+  await assert.rejects(saveWorkspaceStateAtomic({ prevState: state, nextState: state }), /konflik revisi/i);
+  assert.deepEqual(await getWorkspaceState(), current);
+});
+
+test("repositories cascade with one mutation group while context and UI changes have distinct handling", async () => {
+  const initialState = {
+    ...createInitialState(),
+    classes: [{ id: "c" }],
+    students: [{ id: "s", classId: "c" }],
+    studentNotes: [{ id: "n", studentId: "s" }],
+    growthRecords: [{ id: "g", studentId: "s" }]
+  };
+  await migrateLocalStorageToIndexedDB({ storageAdapter: adapter(initialState) });
+  const repositories = createRepositoryContext();
+  const result = await mutateWorkspace((current) => stageWorkspaceCommand(current, () => repositories.classes.deleteCascade("c")));
+  assert.equal(result.value.success, true);
+  const deleted = await getOutboxEntries();
+  assert.deepEqual(deleted.map((entry) => entry.recordId).sort(), ["c", "g", "n", "s"]);
+  assert.equal(new Set(deleted.map((entry) => entry.mutationGroupId)).size, 1);
+  assert.ok(deleted.every((entry) => entry.operation === "delete" && entry.payload._tombstone));
+  assert.equal((await mutateWorkspace((current) => ({ nextState: { ...current, currentScreen: "classes" } }))).outboxCount, 0);
+  assert.equal((await mutateWorkspace((current) => ({ nextState: { ...current, activeSemesterId: "sem" } }))).outboxCount, 1);
+  const context = (await getOutboxEntries()).find((entry) => entry.collectionName === "academicContext");
+  assert.deepEqual(context.payload, { activeSemesterId: "sem" });
+});
+
+test("workspaces with matching business IDs have independent records, outbox, and revisions", async () => {
+  await migrateLocalStorageToIndexedDB({ storageAdapter: adapter() });
+  await initializeWorkspace("teacher-a");
+  await initializeWorkspace("teacher-b");
+  await Promise.all(["teacher-a", "teacher-b"].map((workspaceId) => mutateWorkspace((current) => ({
+    nextState: { ...current, students: [{ id: "same-record", name: workspaceId }] }
+  }), { workspaceId })));
+  const entries = await Promise.all(["teacher-a", "teacher-b"].map(getOutboxEntries));
+  assert.notEqual(entries[0][0].operationId, entries[1][0].operationId);
+  assert.deepEqual((await getWorkspaceState()).students, []);
+  assert.equal((await getWorkspaceState("teacher-a")).students[0].name, "teacher-a");
+  assert.equal((await getWorkspaceState("teacher-b")).students[0].name, "teacher-b");
+});
+
+test("backup exports committed V8 business data and restore atomically replaces it with older data", async (t) => {
+  const migrated = {
+    ...createInitialState(),
+    geminiApiKey: "private",
+    students: [{ id: "previous", accessToken: "sensitive", photo: "data:image/png;base64,AAAA" }]
+  };
+  const { state } = await migrateLocalStorageToIndexedDB({ storageAdapter: adapter(migrated) });
+  assert.equal(state.students[0].accessToken, undefined);
+  const { json } = await exportWorkspaceBackup();
+  assert.equal(JSON.parse(json).schemaVersion, 8);
+  assert.equal(JSON.parse(json).students[0].photo, migrated.students[0].photo);
+  assert.doesNotMatch(json, /private|sensitive|outbox|_storageRevision/);
+
+  const backup = JSON.stringify({ schemaVersion: 5, students: [{ id: "new" }] });
+  abortOnWrite(t, "add", "outbox");
+  await assert.rejects(restoreWorkspaceBackup(backup));
+  assert.deepEqual(await getWorkspaceState(), state);
+  assert.deepEqual(await getOutboxEntries(), []);
+  assert.equal(await readSnapshot("workspace:default-workspace:before-restore"), undefined);
+
+  await restoreWorkspaceBackup(backup);
+  const recovery = await readSnapshot("workspace:default-workspace:before-restore");
+  assert.deepEqual(recovery.state, state);
+  assert.equal((await getWorkspaceState()).students[0].id, "new");
+  const entries = await getOutboxEntries();
+  assert.ok(entries.some((item) => item.recordId === "previous" && item.payload._tombstone));
+  assert.ok(entries.some((item) => item.recordId === "new" && item.operation === "create"));
+  assert.equal(new Set(entries.map((item) => item.mutationGroupId)).size, 1);
+});
+
+test("browser app starts offline using IndexedDB, persists report drafts, and advances assessment only on commit", async (t) => {
+  const initialState = {
+    ...createInitialState(),
+    classes: [{ id: "c", name: "Kelas 1" }],
+    students: [{ id: "s1", name: "Siswa 1", classId: "c" }, { id: "s2", name: "Siswa 2", classId: "c" }],
+    assessmentDefinitions: [{ id: "d", name: "Lari", method: "numeric" }],
+    assessmentSessions: [{ id: "as", classId: "c", definitionId: "d", title: "Lari" }]
+  };
+  const environment = installReportTestEnvironment(initialState);
+  document.defaultView = window;
+  t.mock.method(globalThis, "fetch", () => { throw new Error("offline"); });
+  const { actions, storageInitialization } = await import("../src/app.js");
+  await storageInitialization;
+
+  const report = await actions.saveStudentReport({
+    studentId: "s1", classId: "c", narrative: { summary: "Draf lokal" }, status: "draft"
+  });
+  assert.equal(report.success, true);
+  assert.equal((await getWorkspaceState()).studentReports.length, 1);
+  assert.ok((await getOutboxEntries()).some((entry) => entry.collectionName === "studentReports"));
+  assert.deepEqual(environment.read(), initialState);
+
+  const classes = {
+    selectedClassId: "c", mode: "scoring", activeTab: "assessments", activeAssessmentSessionId: "as",
+    activeAssessmentStudentIndex: 0, activeAssessmentItemIndex: 0
+  };
+  const screen = renderClassesScreen({ ...(await getWorkspaceState()), uiState: { classes } }, actions);
+  const save = findReportButton(screen, "Simpan Nilai");
+  assert.ok(save);
+  screen.querySelector(".assess-num-input").value = "8";
+  abortOnWrite(t, "add", "outbox");
+  await save.click();
+  assert.equal(classes.activeAssessmentStudentIndex, 0);
+  assert.equal((await getWorkspaceState()).assessmentResults.length, 0);
+  await save.click();
+  assert.equal(classes.activeAssessmentStudentIndex, 1);
+  assert.equal((await getWorkspaceState()).assessmentResults[0].value, "8");
+  assert.equal(fetch.mock.callCount(), 0);
 });

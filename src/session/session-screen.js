@@ -338,10 +338,10 @@ export function renderSessionScreen(session, context) {
           records: context.attendanceRecords || [],
           tags: context.studentTags || [],
           onSetStatus: (studentId, status) => {
-            context.actions.setAttendanceStatus(studentId, status);
+            return context.actions.setAttendanceStatus(studentId, status);
           },
           onMarkAllPresent: (sessionId) => {
-            context.actions.markAllPresent(sessionId);
+            return context.actions.markAllPresent(sessionId);
           },
           onViewStudent: (studentId) => {
             if (context.actions.openStudentDetail) {
@@ -356,16 +356,16 @@ export function renderSessionScreen(session, context) {
           session,
           activities: context.sessionActivities || [],
           onLoadDefaultActivities: (sessionId) => {
-            context.actions.loadDefaultActivities(sessionId);
+            return context.actions.loadDefaultActivities(sessionId);
           },
           onCreateActivity: (input) => {
-            context.actions.createSessionActivity(input);
+            return context.actions.createSessionActivity(input);
           },
           onUpdateActivity: (id, input) => {
-            context.actions.updateSessionActivity(id, input);
+            return context.actions.updateSessionActivity(id, input);
           },
           onDeleteActivity: (id) => {
-            context.actions.deleteSessionActivity(id);
+            return context.actions.deleteSessionActivity(id);
           },
           onCaptureStopwatch: (seconds) => {
             sessionUi.lastCapturedStopwatchTime = seconds;
@@ -387,8 +387,9 @@ export function renderSessionScreen(session, context) {
           onCreateAssessmentSession: (input) => {
             return context.actions.createAssessmentSession(input);
           },
-          onSaveAssessmentResult: (input) => {
-            context.actions.saveAssessmentResult(input);
+          atomicAssessmentSetup: context.actions.atomicAssessmentSetup,
+          onSaveAssessmentResult: (input, assessmentSetup) => {
+            return context.actions.saveAssessmentResult(input, assessmentSetup);
           }
         })
       );
@@ -404,7 +405,7 @@ export function renderSessionScreen(session, context) {
           assessmentSessions: context.assessmentSessions || [],
           assessmentDefinitions: context.assessmentDefinitions || [],
           onUpdateSessionNotes: (sessionId, notes) => {
-            context.actions.updateSessionNotes(sessionId, notes);
+            return context.actions.updateSessionNotes(sessionId, notes);
           },
           onFinishSession: (sessionId) => {
             return context.actions.finishSession(sessionId);

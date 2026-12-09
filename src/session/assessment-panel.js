@@ -349,23 +349,25 @@ export function renderAssessmentPanel(context) {
     scoringContainer.append(studentList);
   }
 
-  function saveResult(payload) {
+  async function saveResult(payload) {
     if (isReadOnly) return;
     if (!activeDefinition) return;
 
     let targetAssessSess = activeAssessSess;
-    if (!targetAssessSess && context.onCreateAssessmentSession) {
-      targetAssessSess = context.onCreateAssessmentSession({
-        sessionId: session.id,
-        definitionId: activeDefinition.id,
-        classId: session.classId,
-        date: session.date,
-        title: `Penilaian ${activeDefinition.name}`,
-        purpose: activeDefinition.purpose,
-        materials: activeDefinition.materials,
-        questions: activeDefinition.questions,
-        instructions: activeDefinition.instructions
-      });
+    const setup = !targetAssessSess ? {
+      sessionId: session.id,
+      definitionId: activeDefinition.id,
+      classId: session.classId,
+      date: session.date,
+      title: `Penilaian ${activeDefinition.name}`,
+      purpose: activeDefinition.purpose,
+      materials: activeDefinition.materials,
+      questions: activeDefinition.questions,
+      instructions: activeDefinition.instructions
+    } : null;
+    if (setup && !context.atomicAssessmentSetup && context.onCreateAssessmentSession) {
+      targetAssessSess = context.onCreateAssessmentSession(setup);
+      if (targetAssessSess?.then) targetAssessSess = await targetAssessSess;
       if (!targetAssessSess || !targetAssessSess.id) {
         return;
       }
@@ -373,13 +375,13 @@ export function renderAssessmentPanel(context) {
     }
 
     if (context.onSaveAssessmentResult) {
-      context.onSaveAssessmentResult({
+      return context.onSaveAssessmentResult({
         ...payload,
         sessionId: session.id,
         definitionId: activeDefinition.id,
         assessmentSessionId: targetAssessSess?.id || "",
         recordedAt: new Date().toISOString()
-      });
+      }, context.atomicAssessmentSetup ? setup : undefined);
     }
   }
 

@@ -34,10 +34,11 @@ function createOptions(items, placeholder) {
 }
 
 function submitForm(form, action) {
-  form.addEventListener("submit", (event) => {
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (typeof action === "function") {
-      const res = action(formToObject(form));
+      let res = action(formToObject(form));
+      if (res?.then) res = await res;
       if (res && res.success === false) {
         return;
       }
@@ -352,7 +353,7 @@ function openEditStudentModal(student, data, actions) {
     actionsRow
   );
 
-  form.addEventListener("submit", (e) => {
+  form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const values = formToObject(form);
     const updated = {
@@ -363,8 +364,9 @@ function openEditStudentModal(student, data, actions) {
     if (typeof values.photo === "string") {
       updated.photo = values.photo;
     }
-    actions.updateStudent(student.id, updated);
-    backdrop.remove();
+    let result = actions.updateStudent(student.id, updated);
+    if (result?.then) result = await result;
+    if (result?.success !== false) backdrop.remove();
   });
 
   modal.append(header, form);
@@ -523,7 +525,10 @@ function assessmentSection(data, actions) {
 
   submitForm(form, (values) => {
     if (actions.createAssessmentDefinition) {
-      actions.createAssessmentDefinition(values);
+      const result = actions.createAssessmentDefinition(values);
+      return result?.then
+        ? result.then((saved) => ({ success: Boolean(saved) }))
+        : { success: Boolean(result) };
     }
   });
 

@@ -297,7 +297,8 @@ export function renderAssessmentImportModal({
         confirmBtn.style.cursor = "not-allowed";
       }
 
-      confirmBtn.addEventListener("click", () => {
+      confirmBtn.addEventListener("click", async () => {
+        if (confirmBtn.disabled) return;
         const result = executeAssessmentPackageImport({
           packageData: parsedPackage,
           targetClassId: classRoom?.id,
@@ -306,12 +307,18 @@ export function renderAssessmentImportModal({
         });
 
         if (result.success && onImport) {
-          onImport({
+          confirmBtn.disabled = true;
+          let saved = onImport({
             newDefinitions: result.newDefinitions,
             newSessions: result.newSessions,
             count: result.importedCount,
             results: result.results
           });
+          if (saved?.then) saved = await saved;
+          if (saved?.success === false) {
+            confirmBtn.disabled = false;
+            return;
+          }
         }
         modalOverlay.remove();
       });

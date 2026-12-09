@@ -1,4 +1,4 @@
-import { APP_SCHEMA_VERSION } from "../data/schema.js";
+import { APP_SCHEMA_VERSION, DEFAULT_APP_STATE } from "../data/schema.js";
 import { loadState, replaceState } from "./storage.js";
 import {
   detectSubstantialChanges,
@@ -60,6 +60,12 @@ const CREDENTIAL_AND_RUNTIME_KEYS = new Set([
   "sessionToken",
   "password",
   "secret",
+  "geminiModelCatalog",
+  "geminiModelPrefs",
+  "geminiModelCompat",
+  "geminiRateCooldown",
+  "backupMetadata",
+  "outbox",
   "_storageRevision",
   "_storageStatus",
   "_storageReadOnly",
@@ -75,26 +81,40 @@ const CREDENTIAL_AND_RUNTIME_KEYS = new Set([
   "revision"
 ]);
 
-function stripSensitiveAndRuntimeFields(value) {
+function stripSensitiveAndRuntimeFields(value, preserveRecordFields = false) {
   if (Array.isArray(value)) {
-    return value.map((item) => stripSensitiveAndRuntimeFields(item));
+    return value.map((item) => stripSensitiveAndRuntimeFields(item, preserveRecordFields));
   }
   if (!value || typeof value !== "object") {
     return value;
   }
   const clean = {};
   for (const [key, val] of Object.entries(value)) {
-    if (CREDENTIAL_AND_RUNTIME_KEYS.has(key) || /apiKey|accessToken|refreshToken|authToken|password/i.test(key)) {
+    const runtimeRecordField = preserveRecordFields && [
+      "success", "error", "staleConflict", "readFailureBlocked", "rolledBack",
+      "rollbackVerified", "rollbackConflict", "rollbackError", "revision"
+    ].includes(key);
+    if ((!runtimeRecordField && CREDENTIAL_AND_RUNTIME_KEYS.has(key)) ||
+        /apiKey|accessToken|refreshToken|authToken|password/i.test(key)) {
       continue;
     }
-    clean[key] = stripSensitiveAndRuntimeFields(val);
+    Object.defineProperty(clean, key, {
+      value: stripSensitiveAndRuntimeFields(val, preserveRecordFields), enumerable: true,
+      writable: true, configurable: true
+    });
   }
   return clean;
 }
 
+export function extractWorkspaceState(state) {
+  const entries = Object.keys(DEFAULT_APP_STATE)
+    .filter((key) => Object.hasOwn(state, key))
+    .map((key) => [key, stripSensitiveAndRuntimeFields(state[key], true)]);
+  return Object.fromEntries(entries);
+}
+
 // --- 2. BACKUP EXPORT (Pure generation, does NOT mark remote destination backup as done) ---
-export function exportStateAsJson() {
-  const state = loadState();
+export function exportStateAsJson(state = loadState()) {
   if (
     state?._storageReadOnly === true ||
     state?._storageStatus === "storage_unavailable" ||

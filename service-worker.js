@@ -27,6 +27,7 @@ const APP_ASSETS = [
   "./src/storage/backup.js",
   "./src/storage/change-detection.js",
   "./src/storage/indexed-db-storage.js",
+  "./src/storage/workspace-backup.js",
   "./src/storage/storage.js",
   "./src/repositories/academic-year-repository.js",
   "./src/repositories/base-repository.js",

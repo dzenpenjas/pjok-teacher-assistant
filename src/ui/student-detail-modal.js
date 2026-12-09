@@ -55,12 +55,13 @@ export function renderStudentDetailModal(studentId, context, onClose) {
     e.stopPropagation();
     openCameraModal({
       title: `Foto: ${student.name}`,
-      onCapture: (newPhoto) => {
+      onCapture: async (newPhoto) => {
         if (context.actions?.updateStudent) {
-          const result = context.actions.updateStudent(student.id, {
+          let result = context.actions.updateStudent(student.id, {
             ...student,
             photo: newPhoto
           });
+          if (result?.then) result = await result;
           if (result?.success === true) {
             const updatedAvatar = createStudentAvatar({ ...student, photo: newPhoto }, "modal-avatar profile-avatar-main");
             avatar.replaceWith(updatedAvatar);
@@ -106,7 +107,8 @@ export function renderStudentDetailModal(studentId, context, onClose) {
       return;
     }
     if (context.actions?.deleteStudent) {
-      const result = context.actions.deleteStudent(student.id, true);
+      let result = context.actions.deleteStudent(student.id, true);
+      if (result?.then) result = await result;
       if (result && result.success) {
         if (typeof onClose === "function") {
           onClose();
@@ -192,11 +194,11 @@ export function renderStudentDetailModal(studentId, context, onClose) {
   saveBtn.type = "submit";
   idForm.append(saveBtn);
 
-  idForm.addEventListener("submit", (e) => {
+  idForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const data = formToObject(idForm);
     if (context.actions?.updateStudent) {
-      const result = context.actions.updateStudent(student.id, {
+      let result = context.actions.updateStudent(student.id, {
         ...student,
         name: data.name?.trim() || student.name,
         classId: data.classId || student.classId,
@@ -204,6 +206,7 @@ export function renderStudentDetailModal(studentId, context, onClose) {
         gender: data.gender || student.gender,
         birthDate: data.birthDate || ""
       });
+      if (result?.then) result = await result;
       if (result?.success === true) {
         showToast("Profil tersimpan");
         return;
@@ -494,14 +497,15 @@ export function renderStudentDetailModal(studentId, context, onClose) {
     submit.type = "submit";
 
     form.append(input, typeSelect, submit);
-    form.addEventListener("submit", (e) => {
+    form.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (context.actions?.createObservation) {
-        const res = context.actions.createObservation({
+        let res = context.actions.createObservation({
           studentId: student.id,
           text: input.value.trim(),
           type: typeSelect.value
         });
+        if (res?.then) res = await res;
         if (res && res.success === false) {
           return;
         }
