@@ -1,0 +1,44 @@
+name: Supabase SQL Contract Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'supabase/**'
+      - '.github/workflows/supabase-sql-tests.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'supabase/**'
+      - '.github/workflows/supabase-sql-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  supabase-sql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - uses: supabase/setup-cli@1dedf2c611547ede7232d26866dd3c56ab903bbb
+        with:
+          version: 3.5.0
+
+      - name: Start disposable Supabase
+        run: supabase start --exclude studio,storage-api,postgres-meta,edge-runtime,logflare,vector,inbucket
+
+      - name: Apply migrations and run SQL contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          eval "$(supabase status -o env)"
+          supabase db reset --no-seed
+          psql "$DB_URL" -v ON_ERROR_STOP=1 -f supabase/tests/s04_supabase_security.sql
+          DATABASE_URL="$DB_URL" bash supabase/tests/s04_cursor_concurrency_ci.sh
+
+      - name: Stop disposable Supabase
+        if: always()
+        run: supabase stop --no-backup
