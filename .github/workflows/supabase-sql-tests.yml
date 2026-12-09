@@ -35,7 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           eval "$(supabase status -o env)"
-          supabase db reset --local --no-seed
+          supabase db reset --no-seed
           psql "$DB_URL" -v ON_ERROR_STOP=1 -f supabase/tests/s04_supabase_security.sql
           DATABASE_URL="$DB_URL" bash supabase/tests/s04_cursor_concurrency_ci.sh
 
