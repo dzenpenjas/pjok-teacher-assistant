@@ -134,9 +134,9 @@ test('discoverGeminiModels paginates, filters eligible generateContent models, a
 
   const ids = catalog.models.map((m) => m.id);
   assert.deepEqual(ids, [
+    'gemini-2.5-flash-lite',
     'gemini-3.8-flash',
     'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
     'gemini-2.5-pro'
   ]);
 
@@ -167,7 +167,7 @@ test('discoverGeminiModels paginates, filters eligible generateContent models, a
   assert.equal(storage.getItem(MODEL_CATALOG_CACHE_KEY), null);
 });
 
-test('resolveGeminiModel prefers stable Flash in auto mode and honors strict selection in manual mode', () => {
+test('auto mode prefers stable Flash-Lite at cold start, retains its last success, and honors manual selection', () => {
   const storage = createMemoryStorage();
   globalThis.window = { localStorage: storage };
   globalThis.localStorage = storage;
@@ -181,11 +181,23 @@ test('resolveGeminiModel prefers stable Flash in auto mode and honors strict sel
     ]
   };
 
-  // Auto mode picks stable Flash even when Pro / Flash-Lite exist
+  // Cached ranking values and the default id cannot override a compatible Flash-Lite cold start.
   const autoResolved = resolveGeminiModel({ apiKey: key, catalog, prefs: { mode: 'auto' } });
-  assert.equal(autoResolved.modelId, 'gemini-2.5-flash');
+  assert.equal(autoResolved.modelId, 'gemini-2.5-flash-lite');
   assert.equal(autoResolved.mode, 'auto');
   assert.equal(autoResolved.isAvailable, true);
+  const lastSuccess = resolveGeminiModel({
+    apiKey: key,
+    catalog,
+    prefs: { mode: 'auto', lastSuccessfulModelId: 'gemini-2.5-flash-lite' }
+  });
+  assert.equal(lastSuccess.modelId, 'gemini-2.5-flash-lite');
+  const lastFlashSuccess = resolveGeminiModel({
+    apiKey: key,
+    catalog,
+    prefs: { mode: 'auto', lastSuccessfulModelId: 'gemini-2.5-flash' }
+  });
+  assert.equal(lastFlashSuccess.modelId, 'gemini-2.5-flash');
 
   // Manual mode preserves explicit choice strictly
   const manualAvailable = resolveGeminiModel({
@@ -325,6 +337,87 @@ test('payload 400 never switches model; model compatibility 400/404 performs sin
   assert.ok(storage.getItem(MODEL_PREFS_STORAGE_KEY));
 });
 
+test('report auto mode retries 503 once, falls back once, and retains the successful model', async () => {
+  const storage = createMemoryStorage();
+  globalThis.window = { localStorage: storage };
+  globalThis.localStorage = storage;
+  const key = 'synthetic-report-fallback-key';
+  setGeminiApiKey(key);
+  storage.setItem(MODEL_CATALOG_CACHE_KEY, JSON.stringify({
+    keyFingerprint: computeApiKeyFingerprint(key),
+    fetchedAt: new Date().toISOString(),
+    expiresAt: Date.now() + MODEL_CATALOG_TTL_MS,
+    models: [
+      { id: DEFAULT_GEMINI_MODEL, supportsJsonMode: true, inputTokenLimit: 100000, outputTokenLimit: 8192 },
+      { id: 'gemini-2.5-flash', supportsJsonMode: true, inputTokenLimit: 100000, outputTokenLimit: 8192 }
+    ]
+  }));
+  const endpoints = [];
+  globalThis.fetch = async (url) => {
+    endpoints.push(url);
+    if (endpoints.length <= 2) {
+      return Response.json({ error: { status: 'UNAVAILABLE', message: 'Temporary provider outage' } }, { status: 503 });
+    }
+    return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ growth: 'Tumbuh sesuai hasil pengukuran.' }) }] } }] });
+  };
+
+  const draft = await generateStudentReportWithAI({
+    apiKey: key,
+    reportContext: { selectedSections: { learning: false, growth: true } },
+    retryOptions: { backoffMs: [1, 1, 1], maxRetries: 3, maxJitterMs: 0, timeoutMs: 1000 },
+    queueOptions: { pacingMs: 0 }
+  });
+  assert.deepEqual(endpoints.map((url) => url.match(/models\/([^:]+)/)[1]), [
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_MODEL,
+    'gemini-2.5-flash'
+  ]);
+  assert.deepEqual(draft._aiMetadata.attemptedModels, [DEFAULT_GEMINI_MODEL, 'gemini-2.5-flash']);
+  assert.equal(draft._aiMetadata.model, 'gemini-2.5-flash');
+  assert.equal(getGeminiModelPreferences(key).lastSuccessfulModelId, 'gemini-2.5-flash');
+});
+
+test('report auto mode falls back after timeout without retrying the timed-out model', async () => {
+  const storage = createMemoryStorage();
+  globalThis.window = { localStorage: storage };
+  globalThis.localStorage = storage;
+  const key = 'synthetic-report-timeout-key';
+  setGeminiApiKey(key);
+  storage.setItem(MODEL_CATALOG_CACHE_KEY, JSON.stringify({
+    keyFingerprint: computeApiKeyFingerprint(key),
+    fetchedAt: new Date().toISOString(),
+    expiresAt: Date.now() + MODEL_CATALOG_TTL_MS,
+    models: [
+      { id: DEFAULT_GEMINI_MODEL, supportsJsonMode: true, inputTokenLimit: 100000, outputTokenLimit: 8192 },
+      { id: 'gemini-2.5-flash', supportsJsonMode: true, inputTokenLimit: 100000, outputTokenLimit: 8192 }
+    ]
+  }));
+  const endpoints = [];
+  globalThis.fetch = async (url, options) => {
+    endpoints.push(url);
+    if (url.includes(DEFAULT_GEMINI_MODEL)) {
+      return new Promise((_resolve, reject) => {
+        options.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+      });
+    }
+    return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ growth: 'Tumbuh sesuai hasil pengukuran.' }) }] } }] });
+  };
+
+  const draft = await generateStudentReportWithAI({
+    apiKey: key,
+    reportContext: { selectedSections: { learning: false, growth: true } },
+    retryOptions: { backoffMs: [1], maxRetries: 1, maxJitterMs: 0, timeoutMs: 10 },
+    queueOptions: { pacingMs: 0 }
+  });
+  assert.deepEqual(endpoints.map((url) => url.match(/models\/([^:]+)/)[1]), [DEFAULT_GEMINI_MODEL, 'gemini-2.5-flash']);
+  assert.deepEqual(draft._aiMetadata.attemptedModels, [DEFAULT_GEMINI_MODEL, 'gemini-2.5-flash']);
+  assert.match(draft._aiMetadata.fallbackReason, /timeout/);
+});
+
 test('parseRetryAfterSeconds, QUOTA_EXHAUSTED, and isModelCompatibilityHttpError classify accurately', () => {
   assert.equal(parseRetryAfterSeconds('45'), 45);
   assert.equal(parseRetryAfterSeconds(null), null);
@@ -335,7 +428,7 @@ test('parseRetryAfterSeconds, QUOTA_EXHAUSTED, and isModelCompatibilityHttpError
   assert.equal(isModelCompatibilityHttpError({ httpStatus: 404, googleStatus: 'NOT_FOUND' }), true);
 });
 
-test('batch keeps active model locked, stops on QUOTA_EXHAUSTED without model switch, and consent recovery resumes remaining students with aiMetadata', async () => {
+test('batch pauses on quota without rotation and retains an automatic fallback for later students', async () => {
   console.error = () => {};
   const classId = 'class-recovery-1';
   const source = createInitialState();
@@ -421,7 +514,7 @@ test('batch keeps active model locked, stops on QUOTA_EXHAUSTED without model sw
     assert.equal(findReportButton(screen, 'Gunakan Model Alternatif'), undefined);
   }
 
-  // Part B: Exhausted 503 pauses batch -> user consents to alternative model -> skips stu-1 (already Berhasil), persists aiMetadata cleanly, backup remains valid
+  // Part B: A transient 503 retries the same model once, then succeeds on one alternate.
   {
     const env = installReportTestEnvironment(structuredClone(source));
     setGeminiApiKey('synthetic-consent-key');
@@ -450,9 +543,9 @@ test('batch keeps active model locked, stops on QUOTA_EXHAUSTED without model sw
     const calls = [];
 
     globalThis.fetch = async (url, opts) => {
-      const context = JSON.parse(JSON.parse(opts.body).contents[0].parts[0].text.split('Data ReportContext siswa:\n')[1].split('\n\nPRINSIP SINTESIS')[0]);
-      calls.push({ url, studentId: context.student.id });
-      if (url.includes(DEFAULT_GEMINI_MODEL) && context.student.id === 'stu-2') {
+      JSON.parse(JSON.parse(opts.body).contents[0].parts[0].text.split('Data ReportContext siswa:\n')[1].split('\n\nPRINSIP SINTESIS')[0]);
+      calls.push({ url });
+      if (url.includes(DEFAULT_GEMINI_MODEL) && calls.length >= 2 && calls.length <= 3) {
         return Response.json({ error: { status: 'UNAVAILABLE', message: 'Temporary 503 outage' } }, { status: 503 });
       }
       return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(narrative) }] } }] });
@@ -466,23 +559,11 @@ test('batch keeps active model locked, stops on QUOTA_EXHAUSTED without model sw
     await findReportButton(screen, 'Generate Semua Laporan').click();
     await waitForReportBatch(ui);
 
-    // Locked on DEFAULT_GEMINI_MODEL during initial batch: did not auto-switch mid-batch
-    assert.equal(ui.batchState.successCount, 1);
-    assert.equal(ui.batchState.failedCount, 1);
-    assert.equal(ui.batchState.unprocessedCount, 1);
-    assert.equal(ui.batchState.modelRecovery?.canOfferModelSwitch, true);
-    assert.ok(calls.every((c) => c.url.includes(DEFAULT_GEMINI_MODEL)));
-
-    const consentBtn = findReportButton(screen, 'Gunakan Model Alternatif & Lanjutkan');
-    assert.ok(consentBtn);
-
-    const callsBeforeConsent = calls.length;
-    await consentBtn.click();
-    await waitForReportBatch(ui);
-
-    const resumedCalls = calls.slice(callsBeforeConsent);
-    assert.deepEqual(resumedCalls.map((c) => c.studentId), ['stu-2', 'stu-3']);
-    assert.ok(resumedCalls.every((c) => c.url.includes('gemini-2.5-flash')));
+    assert.equal(ui.batchState.successCount, 3);
+    assert.equal(ui.batchState.failedCount, 0);
+    assert.equal(ui.batchState.unprocessedCount, 0);
+    assert.deepEqual(calls.slice(0, 3).map((c) => c.url.includes(DEFAULT_GEMINI_MODEL)), [true, true, true]);
+    assert.ok(calls.slice(3).every((c) => c.url.includes('gemini-2.5-flash')));
     assert.equal(ui.batchState.successCount, 3);
     assert.equal(ui.batchState.failedCount, 0);
     assert.equal(ui.batchState.unprocessedCount, 0);

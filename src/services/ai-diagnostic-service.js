@@ -4,6 +4,7 @@
  * and anonymized human-readable diagnostic text formatting.
  */
 import {
+  DEFAULT_GEMINI_MODEL,
   classifyRateLimit,
   isModelCompatibilityHttpError,
   parseRetryAfterSeconds
@@ -325,8 +326,8 @@ export function createGeminiHttpError({
   httpStatus,
   responseText = "",
   responseHeaders = null,
-  apiModel = "gemini-3.8-flash",
-  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+  apiModel = DEFAULT_GEMINI_MODEL,
+  apiEndpoint = `v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`,
   requestBytes = null,
   requestChars = null,
   apiKey = "",
@@ -460,8 +461,8 @@ export function createGeminiHttpError({
 
 export function createGeminiMissingApiKeyError({
   feature = "AI",
-  apiModel = "gemini-3.8-flash",
-  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent"
+  apiModel = DEFAULT_GEMINI_MODEL,
+  apiEndpoint = `v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`
 } = {}) {
   const error = new Error("API key is required");
   error.code = "AUTH_ERROR";
@@ -475,15 +476,17 @@ export function createGeminiMissingApiKeyError({
 export function createGeminiTransportError({
   aborted = false,
   feature = "AI",
-  apiModel = "gemini-3.8-flash",
-  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+  apiModel = DEFAULT_GEMINI_MODEL,
+  apiEndpoint = `v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`,
   requestBytes = null,
   requestChars = null,
-  elapsedMs = null
+  elapsedMs = null,
+  timeoutMs = PER_ATTEMPT_TIMEOUT_MS
 } = {}) {
+  const timeoutSeconds = Math.max(1, Math.ceil(Number(timeoutMs) / 1000));
   const error = new Error(
     aborted
-      ? "AI request timed out after 60 seconds"
+      ? `AI request timed out after ${timeoutSeconds} seconds`
       : "Koneksi ke Gemini gagal."
   );
   error.code = aborted ? "AI_REQUEST_TIMEOUT" : "NETWORK_ERROR";
@@ -498,8 +501,8 @@ export function createGeminiTransportError({
 
 export function createBatchCancelledError({
   feature = "AI",
-  apiModel = "gemini-3.8-flash",
-  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+  apiModel = DEFAULT_GEMINI_MODEL,
+  apiEndpoint = `v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`,
   requestBytes = null,
   requestChars = null,
   attemptCount = 0,
@@ -565,8 +568,8 @@ export async function executeGeminiWithRetry({
   serializedBody,
   requestBytes = null,
   requestChars = null,
-  apiModel = "gemini-3.8-flash",
-  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+  apiModel = DEFAULT_GEMINI_MODEL,
+  apiEndpoint = `v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`,
   feature = "AI",
   redactStrings = [],
   onDiagnosticStage,
@@ -712,7 +715,8 @@ export async function executeGeminiWithRetry({
         apiEndpoint,
         requestBytes,
         requestChars,
-        elapsedMs: attemptDurationMs
+        elapsedMs: attemptDurationMs,
+        timeoutMs
       });
 
       attemptHistory.push({
@@ -730,7 +734,7 @@ export async function executeGeminiWithRetry({
       transportErr.attemptHistory = [...attemptHistory];
       transportErr.totalElapsedMs = Date.now() - overallStartedAt;
       transportErr.stopReason = transportErr.code === "AI_REQUEST_TIMEOUT"
-        ? "Batas waktu permintaan (60 detik) tercapai"
+        ? `Batas waktu permintaan (${Math.max(1, Math.ceil(timeoutMs / 1000))} detik) tercapai`
         : "Kendala koneksi jaringan";
       throw transportErr;
     } finally {
@@ -879,8 +883,8 @@ export function createGeminiInvalidResponseError(
   {
     httpStatus = 200,
     feature = "AI",
-    apiModel = "gemini-3.8-flash",
-    apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+    apiModel = DEFAULT_GEMINI_MODEL,
+    apiEndpoint = `v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`,
     requestBytes = null,
     requestChars = null,
     elapsedMs = null,
@@ -942,8 +946,8 @@ export function buildAiDiagnosticSnapshot({
   responseReceivedAt = null,
   elapsedMs = null,
   totalElapsedMs = null,
-  apiModel = "gemini-3.8-flash",
-  apiEndpoint = "v1beta/models/gemini-3.8-flash:generateContent",
+  apiModel = DEFAULT_GEMINI_MODEL,
+  apiEndpoint = `v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`,
   requestBytes = null,
   requestChars = null,
   attemptCount = null,
@@ -1040,7 +1044,8 @@ function formatAttemptHistoryText(attemptHistory) {
       : (item?.errorCode || "ERR");
     const durPart = item?.durationMs != null ? `${item.durationMs}ms` : "-";
     const waitPart = item?.retryWaitMs != null ? `, tunggu ${Math.round(item.retryWaitMs / 1000)}s` : "";
-    return `#${attemptNo} ${statusPart} (${durPart}${waitPart})`;
+    const modelPart = item?.modelId ? `${item.modelId} ` : "";
+    return `#${attemptNo} ${modelPart}${statusPart} (${durPart}${waitPart})`;
   }).join(" | ");
 }
 
@@ -1068,16 +1073,16 @@ export function formatAiDiagnosticText(diag) {
   }
 
   const httpStatus = diag.httpStatus != null ? String(diag.httpStatus) : "-";
-  const googleStatus = diag.googleStatus || (diag.lastFailure?.googleStatus) || "-";
-  const rawGoogleMsg = diag.googleMessage || diag.lastFailure?.googleMessage || "";
+  const googleStatus = diag.googleStatus || "-";
+  const rawGoogleMsg = diag.googleMessage || "";
   const googleMessage = rawGoogleMsg ? sanitizeDiagnosticErrorMessage(rawGoogleMsg) : "-";
   const errorCode = diag.errorCode || "-";
   const rawError = diag.errorMessage || "-";
-  const retryAfterSeconds = diag.retryAfterSeconds ?? diag.lastFailure?.retryAfterSeconds ?? null;
-  const rateLimitCategory = diag.rateLimitCategory || diag.lastFailure?.rateLimitCategory || null;
-  const compatibilityLevel = diag.compatibilityLevel || diag.lastFailure?.compatibilityLevel || "-";
-  const discoveryStatus = diag.discoveryStatus || diag.lastFailure?.discoveryStatus || "-";
-  const cooldownWaitMs = diag.cooldownWaitMs ?? diag.lastFailure?.cooldownWaitMs ?? null;
+  const retryAfterSeconds = diag.retryAfterSeconds ?? null;
+  const rateLimitCategory = diag.rateLimitCategory || null;
+  const compatibilityLevel = diag.compatibilityLevel || "-";
+  const discoveryStatus = diag.discoveryStatus || "-";
+  const cooldownWaitMs = diag.cooldownWaitMs ?? null;
   const friendlyError = getFriendlyErrorMessage(
     diag.errorCode,
     diag.errorMessage,
@@ -1086,38 +1091,34 @@ export function formatAiDiagnosticText(diag) {
     rawGoogleMsg,
     {
       retryAfterSeconds,
-      isQuotaExhausted: diag.isQuotaExhausted || diag.lastFailure?.isQuotaExhausted,
+      isQuotaExhausted: diag.isQuotaExhausted,
       rateLimitCategory
     }
   );
   const sanitizedError = sanitizeDiagnosticErrorMessage(rawError);
 
-  const apiModel = diag.actualModel || diag.apiModel || (diag.lastFailure?.actualModel || diag.lastFailure?.apiModel) || "gemini-3.8-flash";
-  const requestedModel = diag.requestedModel || (diag.lastFailure?.requestedModel) || apiModel;
-  const modelSelectionMode = diag.modelSelectionMode || (diag.lastFailure?.modelSelectionMode) || "-";
-  const modelSwitchReason = diag.modelSwitchReason || (diag.lastFailure?.modelSwitchReason) || "-";
-  const batchRecoveryStatus = diag.batchRecoveryStatus || (diag.lastFailure?.batchRecoveryStatus) || "-";
-  const apiEndpoint = diag.apiEndpoint || (diag.lastFailure?.apiEndpoint) || `v1beta/models/${apiModel}:generateContent`;
+  const apiModel = diag.actualModel || diag.apiModel || "unknown";
+  const requestedModel = diag.requestedModel || apiModel;
+  const modelSelectionMode = diag.modelSelectionMode || "-";
+  const modelSwitchReason = diag.fallbackReason || diag.modelSwitchReason || "-";
+  const batchRecoveryStatus = diag.batchRecoveryStatus || "-";
+  const apiEndpoint = diag.apiEndpoint || `v1beta/models/${apiModel}:generateContent`;
   const requestBytes = diag.requestBytes != null
     ? `${diag.requestBytes} bytes (${diag.requestChars || diag.requestBytes} karakter)`
-    : (diag.lastFailure?.requestBytes != null
-        ? `${diag.lastFailure.requestBytes} bytes (${diag.lastFailure.requestChars || diag.lastFailure.requestBytes} karakter)`
-        : "-");
-  const failureStage = diag.failureStage || (diag.lastFailure?.stage) || (diag.stage === BATCH_STAGES.ERROR || diag.stage === BATCH_STAGES.BATCH_HALTED ? diag.stage : "-");
+    : "-";
+  const failureStage = diag.failureStage || (diag.stage === BATCH_STAGES.ERROR || diag.stage === BATCH_STAGES.BATCH_HALTED ? diag.stage : "-");
   const consecutiveCount = diag.consecutiveHttp400Count != null
     ? diag.consecutiveHttp400Count
-    : (diag.lastFailure?.consecutiveHttp400Count != null ? diag.lastFailure.consecutiveHttp400Count : 0);
+    : 0;
 
-  const attemptHistory = (Array.isArray(diag.attemptHistory) && diag.attemptHistory.length)
-    ? diag.attemptHistory
-    : (Array.isArray(diag.lastFailure?.attemptHistory) ? diag.lastFailure.attemptHistory : []);
-  const attemptCount = diag.attemptCount ?? diag.lastFailure?.attemptCount ?? (attemptHistory.length || null);
-  const retryCount = diag.retryCount ?? diag.lastFailure?.retryCount ?? (attemptCount != null ? Math.max(0, attemptCount - 1) : null);
+  const attemptHistory = Array.isArray(diag.attemptHistory) ? diag.attemptHistory : [];
+  const attemptCount = diag.attemptCount ?? (attemptHistory.length || null);
+  const retryCount = diag.retryCount ?? (attemptCount != null ? Math.max(0, attemptCount - 1) : null);
   const attemptSummary = attemptCount != null
     ? `${attemptCount} (${retryCount || 0} percobaan ulang)`
     : "-";
   const historyText = formatAttemptHistoryText(attemptHistory);
-  const rawStopReason = diag.stopReason || diag.lastFailure?.stopReason || "";
+  const rawStopReason = diag.stopReason || "";
   const stopReasonText = rawStopReason ? sanitizeDiagnosticErrorMessage(rawStopReason) : "-";
 
   const queueStatusText = diag.queueStatus || (diag.stage === BATCH_STAGES.QUEUE_WAITING
@@ -1126,10 +1127,14 @@ export function formatAiDiagnosticText(diag) {
       ? "PACING_WAIT"
       : diag.stage === BATCH_STAGES.RATE_LIMIT_COOLDOWN_WAITING
         ? "COOLDOWN_WAIT"
-        : (diag.lastFailure?.queueStatus || "-"));
-  const pacingDurationText = diag.pacingMs != null
-    ? `${diag.pacingMs}ms`
-    : (diag.lastFailure?.pacingMs != null ? `${diag.lastFailure.pacingMs}ms` : "-");
+        : "-");
+  const pacingDurationText = diag.pacingMs != null ? `${diag.pacingMs}ms` : "-";
+  const attemptedModels = Array.isArray(diag.attemptedModels) && diag.attemptedModels.length
+    ? diag.attemptedModels.join(", ")
+    : "-";
+  const cooldownModels = Array.isArray(diag.cooldownModels) && diag.cooldownModels.length
+    ? diag.cooldownModels.join(", ")
+    : "-";
 
   const lines = [
     "AI REPORT DIAGNOSTIC",
@@ -1147,13 +1152,20 @@ export function formatAiDiagnosticText(diag) {
     `Status Discovery Model: ${discoveryStatus}`,
     `Tingkat Kompatibilitas Model: ${compatibilityLevel}`,
     `Model Diminta: ${requestedModel}`,
+    `Model Awal: ${diag.initialModel || requestedModel}`,
     `Model Aktual: ${apiModel}`,
     `Model API: ${apiModel}`,
+    `Model yang Dicoba: ${attemptedModels}`,
+    `Model dalam Cooldown: ${cooldownModels}`,
     `Alasan Penggantian Model: ${modelSwitchReason}`,
     `Status Pemulihan Batch: ${batchRecoveryStatus}`,
     `Endpoint API: ${apiEndpoint}`,
     `Ukuran Request: ${requestBytes}`,
     `Durasi Permintaan: ${elapsed}`,
+    `Durasi Siswa: ${diag.studentElapsedMs != null ? `${diag.studentElapsedMs}ms` : "-"}`,
+    `Hasil Batch: ${diag.successCount || 0} berhasil, ${diag.failedCount || 0} gagal, ${diag.skippedCount || 0} dilewati, ${diag.unprocessedCount || 0} belum diproses`,
+    `Alasan Jeda: ${diag.pauseReason || "-"}`,
+    `Status Lanjutkan: ${diag.resumeState || "-"}`,
     `Jumlah Percobaan: ${attemptSummary}`,
     `Riwayat Status HTTP & Durasi: ${historyText}`,
     `Alasan Penghentian: ${stopReasonText}`,
@@ -1164,8 +1176,8 @@ export function formatAiDiagnosticText(diag) {
     ...(retryAfterSeconds != null ? [`Retry-After Header: ${retryAfterSeconds} detik`] : []),
     `Google Error Status: ${googleStatus}`,
     `Google Error Message: ${googleMessage}`,
-    `Google Error Reason: ${diag.googleReason || diag.lastFailure?.googleReason || "-"}`,
-    `Google Error Fields: ${(diag.googleFields || diag.lastFailure?.googleFields || []).join(", ") || "-"}`,
+    `Google Error Reason: ${diag.googleReason || "-"}`,
+    `Google Error Fields: ${(diag.googleFields || []).join(", ") || "-"}`,
     `Kegagalan HTTP 400 Berturut-turut: ${consecutiveCount}`,
     `Kode Error: ${errorCode}`,
     `Kategori Kegagalan: ${friendlyError}`,

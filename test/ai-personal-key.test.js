@@ -91,7 +91,7 @@ test("non-retryable Gemini errors never expose the key or trigger a retry reques
   assert.equal(invalidCalls, 2);
 });
 
-test("transient 502/503/504 errors retry sequentially up to 3 times, recover when cleared, and never expose key", async () => {
+test("transient 502/503/504 errors retry once, recover when cleared, and never expose key", async () => {
   const reportContext = { selectedSections: { learning: false, growth: true } };
   const retryOptions = { backoffMs: [1, 2, 3], maxJitterMs: 0 };
   const queueOptions = { pacingMs: 0 };
@@ -103,15 +103,15 @@ test("transient 502/503/504 errors retry sequentially up to 3 times, recover whe
       return Response.json({ error: { status: "UNAVAILABLE", message: `Transient ${status} for ${key}` } }, { status });
     }, async () => {
       await assert.rejects(generateStudentReportWithAI({ apiKey: key, reportContext, retryOptions, queueOptions }), err =>
-        err.httpStatus === status && err.attemptCount === 4 && err.retryCount === 3 && err.retryExhausted === true && !err.message.includes(key));
+        err.httpStatus === status && err.attemptCount === 2 && err.retryCount === 1 && err.retryExhausted === true && !err.message.includes(key));
     });
-    assert.equal(calls, 4);
+    assert.equal(calls, 2);
   }
 
   let recoveryCalls = 0;
   await withFetch(async () => {
     recoveryCalls++;
-    if (recoveryCalls < 3) {
+    if (recoveryCalls < 2) {
       return Response.json({ error: { status: "UNAVAILABLE", message: "Busy" } }, { status: 503 });
     }
     return Response.json({
@@ -121,5 +121,5 @@ test("transient 502/503/504 errors retry sequentially up to 3 times, recover whe
     const result = await generateStudentReportWithAI({ apiKey: key, reportContext, retryOptions, queueOptions });
     assert.equal(result.growth, "Pertumbuhan terpantau.");
   });
-  assert.equal(recoveryCalls, 3);
+  assert.equal(recoveryCalls, 2);
 });
