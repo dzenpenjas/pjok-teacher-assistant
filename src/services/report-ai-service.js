@@ -24,8 +24,13 @@ import {
   hasPersistentCatalogStorage,
   getGeminiModelPreferences,
   recordGeminiModelSuccess,
+  recordGeminiModelTransientFailure,
+  getGeminiModelCooldowns,
   normalizeGeminiModelId
 } from "./gemini-model-service.js";
+
+const MAX_AUTO_MODEL_CANDIDATES = 3;
+const MAX_REPORT_REQUEST_DURATION_MS = 120000;
 
 function collectReportRedactStrings(reportContext) {
   const s = reportContext?.student;
@@ -34,13 +39,60 @@ function collectReportRedactStrings(reportContext) {
     .filter((v) => typeof v === "string" && v.trim().length >= 3);
 }
 
-function buildReportPrompt(reportContext) {
-  return `Anda adalah sintesis pakar asesmen PJOK (Pendidikan Jasmani, Olahraga, dan Kesehatan) Sekolah Dasar (SD).
+function projectReportContextForAi(reportContext, redactStrings = []) {
+  const isIdentityKey = (key) => {
+    const lowerKey = key.toLowerCase();
+    return lowerKey === "id" ||
+      /(?:Id|ID)$/.test(key) ||
+      ["name", "studentname", "classname", "schoolname", "studentnumber", "birthdate", "nis", "nisn"].includes(lowerKey);
+  };
+  const replacements = [...redactStrings]
+    .filter((value) => typeof value === "string" && value.trim().length >= 3)
+    .sort((a, b) => b.length - a.length);
+  const sanitize = (value) => {
+    if (typeof value === "string") {
+      return replacements.reduce((text, valueToRedact) =>
+        text.split(valueToRedact).join("[data pribadi dihapus]")
+      , value);
+    }
+    if (Array.isArray(value)) return value.map(sanitize);
+    if (!value || typeof value !== "object") return value;
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(([key]) => !isIdentityKey(key))
+        .map(([key, nested]) => [key, sanitize(nested)])
+    );
+  };
+  const projected = sanitize(reportContext);
+  if (Array.isArray(projected.assessments)) {
+    projected.assessments = projected.assessments
+      .filter((assessment) => assessment && typeof assessment === "object")
+      .map((assessment) => {
+        const { items = [], ...details } = assessment;
+        return {
+          ...details,
+          items: (Array.isArray(items) ? items : [])
+            .filter((item) => item && typeof item === "object")
+            .map((item) => {
+              const { rubricLevels, ...evidence } = item;
+              return evidence;
+            })
+        };
+      });
+  }
+  delete projected.reportDetails;
+  delete projected.growthAnalysis;
+  return projected;
+}
+
+function buildReportPrompt(reportContext, redactStrings = []) {
+  const projectedContext = projectReportContextForAi(reportContext, redactStrings);
+  let prompt = `Anda adalah sintesis pakar asesmen PJOK (Pendidikan Jasmani, Olahraga, dan Kesehatan) Sekolah Dasar (SD).
 Tugas Anda: Menganalisis bukti asesmen (evidence-based assessment synthesizer) dan menyusun narasi laporan perkembangan siswa yang ramah, objektif, bermakna, dan mudah dipahami orang tua dengan pola komunikasi:
 KEKUATAN → YANG MASIH BERKEMBANG → TINDAKAN
 
 Data ReportContext siswa:
-${JSON.stringify(reportContext, null, 2)}
+${JSON.stringify(projectedContext)}
 
 PRINSIP SINTESIS & ANALISIS BUKTI ASESMEN:
 1. POLA KEMAMPUAN LINTAS ASESMEN (CROSS-ASSESSMENT SYNTHESIS):
@@ -186,6 +238,11 @@ STRUKTUR KELUARAN JSON (HARUS PERSIS FORMAT BERIKUT):
 }
 
 KEMBALIKAN HANYA JSON MURNI TANPA TEKS LAINNYA.`;
+
+  if (projectedContext.selectedSections?.growth === false) {
+    prompt = prompt.replace(/\n[ \t]*6\. ATURAN PERTUMBUHAN & PANDUAN KEBIASAAN SEHAT[^\n]*:[\s\S]*?(?=\n[ \t]*7\. CATATAN GURU PROFESIONAL)/, "");
+  }
+  return prompt;
 }
 
 function createReportRequestPayload(promptText, { supportsJsonMode = true } = {}) {
@@ -228,6 +285,7 @@ export async function generateStudentReportWithAI({
   modelId = null,
   modelMode = null,
   allowAutoModelFallback = true,
+  excludeModelIds = [],
   discoveryOptions = {}
 }) {
   const defaultEp = buildGeminiEndpoint(modelId || DEFAULT_GEMINI_MODEL);
@@ -244,8 +302,8 @@ export async function generateStudentReportWithAI({
     throw new Error("Invalid reportContext provided");
   }
 
-  const promptText = buildReportPrompt(reportContext);
   const redactStrings = collectReportRedactStrings(reportContext);
+  const promptText = buildReportPrompt(reportContext, redactStrings);
   const { requiredInputTokens, requiredOutputTokens } = estimateRequiredTokens({
     promptChars: promptText.length,
     feature: "report"
@@ -356,14 +414,31 @@ export async function generateStudentReportWithAI({
 
   const executeSingleQueuedCall = async (effectiveSignal, effectivePacingMs) => {
     const triedModels = [];
+    const requestAttemptHistory = [];
     let currentModelId = initialModelId;
     let currentSupportsJsonMode = resolved.supportsJsonMode !== false;
     let currentCompatibilityLevel = resolved.compatibilityLevel || "estimated";
     let modelSwitchReason = null;
-    let switchCount = 0;
+    const fallbackReasons = [];
+    let discoveryRefreshAttempted = false;
+    const requestStartedAt = Date.now();
+    const perAttemptTimeoutMs = Math.min(
+      Number(retryOptions?.timeoutMs) > 0 ? Number(retryOptions.timeoutMs) : 60000,
+      Math.floor(MAX_REPORT_REQUEST_DURATION_MS / (MAX_AUTO_MODEL_CANDIDATES * 2 + 1) - 2000)
+    );
+    const effectiveRetryOptions = {
+      ...retryOptions,
+      maxRetries: Math.min(1, Number.isInteger(retryOptions?.maxRetries) ? Math.max(0, retryOptions.maxRetries) : 1),
+      timeoutMs: perAttemptTimeoutMs,
+      backoffMs: (Array.isArray(retryOptions?.backoffMs) && retryOptions.backoffMs.length
+        ? retryOptions.backoffMs
+        : [1000]).map((waitMs) => Math.max(0, Math.min(Number(waitMs) || 0, 1000))),
+      maxJitterMs: Math.max(0, Math.min(Number(retryOptions?.maxJitterMs) || 0, 500))
+    };
 
     while (true) {
       triedModels.push(currentModelId);
+      const modelStartedAt = Date.now();
       const ep = buildGeminiEndpoint(currentModelId);
       const payload = currentModelId === initialModelId
         ? initialMeta
@@ -381,6 +456,10 @@ export async function generateStudentReportWithAI({
                 actualModel: ep.apiModel,
                 apiModel: ep.apiModel,
                 apiEndpoint: ep.apiEndpoint,
+                initialModel: initialModelId,
+                attemptedModels: [...triedModels],
+                fallbackReason: modelSwitchReason,
+                cooldownModels: Object.keys(getGeminiModelCooldowns(apiKey)),
                 modelSelectionMode: resolved.mode,
                 modelSwitchReason,
                 compatibilityLevel: currentCompatibilityLevel,
@@ -409,6 +488,10 @@ export async function generateStudentReportWithAI({
                 actualModel: ep.apiModel,
                 apiModel: ep.apiModel,
                 apiEndpoint: ep.apiEndpoint,
+                initialModel: initialModelId,
+                attemptedModels: [...triedModels],
+                fallbackReason: modelSwitchReason,
+                cooldownModels: Object.keys(getGeminiModelCooldowns(apiKey)),
                 modelSelectionMode: resolved.mode,
                 modelSwitchReason,
                 compatibilityLevel: currentCompatibilityLevel,
@@ -418,11 +501,24 @@ export async function generateStudentReportWithAI({
               })
             : undefined,
           signal: effectiveSignal,
-          retryOptions
+          retryOptions: effectiveRetryOptions
         });
 
+        requestAttemptHistory.push(
+          ...(Array.isArray(result.attemptHistory)
+            ? result.attemptHistory.map((attempt) => ({ ...attempt, modelId: ep.apiModel }))
+            : [])
+        );
         return {
           ...result,
+          attemptHistory: [...requestAttemptHistory],
+          attemptCount: requestAttemptHistory.length,
+          retryCount: Math.max(0, requestAttemptHistory.length - triedModels.length),
+          modelElapsedMs: Date.now() - modelStartedAt,
+          totalElapsedMs: Date.now() - requestStartedAt,
+          initialModel: initialModelId,
+          attemptedModels: [...triedModels],
+          fallbackReason: modelSwitchReason,
           apiModel: ep.apiModel,
           apiEndpoint: ep.apiEndpoint,
           requestedModel: initialModelId,
@@ -435,6 +531,9 @@ export async function generateStudentReportWithAI({
           requestChars: payload.requestChars
         };
       } catch (err) {
+        if (Array.isArray(err?.attemptHistory)) {
+          requestAttemptHistory.push(...err.attemptHistory.map((attempt) => ({ ...attempt, modelId: ep.apiModel })));
+        }
         if (err && typeof err === "object") {
           if (err.pacingMs == null && effectivePacingMs != null) {
             err.pacingMs = effectivePacingMs;
@@ -448,6 +547,17 @@ export async function generateStudentReportWithAI({
           err.modelSwitchReason = modelSwitchReason;
           err.compatibilityLevel = currentCompatibilityLevel;
           err.discoveryStatus = discoveryStatus;
+          err.attemptHistory = [...requestAttemptHistory];
+          err.attemptCount = requestAttemptHistory.length;
+          err.retryCount = Math.max(0, requestAttemptHistory.length - triedModels.length);
+        }
+
+        const isTimeout = err?.code === "AI_REQUEST_TIMEOUT";
+        const isTransientServerFailure = [502, 503, 504].includes(Number(err?.httpStatus));
+        if (isTimeout || isTransientServerFailure) {
+          recordGeminiModelTransientFailure(apiKey, ep.apiModel, {
+            reason: isTimeout ? "timeout" : `http_${err.httpStatus}`
+          });
         }
 
         if (err?.httpStatus === 429 && err?.retryAfterSeconds > 0) {
@@ -470,23 +580,33 @@ export async function generateStudentReportWithAI({
           });
         }
 
+        const fallbackEligible = Boolean(
+          err?.isModelCompatibilityError ||
+          err?.code === "MODEL_NOT_FOUND" ||
+          isTimeout ||
+          isTransientServerFailure
+        );
         const canAutoFallback =
           allowAutoModelFallback !== false &&
           resolved.mode === "auto" &&
-          switchCount < 1 &&
+          triedModels.length < MAX_AUTO_MODEL_CANDIDATES &&
+          fallbackEligible &&
           !err?.isCancelled &&
           !err?.isApiKeyError &&
           !err?.isQuotaExhausted &&
           !err?.isTemporaryRateLimit &&
           err?.httpStatus !== 429 &&
-          Boolean(err?.isModelCompatibilityError);
+          err?.code !== "NETWORK_ERROR";
 
+        let alternativesExhausted = false;
         if (canAutoFallback) {
           if (
             (err?.httpStatus === 404 || err?.code === "MODEL_NOT_FOUND") &&
+            !discoveryRefreshAttempted &&
             hasPersistentCatalogStorage() &&
             discoveryOptions?.autoDiscover !== false
           ) {
+            discoveryRefreshAttempted = true;
             try {
               const refreshed = await discoverGeminiModels({
                 apiKey,
@@ -499,7 +619,12 @@ export async function generateStudentReportWithAI({
                 discoveryStatus = "REFRESHED";
               }
             } catch (refreshErr) {
-              if (refreshErr?.isCancelled || refreshErr?.isApiKeyError) {
+              if (
+                refreshErr?.isCancelled ||
+                refreshErr?.isApiKeyError ||
+                refreshErr?.httpStatus === 429 ||
+                refreshErr?.isQuotaExhausted
+              ) {
                 throw refreshErr;
               }
             }
@@ -508,7 +633,7 @@ export async function generateStudentReportWithAI({
           if (catalog?.models?.length) {
             const candidates = getAlternativeModelCandidates({
               apiKey,
-              excludeModelIds: triedModels,
+              excludeModelIds: [...triedModels, ...excludeModelIds],
               catalog,
               requiresJsonSchema: false,
               requiredInputTokens,
@@ -516,16 +641,35 @@ export async function generateStudentReportWithAI({
             });
             if (candidates.length > 0) {
               const nextCandidate = candidates[0];
-              switchCount++;
-              modelSwitchReason = err?.httpStatus === 404
-                ? `Model ${currentModelId} tidak tersedia (404), beralih ke ${nextCandidate.id}`
-                : `Model ${currentModelId} tidak kompatibel (${err?.httpStatus || err?.code}), beralih ke ${nextCandidate.id}`;
+              const reason = isTimeout
+                ? "timeout"
+                : isTransientServerFailure
+                  ? `http_${err.httpStatus}`
+                  : (err?.httpStatus === 404 || err?.code === "MODEL_NOT_FOUND")
+                    ? "model_not_found"
+                    : "compatibility";
+              fallbackReasons.push(`Fallback ${reason}: ${currentModelId} -> ${nextCandidate.id}`);
+              modelSwitchReason = fallbackReasons.join("; ");
               currentModelId = nextCandidate.id;
               currentSupportsJsonMode = nextCandidate.supportsJsonMode !== false;
               currentCompatibilityLevel = nextCandidate.compatibilityLevel || "estimated";
               continue;
             }
+            alternativesExhausted = true;
+          } else {
+            alternativesExhausted = true;
           }
+          if (!catalog?.models?.length) alternativesExhausted = true;
+        }
+        if (fallbackEligible && resolved.mode === "auto" && (triedModels.length >= MAX_AUTO_MODEL_CANDIDATES || alternativesExhausted)) {
+          err.allCandidatesFailed = true;
+        }
+        if (err && typeof err === "object") {
+          err.initialModel = initialModelId;
+          err.attemptedModels = [...triedModels];
+          err.fallbackReason = modelSwitchReason;
+          err.totalElapsedMs = Date.now() - requestStartedAt;
+          err.cooldownModels = Object.keys(getGeminiModelCooldowns(apiKey));
         }
         throw err;
       }
@@ -573,7 +717,11 @@ export async function generateStudentReportWithAI({
     modelSwitchReason,
     compatibilityLevel,
     requestBytes,
-    requestChars
+    requestChars,
+    initialModel,
+    attemptedModels,
+    fallbackReason,
+    modelElapsedMs
   } = execution;
 
   if (typeof onDiagnosticStage === "function") {
@@ -584,8 +732,13 @@ export async function generateStudentReportWithAI({
       apiEndpoint,
       modelSelectionMode,
       modelSwitchReason,
+      initialModel,
+      attemptedModels,
+      fallbackReason,
+      modelElapsedMs,
       compatibilityLevel,
-      discoveryStatus
+      discoveryStatus,
+      totalElapsedMs
     });
   }
 
@@ -607,6 +760,10 @@ export async function generateStudentReportWithAI({
     err.actualModel = actualModel;
     err.modelSelectionMode = modelSelectionMode;
     err.modelSwitchReason = modelSwitchReason;
+    err.initialModel = initialModel;
+    err.attemptedModels = attemptedModels;
+    err.fallbackReason = fallbackReason;
+    err.modelElapsedMs = modelElapsedMs;
     return err;
   }
 
@@ -692,7 +849,7 @@ export async function generateStudentReportWithAI({
     }
   }
 
-  recordGeminiModelSuccess(actualModel, apiKey);
+  recordGeminiModelSuccess(actualModel, apiKey, modelElapsedMs);
 
   const output = {
     strengths: strengthsText,
@@ -720,7 +877,16 @@ export async function generateStudentReportWithAI({
       modelSwitchReason,
       compatibilityLevel: compatibilityLevel || "verified",
       discoveryStatus,
-      apiEndpoint
+      apiEndpoint,
+      initialModel,
+      attemptedModels,
+      fallbackReason,
+      modelElapsedMs,
+      totalElapsedMs,
+      attemptCount,
+      retryCount,
+      attemptHistory,
+      cooldownModels: Object.keys(getGeminiModelCooldowns(apiKey))
     },
     enumerable: false,
     configurable: true

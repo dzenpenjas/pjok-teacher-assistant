@@ -132,7 +132,7 @@ test("retries stay inside a single queued job without inserting pacing delay bet
   globalThis.fetch = async () => {
     calls++;
     timestamps.push(Date.now());
-    if (calls < 3) {
+    if (calls < 2) {
       return Response.json({ error: { status: "UNAVAILABLE", message: "Busy" } }, { status: 503 });
     }
     return Response.json({
@@ -163,9 +163,9 @@ test("retries stay inside a single queued job without inserting pacing delay bet
   });
 
   assert.equal(result.strengths, "Kuat.");
-  assert.equal(calls, 3);
+  assert.equal(calls, 2);
   assert.equal(stages.includes("QUEUE_PACING_WAITING"), false, "Pacing must not fire between retry attempts of the same job");
-  assert.ok(timestamps[2] - timestamps[0] < 300, "Retry did not wait for 400ms pacing delay");
+  assert.ok(timestamps[1] - timestamps[0] < 300, "Retry did not wait for 400ms pacing delay");
 });
 
 test("cancelling batch scope aborts queued batch jobs without cancelling unrelated rubric job, and failed job does not stall queue", async () => {

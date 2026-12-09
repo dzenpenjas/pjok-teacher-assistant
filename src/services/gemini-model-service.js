@@ -3,7 +3,7 @@
  * Browser, PWA, Capacitor Android, and Electron safe (zero Node-only dependencies).
  */
 
-export const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
+export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite";
 export const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 export const MODEL_CATALOG_CACHE_KEY = "pjok_gemini_model_catalog_v1";
 export const MODEL_PREFS_STORAGE_KEY = "pjok_gemini_model_prefs_v1";
@@ -12,6 +12,9 @@ export const RATE_LIMIT_COOLDOWN_STORAGE_KEY = "pjok_gemini_rate_limit_cooldown_
 export const MODEL_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_DISCOVERY_TIMEOUT_MS = 15000;
 export const MAX_INLINE_COOLDOWN_WAIT_MS = 120000;
+export const MODEL_TRANSIENT_COOLDOWN_MS = 60000;
+
+const transientModelHealth = new Map();
 
 const EXCLUDED_MODEL_PATTERN = /(image|imagen|veo|lyria|audio|tts|embedding|aqa|robotics|computer-use|native-audio|video|music|speech|gemma|bison|gecko|learnlm|realtime)/i;
 const EXPERIMENTAL_PATTERN = /(exp|experimental|preview|alpha|beta|latest)/i;
@@ -107,9 +110,8 @@ function classifyModelCapabilities(rawModel) {
   else if (isPro) tier = "pro";
 
   let autoScore = 0;
-  if (id === DEFAULT_GEMINI_MODEL) autoScore += 10000;
-  if (tier === "flash") autoScore += 5000;
-  else if (tier === "flash-lite") autoScore += 2500;
+  if (tier === "flash-lite") autoScore += 5000;
+  else if (tier === "flash") autoScore += 4500;
   else if (tier === "pro") autoScore += 1500;
   else autoScore += 500;
 
@@ -220,7 +222,8 @@ export function recordGeminiModelCompatibility(
     googleStatus = "",
     googleReason = "",
     googleFields = [],
-    googleMessage = ""
+    googleMessage = "",
+    latencyMs = null
   } = {}
 ) {
   const fp = computeApiKeyFingerprint(apiKey);
@@ -253,6 +256,7 @@ export function recordGeminiModelCompatibility(
       scope: resolvedScope,
       reason: typeof reason === "string" ? reason.slice(0, 180) : "",
       httpStatus: httpStatus != null ? Number(httpStatus) : null,
+      latencyMs: latencyMs != null && Number.isFinite(Number(latencyMs)) ? Number(latencyMs) : null,
       updatedAt: new Date().toISOString()
     }
   };
@@ -378,15 +382,24 @@ export function evaluateModelCompatibility(model, {
 }
 
 export function rankDiscoveredModels(models = [], {
-  preferredModelId = DEFAULT_GEMINI_MODEL,
+  preferredModelId = "",
   lastSuccessfulModelId = "",
-  compatMap = null
+  compatMap = null,
+  cooldownMap = null
 } = {}) {
   const normalized = (Array.isArray(models) ? models : []).map((m) =>
-    m && typeof m.autoScore === "number" ? m : classifyModelCapabilities(m)
+    classifyModelCapabilities(m)
   );
 
   return [...normalized].sort((a, b) => {
+    const aCooling = Number(cooldownMap?.[a.id]?.cooldownUntilMs) > Date.now() ? 1 : 0;
+    const bCooling = Number(cooldownMap?.[b.id]?.cooldownUntilMs) > Date.now() ? 1 : 0;
+    if (aCooling !== bCooling) return aCooling - bCooling;
+
+    const aRecent = lastSuccessfulModelId && a.id === lastSuccessfulModelId && a.isStable ? 1 : 0;
+    const bRecent = lastSuccessfulModelId && b.id === lastSuccessfulModelId && b.isStable ? 1 : 0;
+    if (aRecent !== bRecent) return bRecent - aRecent;
+
     const aEntry = compatMap?.[a.id];
     const bEntry = compatMap?.[b.id];
     const aRuntime = aEntry?.status || a.compatibilityLevel || "estimated";
@@ -395,21 +408,59 @@ export function rankDiscoveredModels(models = [], {
     const bIncompat = bRuntime === "incompatible" && (bEntry?.scope || "all") !== "json_schema" ? 1 : 0;
     if (aIncompat !== bIncompat) return aIncompat - bIncompat;
 
+    const aLatency = aEntry?.latencyMs == null ? Number.NaN : Number(aEntry.latencyMs);
+    const bLatency = bEntry?.latencyMs == null ? Number.NaN : Number(bEntry.latencyMs);
+    if (Number.isFinite(aLatency) !== Number.isFinite(bLatency)) return Number.isFinite(aLatency) ? -1 : 1;
+    if (Number.isFinite(aLatency) && Number.isFinite(bLatency) && aLatency !== bLatency) return aLatency - bLatency;
+
+    const aTier = a.tier === "flash-lite" ? 0 : (a.tier === "flash" ? 1 : (a.tier === "pro" ? 2 : 3));
+    const bTier = b.tier === "flash-lite" ? 0 : (b.tier === "flash" ? 1 : (b.tier === "pro" ? 2 : 3));
+    if (aTier !== bTier) return aTier - bTier;
+
+    const aVerified = aRuntime === "verified" ? 1 : 0;
+    const bVerified = bRuntime === "verified" ? 1 : 0;
+    if (aVerified !== bVerified) return bVerified - aVerified;
+
+    if (b.autoScore !== a.autoScore) return b.autoScore - a.autoScore;
     const aPreferred = preferredModelId && a.id === preferredModelId ? 1 : 0;
     const bPreferred = preferredModelId && b.id === preferredModelId ? 1 : 0;
     if (aPreferred !== bPreferred) return bPreferred - aPreferred;
-
-    const aVerifiedFlash = aRuntime === "verified" && a.isFlash && a.isStable ? 1 : 0;
-    const bVerifiedFlash = bRuntime === "verified" && b.isFlash && b.isStable ? 1 : 0;
-    if (aVerifiedFlash !== bVerifiedFlash) return bVerifiedFlash - aVerifiedFlash;
-
-    const aRecent = lastSuccessfulModelId && a.id === lastSuccessfulModelId && a.isFlash && a.isStable ? 1 : 0;
-    const bRecent = lastSuccessfulModelId && b.id === lastSuccessfulModelId && b.isFlash && b.isStable ? 1 : 0;
-    if (aRecent !== bRecent) return bRecent - aRecent;
-
-    if (b.autoScore !== a.autoScore) return b.autoScore - a.autoScore;
     return a.id.localeCompare(b.id);
   });
+}
+
+function getTransientModelHealthKey(apiKey, modelId) {
+  const fingerprint = computeApiKeyFingerprint(apiKey);
+  const safeId = normalizeGeminiModelId(modelId);
+  return fingerprint && safeId ? `${fingerprint}:${safeId}` : "";
+}
+
+export function recordGeminiModelTransientFailure(apiKey, modelId, { reason = "", nowMs = Date.now() } = {}) {
+  const key = getTransientModelHealthKey(apiKey, modelId);
+  if (!key) return null;
+  const entry = {
+    modelId: normalizeGeminiModelId(modelId),
+    cooldownUntilMs: nowMs + MODEL_TRANSIENT_COOLDOWN_MS,
+    reason: typeof reason === "string" ? reason.slice(0, 120) : ""
+  };
+  transientModelHealth.set(key, entry);
+  return entry;
+}
+
+export function getGeminiModelCooldowns(apiKey, nowMs = Date.now()) {
+  const fingerprint = computeApiKeyFingerprint(apiKey);
+  if (!fingerprint) return {};
+  const prefix = `${fingerprint}:`;
+  const result = {};
+  for (const [key, entry] of transientModelHealth) {
+    if (!key.startsWith(prefix)) continue;
+    if (Number(entry.cooldownUntilMs) <= nowMs) {
+      transientModelHealth.delete(key);
+      continue;
+    }
+    result[entry.modelId] = { ...entry };
+  }
+  return result;
 }
 
 export function getGeminiModelPreferences(apiKey = "") {
@@ -477,12 +528,15 @@ export function setGeminiModelPreferences(updates = {}, apiKey = "") {
   return next;
 }
 
-export function recordGeminiModelSuccess(modelId, apiKey = "") {
+export function recordGeminiModelSuccess(modelId, apiKey = "", latencyMs = null) {
   const safeId = normalizeGeminiModelId(modelId);
   if (!safeId) return;
+  const healthKey = getTransientModelHealthKey(apiKey, safeId);
+  if (healthKey) transientModelHealth.delete(healthKey);
   setGeminiModelPreferences({ lastSuccessfulModelId: safeId, activeModelId: safeId }, apiKey);
   recordGeminiModelCompatibility(apiKey, safeId, "verified", {
-    reason: "Berhasil menghasilkan respons valid pada API key ini."
+    reason: "Berhasil menghasilkan respons valid pada API key ini.",
+    latencyMs
   });
 }
 
@@ -735,9 +789,9 @@ export async function discoverGeminiModels({
   const prefs = getGeminiModelPreferences(trimmedKey);
   const compatMap = readCompatMap(trimmedKey);
   const ranked = rankDiscoveredModels(Array.from(uniqueMap.values()), {
-    preferredModelId: DEFAULT_GEMINI_MODEL,
     lastSuccessfulModelId: prefs.lastSuccessfulModelId,
-    compatMap
+    compatMap,
+    cooldownMap: getGeminiModelCooldowns(trimmedKey)
   });
 
   const saved = saveCachedGeminiModelCatalog(trimmedKey, ranked, { ttlMs });
@@ -956,24 +1010,16 @@ export function resolveGeminiModel({
   }
 
   const poolModels = annotatedPool.map((item) => item.model);
-  const preferredDefault = poolModels.find((m) => m.id === DEFAULT_GEMINI_MODEL);
-  const lastSuccess = resolvedPrefs.lastSuccessfulModelId
-    ? poolModels.find((m) => m.id === resolvedPrefs.lastSuccessfulModelId)
-    : null;
-
-  let chosen = null;
-  if (lastSuccess && (lastSuccess.isFlash || lastSuccess.id === DEFAULT_GEMINI_MODEL)) {
-    chosen = lastSuccess;
-  } else if (preferredDefault) {
-    chosen = preferredDefault;
-  } else {
-    const ranked = rankDiscoveredModels(poolModels, {
-      preferredModelId: DEFAULT_GEMINI_MODEL,
-      lastSuccessfulModelId: resolvedPrefs.lastSuccessfulModelId,
-      compatMap
-    });
-    chosen = ranked[0] || poolModels[0];
-  }
+  const ranked = rankDiscoveredModels(poolModels, {
+    lastSuccessfulModelId: resolvedPrefs.lastSuccessfulModelId,
+    compatMap,
+    cooldownMap: getGeminiModelCooldowns(apiKey)
+  });
+  const cooldownMap = getGeminiModelCooldowns(apiKey);
+  const healthyRanked = ranked.filter((model) =>
+    !cooldownMap[model.id]
+  );
+  const chosen = healthyRanked[0] || ranked[0] || poolModels[0];
 
   const chosenEntry = annotatedPool.find((item) => item.model.id === chosen?.id);
 
@@ -1013,17 +1059,19 @@ export function getAlternativeModelCandidates({
 
   const prefs = getGeminiModelPreferences(apiKey);
   const compatMap = apiKey ? readCompatMap(apiKey) : {};
+  const cooldownMap = apiKey ? getGeminiModelCooldowns(apiKey) : {};
   const ranked = rankDiscoveredModels(
     models.filter((m) => !excludeSet.has(m.id)),
     {
-      preferredModelId: DEFAULT_GEMINI_MODEL,
       lastSuccessfulModelId: prefs.lastSuccessfulModelId,
-      compatMap
+      compatMap,
+      cooldownMap
     }
   );
 
   const compatible = [];
   for (const m of ranked) {
+    if (cooldownMap[m.id]) continue;
     const evalResult = evaluateModelCompatibility(m, {
       apiKey,
       requiresJsonSchema,

@@ -6,6 +6,12 @@ import { renderClassesScreen } from '../src/ui/classes-screen.js';
 import { createFinalReportPage } from '../src/ui/final-report-page-builder.js';
 import { formatAiDiagnosticText } from '../src/services/ai-diagnostic-service.js';
 import { sharedAiRequestQueue } from '../src/services/ai-request-queue.js';
+import {
+  DEFAULT_GEMINI_MODEL,
+  MODEL_CATALOG_CACHE_KEY,
+  MODEL_CATALOG_TTL_MS,
+  computeApiKeyFingerprint
+} from '../src/services/gemini-model-service.js';
 
 let serial = 0;
 function fixture() {
@@ -103,11 +109,11 @@ function reject400(reason) {
   );
 }
 
-async function setup({ fetchResponse = () => provider(), asyncSave = false, onSave, sourceState, aiRetryOptions, aiQueueOptions } = {}) {
+async function setup({ fetchResponse = () => provider(), asyncSave = false, onSave, sourceState, aiRetryOptions, aiQueueOptions, apiKey = 'synthetic-key' } = {}) {
   const source = sourceState || fixture();
   if (sourceState) serial++;
   const env = installReportTestEnvironment(source);
-  env.storage.setItem('pjok_gemini_api_key', 'synthetic-key');
+  env.storage.setItem('pjok_gemini_api_key', apiKey);
   const app = await import(`../src/app.js?batch-test=${serial}`);
   const ui = {
     selectedClassId: source.classes[0].id,
@@ -123,12 +129,16 @@ async function setup({ fetchResponse = () => provider(), asyncSave = false, onSa
   };
   const state = { ...env.read(), uiState: { classes: ui } };
   const requests = [];
+  const endpoints = [];
   let active = 0;
   let maxConcurrency = 0;
   const saved = [];
   globalThis.fetch = async (endpoint, options) => {
-    assert.equal(endpoint, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent');
-    assert.equal(options.headers['x-goog-api-key'], 'synthetic-key');
+    endpoints.push(endpoint);
+    const requestUrl = new URL(endpoint);
+    assert.equal(requestUrl.origin, 'https://generativelanguage.googleapis.com');
+    assert.match(requestUrl.pathname, /^\/v1beta\/models\/[\w.-]+:generateContent$/);
+    assert.equal(options.headers['x-goog-api-key'], apiKey);
     active++;
     maxConcurrency = Math.max(maxConcurrency, active);
     try {
@@ -136,7 +146,7 @@ async function setup({ fetchResponse = () => provider(), asyncSave = false, onSa
       const prompt = body.contents[0].parts[0].text;
       const context = JSON.parse(prompt.split('Data ReportContext siswa:\n')[1].split('\n\nPRINSIP SINTESIS')[0]);
       requests.push(context);
-      return await fetchResponse(context, requests.length, { env, state, ui });
+      return await fetchResponse(context, requests.length, { env, state, ui, endpoint, options });
     } finally {
       active--;
     }
@@ -169,6 +179,7 @@ async function setup({ fetchResponse = () => provider(), asyncSave = false, onSa
     state,
     screen,
     requests,
+    endpoints,
     saved,
     get maxConcurrency() {
       return maxConcurrency;
@@ -196,10 +207,8 @@ test('sequential batch builds exact contexts, awaits storage, and keeps detail e
   assert.equal(h.ui.batchState.successCount, 6);
   assert.equal(h.ui.batchState.failedCount, 0);
   assert.equal(h.maxConcurrency, 1);
-  assert.deepEqual(
-    h.requests.map((c) => c.student.id),
-    h.source.students.map((s) => s.id)
-  );
+  assert.equal(h.requests.length, 6);
+  assert.ok(h.requests.every((context) => !('id' in context.student) && !('name' in context.student)));
   assert.equal(h.saved.length, 6);
   const stored = h.env.read().studentReports;
   assert.equal(stored.length, 6);
@@ -228,6 +237,73 @@ test('sequential batch builds exact contexts, awaits storage, and keeps detail e
   }
 });
 
+test('three failed auto candidates pause before the next student and expose anonymous diagnostics', async () => {
+  console.error = () => {};
+  const h = await setup({
+    fetchResponse: () => Response.json(
+      { error: { status: 'UNAVAILABLE', message: 'Temporary provider outage' } },
+      { status: 503 }
+    )
+  });
+  h.env.storage.setItem(MODEL_CATALOG_CACHE_KEY, JSON.stringify({
+    keyFingerprint: computeApiKeyFingerprint('synthetic-key'),
+    fetchedAt: new Date().toISOString(),
+    expiresAt: Date.now() + MODEL_CATALOG_TTL_MS,
+    models: [
+      { id: DEFAULT_GEMINI_MODEL, inputTokenLimit: 100000, outputTokenLimit: 8192 },
+      { id: 'gemini-2.5-flash', inputTokenLimit: 100000, outputTokenLimit: 8192 },
+      { id: 'gemini-2.5-pro', inputTokenLimit: 100000, outputTokenLimit: 8192 }
+    ]
+  }));
+  await h.click('Generate Semua Laporan');
+  assert.equal(h.endpoints.length, 6);
+  assert.deepEqual([...new Set(h.endpoints.map((url) => url.match(/models\/([^:]+)/)[1]))], [
+    DEFAULT_GEMINI_MODEL,
+    'gemini-2.5-flash',
+    'gemini-2.5-pro'
+  ]);
+  assert.equal(h.ui.batchState.successCount, 0);
+  assert.equal(h.ui.batchState.failedCount, 1);
+  assert.equal(h.ui.batchState.unprocessedCount, 5);
+  assert.equal(h.ui.batchState.diagnostic.stage, 'BATCH_HALTED');
+  assert.equal(h.ui.batchState.diagnostic.attemptedModels.length, 3);
+  assert.match(h.ui.batchState.diagnostic.pauseReason, /semua model kompatibel/);
+  assert.ok(!JSON.stringify(h.ui.batchState.diagnostic).includes('Synthetic Student'));
+  assert.ok(!('studentId' in h.ui.batchState.diagnostic));
+  assert.ok(!('studentName' in h.ui.batchState.diagnostic));
+});
+
+test('timeouts cool down failed candidates and pause before requesting the next student', async () => {
+  console.error = () => {};
+  const apiKey = 'synthetic-key-timeout-batch';
+  const h = await setup({
+    apiKey,
+    aiRetryOptions: { backoffMs: [1], maxRetries: 1, maxJitterMs: 0, timeoutMs: 10 },
+    fetchResponse: (_context, _index, { options }) =>
+      new Promise((_resolve, reject) => {
+        options.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      })
+  });
+  h.env.storage.setItem(MODEL_CATALOG_CACHE_KEY, JSON.stringify({
+    keyFingerprint: computeApiKeyFingerprint(apiKey),
+    fetchedAt: new Date().toISOString(),
+    expiresAt: Date.now() + MODEL_CATALOG_TTL_MS,
+    models: [
+      { id: DEFAULT_GEMINI_MODEL, inputTokenLimit: 100000, outputTokenLimit: 8192 },
+      { id: 'gemini-2.5-flash', inputTokenLimit: 100000, outputTokenLimit: 8192 },
+      { id: 'gemini-2.5-pro', inputTokenLimit: 100000, outputTokenLimit: 8192 }
+    ]
+  }));
+  await h.click('Generate Semua Laporan');
+  assert.equal(h.endpoints.length, 3);
+  assert.equal(h.ui.batchState.failedCount, 1);
+  assert.equal(h.ui.batchState.unprocessedCount, 5);
+  assert.equal(h.ui.batchState.diagnostic.stage, 'BATCH_HALTED');
+  assert.equal(h.ui.batchState.diagnostic.lastFailure.errorCode, 'AI_REQUEST_TIMEOUT');
+  assert.equal(h.ui.batchState.diagnostic.attemptedModels.length, 3);
+  assert.equal(h.ui.batchState.diagnostic.cooldownModels.length, 3);
+});
+
 test('three invalid requests halt; resume and retry retain frozen settings and finish all students', async () => {
   console.error = () => {};
   let fail = true;
@@ -254,7 +330,11 @@ test('three invalid requests halt; resume and retry retain frozen settings and f
     assert.ok(c.growth.length > 0);
     assert.equal(c.observations.length, 0);
     assert.equal(c.reportScoring.enabled, false);
-    assert.ok(c.reportDetails.enabled && c.reportDetails.descriptions);
+    assert.equal(c.reportDetails, undefined);
+  }
+  for (const report of h.saved) {
+    assert.equal(report.reportContext.reportScoring.enabled, false);
+    assert.ok(report.reportContext.reportDetails.enabled && report.reportContext.reportDetails.descriptions);
   }
 });
 
@@ -340,11 +420,11 @@ test('continuation rejects a changed active period without another API request',
   assert.ok(globalThis.document.body.textContent.includes('periode telah berubah'));
 });
 
-test('429 stops immediately; exhausted 503 retries pause batch and preserve remaining students', async () => {
+test('429 stops immediately; one exhausted 503 retry pauses batch and preserves remaining students', async () => {
   console.error = () => {};
   for (const [status, expectedRequests] of [
     [429, 1],
-    [503, 4]
+    [503, 2]
   ]) {
     let fail = true;
     const h = await setup({
@@ -369,8 +449,8 @@ test('429 stops immediately; exhausted 503 retries pause batch and preserve rema
     assert.equal(h.ui.batchState.unprocessedCount, 5);
     assert.equal(h.ui.batchState.diagnostic.stage, 'BATCH_HALTED');
     if (status === 503) {
-      assert.equal(h.ui.batchState.diagnostic.lastFailure.retryCount, 3);
-      assert.equal(h.ui.batchState.diagnostic.lastFailure.attemptCount, 4);
+      assert.equal(h.ui.batchState.diagnostic.lastFailure.retryCount, 1);
+      assert.equal(h.ui.batchState.diagnostic.lastFailure.attemptCount, 2);
       assert.equal(h.ui.batchState.diagnostic.lastFailure.retryExhausted, true);
     }
     fail = false;
@@ -405,7 +485,10 @@ test('404 model failure retains Google metadata and never masquerades as authent
   assert.equal(h.ui.batchState.diagnostic.lastFailure.errorCode, 'MODEL_NOT_FOUND');
   assert.equal(h.ui.batchState.diagnostic.lastFailure.googleReason, 'MODEL_NOT_FOUND');
   assert.deepEqual(h.ui.batchState.diagnostic.lastFailure.googleFields, ['model']);
-  assert.equal(h.ui.batchState.failedCount, 6);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.ui.batchState.failedCount, 1);
+  assert.equal(h.ui.batchState.unprocessedCount, 5);
+  assert.equal(h.ui.batchState.diagnostic.stage, 'BATCH_HALTED');
 });
 
 test('external backup: isolated class batch preserves settings, halts, resumes and saves without duplicates', { skip: !process.env.PJOK_REPORT_TEST_BACKUP }, async () => {
@@ -460,10 +543,10 @@ test('external backup: isolated class batch preserves settings, halts, resumes a
     h.ui.batchScoringConfig = { enabled: true, minScore: 80, maxScore: 90 };
     fail = false;
     await h.click('Lanjutkan Belum Diproses');
-    const successful = new Set(h.saved.map((r) => r.studentId));
+    const failedBeforeRetry = h.ui.batchState.failedCount;
     const before = h.requests.length;
     await h.click('Coba Lagi yang Gagal');
-    assert.ok(h.requests.slice(before).every((c) => !successful.has(c.student.id)));
+    assert.equal(h.requests.length - before, failedBeforeRetry);
     assert.deepEqual(
       [
         h.ui.batchState.successCount,
@@ -531,23 +614,33 @@ test('a successful response resets the consecutive non-retryable 500 server fail
 
 test('transient 503 recovers on retry mid-batch and saves once without duplicating reports', async () => {
   console.error = () => {};
-  let student2Attempts = 0;
+  const apiKey = 'synthetic-key-transient-503-batch';
   const h = await setup({
-    fetchResponse: (context) => {
-      if (context.student.id.endsWith('-1')) {
-        student2Attempts++;
-        if (student2Attempts <= 2) {
-          return Response.json(
+    apiKey,
+    fetchResponse: (_context, index) =>
+      [2, 3].includes(index)
+        ? Response.json(
             { error: { code: 'AI_SERVER_ERROR', status: 'UNAVAILABLE', message: 'Transient 503' } },
             { status: 503 }
-          );
-        }
-      }
-      return provider();
-    }
+          )
+        : provider()
   });
+  h.env.storage.setItem(MODEL_CATALOG_CACHE_KEY, JSON.stringify({
+    keyFingerprint: computeApiKeyFingerprint(apiKey),
+    fetchedAt: new Date().toISOString(),
+    expiresAt: Date.now() + MODEL_CATALOG_TTL_MS,
+    models: [
+      { id: DEFAULT_GEMINI_MODEL, inputTokenLimit: 100000, outputTokenLimit: 8192 },
+      { id: 'gemini-2.5-flash', inputTokenLimit: 100000, outputTokenLimit: 8192 }
+    ]
+  }));
   await h.click('Generate Semua Laporan');
-  assert.equal(student2Attempts, 3);
+  assert.equal(h.endpoints.length, 8);
+  assert.deepEqual(
+    h.endpoints.slice(1, 4).map((url) => url.match(/models\/([^:]+)/)[1]),
+    [DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-2.5-flash']
+  );
+  assert.ok(h.endpoints.slice(3).every((url) => url.includes('gemini-2.5-flash')));
   assert.equal(h.ui.batchState.successCount, 6);
   assert.equal(h.ui.batchState.failedCount, 0);
   assert.equal(h.saved.length, 6);
@@ -605,19 +698,16 @@ test('resume and retry never re-process already succeeded students, and cancel a
   console.error = () => {};
   const h = await setup({
     aiRetryOptions: { backoffMs: [200, 200, 200], maxJitterMs: 0 },
-    fetchResponse: (context) => {
-      if (context.student.id.endsWith('-1')) {
-        return Response.json({ error: { status: 'UNAVAILABLE', message: 'Busy' } }, { status: 503 });
-      }
-      return provider();
-    }
+    fetchResponse: () => provider()
   });
   let retryWaitCount = 0;
+  let requestIndex = 0;
   globalThis.fetch = async (endpoint, options) => {
     const body = JSON.parse(options.body);
     const context = JSON.parse(body.contents[0].parts[0].text.split('Data ReportContext siswa:\n')[1].split('\n\nPRINSIP SINTESIS')[0]);
     h.requests.push(context);
-    if (context.student.id.endsWith('-1')) {
+    requestIndex++;
+    if (requestIndex === 2) {
       retryWaitCount++;
       if (retryWaitCount === 1) {
         setTimeout(() => {
@@ -635,7 +725,7 @@ test('resume and retry never re-process already succeeded students, and cancel a
   assert.equal(h.ui.batchState.unprocessedCount, 5);
   assert.equal(h.ui.batchState.diagnostic.errorCode, 'BATCH_CANCELLED');
 
-  // Switch fetch to healthy and resume; student 1 must never be re-requested
+  // Switch fetch to healthy and resume; the already saved first student must not be re-requested.
   const requestsBeforeResume = h.requests.length;
   globalThis.fetch = async (endpoint, options) => {
     const body = JSON.parse(options.body);
@@ -644,8 +734,7 @@ test('resume and retry never re-process already succeeded students, and cancel a
     return provider();
   };
   await h.click('Lanjutkan Belum Diproses');
-  const resumedIds = h.requests.slice(requestsBeforeResume).map((c) => c.student.id);
-  assert.equal(resumedIds.includes(h.source.students[0].id), false);
+  assert.equal(h.requests.length - requestsBeforeResume, 5);
   assert.equal(h.ui.batchState.successCount, 6);
   assert.equal(h.env.read().studentReports.length, 6);
 });

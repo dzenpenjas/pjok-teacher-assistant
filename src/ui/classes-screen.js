@@ -1966,6 +1966,7 @@ export function renderClassesScreen(state, actions) {
         classUi.batchState.frozenCompatibilityLevel = "estimated";
         classUi.batchState.modelSwitchReason = null;
         classUi.batchState.triedModels = [];
+        classUi.batchState.failedModels = [];
         classUi.batchState.modelRecovery = null;
       }
 
@@ -2028,6 +2029,14 @@ export function renderClassesScreen(state, actions) {
         classUi.batchState.unprocessedCount = unprocessed;
         classUi.batchState.failedStudentIds = Array.from(failedIdsSet);
         classUi.batchState.unprocessedStudentIds = Array.from(unprocessedIdsSet);
+        if (classUi.batchState.diagnostic) {
+          Object.assign(classUi.batchState.diagnostic, {
+            successCount: success,
+            failedCount: failed,
+            skippedCount: skipped,
+            unprocessedCount: unprocessed
+          });
+        }
       }
 
       if (!isContinuing) {
@@ -2047,6 +2056,14 @@ export function renderClassesScreen(state, actions) {
         ? classUi.batchState.diagnostic.runId
         : `batch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const startedAt = new Date().toISOString();
+      const previousFailure = classUi.batchState.diagnostic?.lastFailure;
+      const lastFailure = previousFailure && typeof previousFailure === "object"
+        ? Object.fromEntries(
+            Object.entries(previousFailure).filter(([key]) =>
+              !["studentId", "studentName", "studentNumber", "student"].includes(key)
+            )
+          )
+        : null;
 
       const batchIdsList = Array.isArray(classUi.batchState.batchStudentIds) && classUi.batchState.batchStudentIds.length
         ? classUi.batchState.batchStudentIds
@@ -2068,7 +2085,12 @@ export function renderClassesScreen(state, actions) {
       let activeModelMode = classUi.batchState.frozenModelMode || "auto";
       let activeCompatLevel = classUi.batchState.frozenCompatibilityLevel || "estimated";
       let activeEp = buildGeminiEndpoint(activeModelId);
-      const activeSwitchReason = classUi.batchState.modelSwitchReason || null;
+      let activeSwitchReason = classUi.batchState.modelSwitchReason || null;
+      const failedModelIds = new Set(
+        isContinuing && Array.isArray(classUi.batchState.failedModels)
+          ? classUi.batchState.failedModels
+          : []
+      );
       const estimatedTokenNeeds = estimateRequiredTokens({ feature: "report" });
       let batchDiscoveryStatus = "SKIPPED";
 
@@ -2082,10 +2104,12 @@ export function renderClassesScreen(state, actions) {
         runId,
         startedAt,
         stage: BATCH_STAGES.BATCH_STARTED,
-        studentId: null,
-        studentName: null,
         studentIndex: 0,
         totalStudents: batchIdsList.length,
+        successCount: classUi.batchState.successCount,
+        failedCount: classUi.batchState.failedCount,
+        skippedCount: classUi.batchState.skippedCount,
+        unprocessedCount: classUi.batchState.unprocessedCount,
         assessmentCount: 0,
         growthCount: 0,
         observationCount: 0,
@@ -2104,7 +2128,7 @@ export function renderClassesScreen(state, actions) {
         attemptHistory: [],
         stopReason: null,
         retryAttempt: 0,
-        maxRetries: 3,
+        maxRetries: 1,
         retryWaitMs: null,
         retryStartedAt: null,
         retryHttpStatus: null,
@@ -2129,6 +2153,12 @@ export function renderClassesScreen(state, actions) {
         batchRecoveryStatus: isModelRecoveryContinue ? "MODEL_SWITCH_RESUMED" : null,
         apiModel: activeEp.apiModel,
         apiEndpoint: activeEp.apiEndpoint,
+        initialModel: activeEp.apiModel,
+        attemptedModels: [],
+        cooldownModels: [],
+        studentElapsedMs: null,
+        pauseReason: null,
+        resumeState: isContinuing ? "RESUMING" : "NEW_BATCH",
         requestBytes: null,
         requestChars: null,
         failureStage: null,
@@ -2136,7 +2166,7 @@ export function renderClassesScreen(state, actions) {
         lastCompletedStage: null,
         errorCode: null,
         errorMessage: null,
-        lastFailure: classUi.batchState.diagnostic?.lastFailure || null
+        lastFailure
       };
 
       let batchTimerInterval = null;
@@ -2400,6 +2430,8 @@ export function renderClassesScreen(state, actions) {
               errorCode: "BATCH_CANCELLED",
               errorMessage: cancelReason,
               stopReason: "Batch dibatalkan oleh pengguna",
+              pauseReason: cancelReason,
+              resumeState: "CANCELLED",
               consecutiveHttp400Count
             });
             classUi.batchState.statusSummary = `${cancelReason} (${classUi.batchState.successCount} berhasil, ${classUi.batchState.failedCount} gagal, ${classUi.batchState.skippedCount} dilewati, ${classUi.batchState.unprocessedCount} belum diproses)`;
@@ -2413,13 +2445,16 @@ export function renderClassesScreen(state, actions) {
 
           const mappedIdx = batchIdsList.indexOf(student.id);
           const studentPosition = mappedIdx >= 0 ? mappedIdx + 1 : i + 1;
+          const studentStartedAt = Date.now();
           classUi.batchState.currentStudentIndex = studentPosition;
           classUi.batchState.currentStudentName = student.name;
 
           updateDiag(BATCH_STAGES.STUDENT_SELECTED, {
-            studentId: student.id,
-            studentName: student.name,
             studentIndex: studentPosition,
+            studentElapsedMs: null,
+            initialModel: activeEp.apiModel,
+            attemptedModels: [],
+            cooldownModels: [],
             requestStartedAt: null,
             responseReceivedAt: null,
             elapsedMs: null,
@@ -2439,7 +2474,17 @@ export function renderClassesScreen(state, actions) {
             googleReason: null,
             googleFields: [],
             errorCode: null,
-            errorMessage: null
+            errorMessage: null,
+            failureStage: null,
+            pauseReason: null,
+            fallbackReason: null,
+            requestBytes: null,
+            requestChars: null,
+            requestedModel: activeEp.apiModel,
+            actualModel: activeEp.apiModel,
+            apiModel: activeEp.apiModel,
+            apiEndpoint: activeEp.apiEndpoint,
+            modelSwitchReason: activeSwitchReason
           });
 
           render();
@@ -2508,7 +2553,7 @@ export function renderClassesScreen(state, actions) {
               scoringConfig: classUi.batchState.frozenScoringConfig || frozenScoringConfig
             });
           } catch (ctxErr) {
-            console.error("[BATCH CONTEXT BUILD ERROR for student]", student.name, ctxErr);
+            console.error("[BATCH CONTEXT BUILD ERROR]");
             const ctxMsg = ctxErr?.message || "Gagal menyusun konteks data siswa";
             updateDiag(BATCH_STAGES.ERROR, {
               errorCode: "CONTEXT_BUILD_ERROR",
@@ -2517,8 +2562,6 @@ export function renderClassesScreen(state, actions) {
               stopReason: "Kesalahan penyusunan data konteks siswa (terisolasi pada siswa ini)"
             });
             classUi.batchState.diagnostic.lastFailure = {
-              studentId: student.id,
-              studentName: student.name,
               studentIndex: studentPosition,
               stage: BATCH_STAGES.CONTEXT_BUILDING,
               lastCompletedStage: classUi.batchState.diagnostic.lastCompletedStage,
@@ -2564,8 +2607,9 @@ export function renderClassesScreen(state, actions) {
               queueOptions: actions?.aiQueueOptions,
               modelId: activeEp.apiModel,
               modelMode: activeModelMode,
-              allowAutoModelFallback: false,
-              discoveryOptions: { autoDiscover: false },
+              allowAutoModelFallback: true,
+              excludeModelIds: Array.from(failedModelIds),
+              discoveryOptions: { autoDiscover: actions?.aiDiscoveryOptions?.autoDiscover !== false },
               onDiagnosticStage: (stageName, meta = {}) => {
                 const stageModel = meta?.actualModel || meta?.apiModel || activeEp.apiModel;
                 const stageEndpoint = meta?.apiEndpoint || activeEp.apiEndpoint;
@@ -2578,6 +2622,10 @@ export function renderClassesScreen(state, actions) {
                     rateLimitCategory: meta?.rateLimitCategory ?? null,
                     requestedModel: meta?.requestedModel || activeEp.apiModel,
                     actualModel: stageModel,
+                    initialModel: meta?.initialModel || activeEp.apiModel,
+                    attemptedModels: meta?.attemptedModels || [],
+                    cooldownModels: meta?.cooldownModels || [],
+                    fallbackReason: meta?.fallbackReason || null,
                     apiModel: stageModel,
                     apiEndpoint: stageEndpoint
                   });
@@ -2591,6 +2639,10 @@ export function renderClassesScreen(state, actions) {
                     requestChars: meta?.requestChars ?? null,
                     requestedModel: meta?.requestedModel || activeEp.apiModel,
                     actualModel: stageModel,
+                    initialModel: meta?.initialModel || activeEp.apiModel,
+                    attemptedModels: meta?.attemptedModels || [],
+                    cooldownModels: meta?.cooldownModels || [],
+                    fallbackReason: meta?.fallbackReason || null,
                     modelSelectionMode: meta?.modelSelectionMode || activeModelMode,
                     modelSwitchReason: meta?.modelSwitchReason ?? activeSwitchReason,
                     apiModel: stageModel,
@@ -2608,6 +2660,10 @@ export function renderClassesScreen(state, actions) {
                     requestChars: meta?.requestChars ?? null,
                     requestedModel: meta?.requestedModel || activeEp.apiModel,
                     actualModel: stageModel,
+                    initialModel: meta?.initialModel || activeEp.apiModel,
+                    attemptedModels: meta?.attemptedModels || [],
+                    cooldownModels: meta?.cooldownModels || [],
+                    fallbackReason: meta?.fallbackReason || null,
                     modelSelectionMode: meta?.modelSelectionMode || activeModelMode,
                     modelSwitchReason: meta?.modelSwitchReason ?? activeSwitchReason,
                     apiModel: stageModel,
@@ -2637,6 +2693,10 @@ export function renderClassesScreen(state, actions) {
                     requestChars: meta?.requestChars ?? null,
                     requestedModel: meta?.requestedModel || activeEp.apiModel,
                     actualModel: stageModel,
+                    initialModel: meta?.initialModel || activeEp.apiModel,
+                    attemptedModels: meta?.attemptedModels || [],
+                    cooldownModels: meta?.cooldownModels || [],
+                    fallbackReason: meta?.fallbackReason || null,
                     modelSelectionMode: meta?.modelSelectionMode || activeModelMode,
                     modelSwitchReason: meta?.modelSwitchReason ?? activeSwitchReason,
                     apiModel: stageModel,
@@ -2664,6 +2724,7 @@ export function renderClassesScreen(state, actions) {
                   updateDiag(BATCH_STAGES.API_RESPONSE_RECEIVED, {
                     responseReceivedAt: new Date(now).toISOString(),
                     elapsedMs: meta?.elapsedMs ?? (reqStartTime ? (now - reqStartTime) : null),
+                    studentElapsedMs: now - studentStartedAt,
                     httpStatus: meta?.httpStatus ?? null,
                     attemptCount: meta?.attempt ?? null,
                     requestedModel: meta?.requestedModel || activeEp.apiModel,
@@ -2685,6 +2746,23 @@ export function renderClassesScreen(state, actions) {
             consecutiveServerErrorCount = 0;
 
             if (draft && typeof draft === "object") {
+              const successfulModelId = draft._aiMetadata?.model || activeEp.apiModel;
+              const attemptedModels = Array.isArray(draft._aiMetadata?.attemptedModels)
+                ? draft._aiMetadata.attemptedModels
+                : [activeEp.apiModel];
+              for (const attemptedModel of attemptedModels) {
+                if (attemptedModel !== successfulModelId) failedModelIds.add(attemptedModel);
+              }
+              failedModelIds.delete(successfulModelId);
+              classUi.batchState.failedModels = Array.from(failedModelIds);
+              classUi.batchState.triedModels = Array.from(
+                new Set([...(classUi.batchState.triedModels || []), ...attemptedModels])
+              );
+              activeModelId = successfulModelId;
+              activeEp = buildGeminiEndpoint(successfulModelId);
+              activeSwitchReason = draft._aiMetadata?.fallbackReason || null;
+              classUi.batchState.frozenModelId = successfulModelId;
+              classUi.batchState.modelSwitchReason = activeSwitchReason;
               updateDiag(BATCH_STAGES.REPORT_SAVING);
               render();
               if (actions?.requestAppRender) {
@@ -2695,12 +2773,21 @@ export function renderClassesScreen(state, actions) {
               if (workspaceSignal?.aborted) break;
               pendingReports.set(key, { draft, reportContext });
 
-              const aiMetadata = draft._aiMetadata || {
+              const responseMetadata = draft._aiMetadata || {
                 model: activeEp.apiModel,
                 requestedModel: activeEp.apiModel,
                 selectionMode: activeModelMode,
                 modelSwitchReason: activeSwitchReason,
                 apiEndpoint: activeEp.apiEndpoint
+              };
+              const aiMetadata = {
+                model: responseMetadata.model,
+                requestedModel: responseMetadata.requestedModel,
+                selectionMode: responseMetadata.selectionMode,
+                modelSwitchReason: responseMetadata.modelSwitchReason,
+                compatibilityLevel: responseMetadata.compatibilityLevel,
+                discoveryStatus: responseMetadata.discoveryStatus,
+                apiEndpoint: responseMetadata.apiEndpoint
               };
 
               let saveResult = { success: false, error: new Error("saveStudentReport is not defined") };
@@ -2723,7 +2810,17 @@ export function renderClassesScreen(state, actions) {
                 consecutiveHttp400Count = 0;
                 classUi.batchState.consecutiveHttp400Count = 0;
                 updateDiag(BATCH_STAGES.STUDENT_DONE, {
-                  consecutiveHttp400Count: 0
+                  consecutiveHttp400Count: 0,
+                  studentElapsedMs: Date.now() - studentStartedAt,
+                  elapsedMs: draft._aiMetadata?.totalElapsedMs ?? null,
+                  attemptCount: draft._aiMetadata?.attemptCount ?? null,
+                  retryCount: draft._aiMetadata?.retryCount ?? null,
+                  attemptHistory: draft._aiMetadata?.attemptHistory || [],
+                  actualModel: successfulModelId,
+                  apiModel: successfulModelId,
+                  attemptedModels,
+                  cooldownModels: draft._aiMetadata?.cooldownModels || [],
+                  fallbackReason: draft._aiMetadata?.fallbackReason || null
                 });
               } else {
                 consecutiveHttp400Count = 0;
@@ -2738,8 +2835,6 @@ export function renderClassesScreen(state, actions) {
                   consecutiveHttp400Count: 0
                 });
                 classUi.batchState.diagnostic.lastFailure = {
-                  studentId: student.id,
-                  studentName: student.name,
                   studentIndex: studentPosition,
                   stage: BATCH_STAGES.REPORT_SAVING,
                   lastCompletedStage: BATCH_STAGES.RESPONSE_PARSING,
@@ -2782,8 +2877,6 @@ export function renderClassesScreen(state, actions) {
                 consecutiveHttp400Count: 0
               });
               classUi.batchState.diagnostic.lastFailure = {
-                studentId: student.id,
-                studentName: student.name,
                 studentIndex: studentPosition,
                 stage: BATCH_STAGES.ERROR,
                 lastCompletedStage: classUi.batchState.diagnostic.lastCompletedStage,
@@ -2829,6 +2922,8 @@ export function renderClassesScreen(state, actions) {
                 errorCode: "BATCH_CANCELLED",
                 errorMessage: cancelReason,
                 stopReason: err?.stopReason || "Batch dibatalkan oleh pengguna",
+                pauseReason: cancelReason,
+                resumeState: "CANCELLED",
                 attemptCount: err?.attemptCount ?? null,
                 retryCount: err?.retryCount ?? null,
                 retryExhausted: false,
@@ -2840,7 +2935,7 @@ export function renderClassesScreen(state, actions) {
               break;
             }
 
-            console.error("[BATCH REPORT AI ERROR for student]", student.name, err);
+            console.error("[BATCH REPORT AI ERROR]");
             const isKeyError = err?.isApiKeyError || err?.code === "AUTH_ERROR";
             const isTimeout = err?.code === "AI_REQUEST_TIMEOUT" || (err?.message && err.message.includes("timed out"));
             const httpStatus = err?.httpStatus || err?.status || (err?.message && err.message.match(/HTTP\s*(\d{3})/i)?.[1] ? Number(err.message.match(/HTTP\s*(\d{3})/i)[1]) : null);
@@ -2905,7 +3000,25 @@ export function renderClassesScreen(state, actions) {
               consecutiveHttp400Count = 0;
             }
             classUi.batchState.consecutiveHttp400Count = consecutiveHttp400Count;
-            consecutiveServerErrorCount = httpStatus >= 500 ? consecutiveServerErrorCount + 1 : 0;
+            if (isTimeout || httpStatus >= 500) {
+              consecutiveServerErrorCount++;
+            } else if (httpStatus != null) {
+              consecutiveServerErrorCount = 0;
+            }
+            const attemptedModels = Array.isArray(err?.attemptedModels) ? err.attemptedModels : [];
+            const failedCandidate = Boolean(
+              err?.allCandidatesFailed ||
+              isModelCompatErr ||
+              isTimeout ||
+              [502, 503, 504].includes(Number(httpStatus))
+            );
+            if (failedCandidate) {
+              for (const attemptedModel of attemptedModels) failedModelIds.add(attemptedModel);
+            }
+            classUi.batchState.failedModels = Array.from(failedModelIds);
+            classUi.batchState.triedModels = Array.from(
+              new Set([...(classUi.batchState.triedModels || []), ...attemptedModels])
+            );
 
             updateDiag(BATCH_STAGES.ERROR, {
               errorCode,
@@ -2918,6 +3031,7 @@ export function renderClassesScreen(state, actions) {
               failureStage,
               consecutiveHttp400Count,
               elapsedMs: resolvedElapsedMs,
+              studentElapsedMs: Date.now() - studentStartedAt,
               attemptCount,
               retryCount,
               retryExhausted,
@@ -2931,6 +3045,10 @@ export function renderClassesScreen(state, actions) {
               isModelCompatibilityError: isModelCompatErr,
               requestedModel: err?.requestedModel || activeEp.apiModel,
               actualModel: failedModel,
+              initialModel: err?.initialModel || activeEp.apiModel,
+              attemptedModels,
+              cooldownModels: err?.cooldownModels || [],
+              fallbackReason: err?.fallbackReason || null,
               modelSelectionMode: err?.modelSelectionMode || activeModelMode,
               modelSwitchReason: err?.modelSwitchReason ?? activeSwitchReason,
               apiModel: failedModel,
@@ -2940,8 +3058,6 @@ export function renderClassesScreen(state, actions) {
             });
 
             classUi.batchState.diagnostic.lastFailure = {
-              studentId: student.id,
-              studentName: student.name,
               studentIndex: studentPosition,
               stage: failureStage,
               lastCompletedStage: classUi.batchState.diagnostic.lastCompletedStage,
@@ -3008,7 +3124,14 @@ export function renderClassesScreen(state, actions) {
             const isTransientRetryExhausted = isRetryableGeminiHttpStatus(httpStatus) &&
               (retryExhausted || (retryCount ?? 0) >= 3 || httpStatus === 503);
 
-            if (isTransientRetryExhausted || consecutiveHttp400Count >= 3 || httpStatus === 429 || consecutiveServerErrorCount >= 3) {
+            if (
+              err?.allCandidatesFailed ||
+              err?.code === "NETWORK_ERROR" ||
+              isTransientRetryExhausted ||
+              consecutiveHttp400Count >= 3 ||
+              httpStatus === 429 ||
+              consecutiveServerErrorCount >= 3
+            ) {
               wasBatchHalted = true;
               const waitHint = retryAfterSeconds != null && retryAfterSeconds > 0
                 ? ` Tunggu sekitar ${retryAfterSeconds} detik sebelum melanjutkan.`
@@ -3024,6 +3147,10 @@ export function renderClassesScreen(state, actions) {
                 } else {
                   haltReason = `Batch dihentikan sementara: batas permintaan per menit tercapai (HTTP 429).${waitHint}`;
                 }
+              } else if (err?.allCandidatesFailed) {
+                haltReason = "Batch dijeda: semua model kompatibel yang dicoba gagal untuk siswa ini. Coba lanjutkan setelah model pulih atau daftar model diperbarui.";
+              } else if (err?.code === "NETWORK_ERROR") {
+                haltReason = "Batch dijeda karena koneksi AI tidak tersedia. Periksa koneksi internet sebelum melanjutkan.";
               } else if (isTransientRetryExhausted) {
                 haltReason = `Batch dijeda: layanan AI tetap tidak tersedia setelah ${retryCount || 3} percobaan ulang (HTTP ${httpStatus}). Lanjutkan saat layanan kembali normal.`;
               } else if (consecutiveServerErrorCount >= 3) {
@@ -3049,7 +3176,7 @@ export function renderClassesScreen(state, actions) {
                   rateLimitCategory,
                   reasonText: haltReason
                 };
-              } else if (isTransientRetryExhausted || (consecutiveHttp400Count >= 3 && hasModelCompatFailureInRun)) {
+              } else if (err?.allCandidatesFailed || isTimeout || isTransientRetryExhausted || (consecutiveHttp400Count >= 3 && hasModelCompatFailureInRun)) {
                 batchRecoveryStatus = "AWAITING_MODEL_RECOVERY_CONSENT";
                 const tried = classUi.batchState.triedModels || [failedModel];
                 let refreshedCatalog = null;
@@ -3090,6 +3217,8 @@ export function renderClassesScreen(state, actions) {
                 errorCode,
                 errorMessage: haltReason,
                 stopReason: stopReason || haltReason,
+                pauseReason: haltReason,
+                resumeState: "FAILED_AND_UNPROCESSED_REMAIN",
                 batchRecoveryStatus,
                 rateLimitCategory,
                 consecutiveHttp400Count
@@ -3139,7 +3268,9 @@ export function renderClassesScreen(state, actions) {
           updateDiag(BATCH_STAGES.BATCH_DONE, {
             batchRecoveryStatus: classUi.batchState.modelRecovery?.canOfferModelSwitch
               ? "AWAITING_MODEL_RECOVERY_CONSENT"
-              : (isModelRecoveryContinue ? "MODEL_SWITCH_COMPLETED" : classUi.batchState.diagnostic?.batchRecoveryStatus || null)
+              : (isModelRecoveryContinue ? "MODEL_SWITCH_COMPLETED" : classUi.batchState.diagnostic?.batchRecoveryStatus || null),
+            pauseReason: null,
+            resumeState: classUi.batchState.unprocessedCount > 0 ? "RESUMABLE" : "COMPLETE"
           });
           clearBatchTimer();
           syncBatchStateCounts();
@@ -3152,7 +3283,7 @@ export function renderClassesScreen(state, actions) {
           clearBatchTimer();
         }
       } catch (outerErr) {
-        console.error("[BATCH REPORT OUTER ERROR]", outerErr);
+        console.error("[BATCH REPORT OUTER ERROR]");
         clearBatchTimer();
         syncBatchStateCounts();
         updateDiag(BATCH_STAGES.ERROR, {
@@ -3161,8 +3292,6 @@ export function renderClassesScreen(state, actions) {
         });
         if (classUi.batchState.diagnostic) {
           classUi.batchState.diagnostic.lastFailure = {
-            studentId: classUi.batchState.diagnostic.studentId,
-            studentName: classUi.batchState.diagnostic.studentName,
             studentIndex: classUi.batchState.diagnostic.studentIndex,
             stage: BATCH_STAGES.ERROR,
             lastCompletedStage: classUi.batchState.diagnostic.lastCompletedStage,
