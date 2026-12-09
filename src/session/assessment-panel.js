@@ -366,6 +366,9 @@ export function renderAssessmentPanel(context) {
         questions: activeDefinition.questions,
         instructions: activeDefinition.instructions
       });
+      if (!targetAssessSess || !targetAssessSess.id) {
+        return;
+      }
       activeAssessSess = targetAssessSess;
     }
 

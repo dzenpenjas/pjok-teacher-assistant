@@ -1,4 +1,4 @@
-const CACHE_NAME = "pjok-teacher-assistant-v56";
+const CACHE_NAME = "pjok-teacher-assistant-v57";
 
 const APP_ASSETS = [
   "./",
@@ -25,6 +25,7 @@ const APP_ASSETS = [
   "./src/data/growth-reference/who2007/wfa-boys.js",
   "./src/data/growth-reference/who2007/wfa-girls.js",
   "./src/storage/backup.js",
+  "./src/storage/change-detection.js",
   "./src/storage/storage.js",
   "./src/repositories/academic-year-repository.js",
   "./src/repositories/base-repository.js",
@@ -37,6 +38,7 @@ const APP_ASSETS = [
   "./src/repositories/school-repository.js",
   "./src/repositories/semester-repository.js",
   "./src/repositories/student-repository.js",
+  "./src/repositories/student-report-repository.js",
   "./src/repositories/tag-repository.js",
   "./src/repositories/teacher-repository.js",
   "./src/repositories/session-activity-repository.js",
@@ -110,21 +112,73 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+function shouldBypassCacheForRequest(request) {
+  if (!request || request.method !== "GET") {
+    return true;
+  }
+
+  let requestUrl;
+  try {
+    requestUrl = new URL(request.url);
+  } catch {
+    return true;
+  }
+
+  if (requestUrl.protocol !== "http:" && requestUrl.protocol !== "https:") {
+    return true;
+  }
+
+  const host = requestUrl.hostname.toLowerCase();
+  if (
+    host === "generativelanguage.googleapis.com" ||
+    host.endsWith(".supabase.co") ||
+    host.endsWith(".supabase.in") ||
+    host.endsWith(".supabase.net") ||
+    host === "accounts.google.com" ||
+    host === "oauth2.googleapis.com"
+  ) {
+    return true;
+  }
+
+  const expectedOrigin =
+    (typeof self !== "undefined" && self.location && self.location.origin) ||
+    (typeof self !== "undefined" && self.registration?.scope
+      ? new URL(self.registration.scope).origin
+      : null);
+
+  if (expectedOrigin && requestUrl.origin !== expectedOrigin) {
+    return true;
+  }
+
+  const scopeUrl = typeof self !== "undefined" && self.registration?.scope ? self.registration.scope : null;
+  if (scopeUrl) {
+    const scopePrefix = scopeUrl.endsWith("/") ? scopeUrl : `${scopeUrl}/`;
+    const scopeBaseNoSlash = scopePrefix.slice(0, -1);
+    if (requestUrl.href !== scopeBaseNoSlash && !requestUrl.href.startsWith(scopePrefix)) {
+      return true;
+    }
+  }
+
+  const pathLower = requestUrl.pathname.toLowerCase();
+  if (
+    pathLower.startsWith("/api/") ||
+    pathLower.includes("/api/") ||
+    pathLower.includes("/auth/") ||
+    pathLower.includes("/oauth") ||
+    pathLower.includes("/supabase/")
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 self.addEventListener("fetch", (event) => {
-  if (event.request.method !== "GET") {
+  if (shouldBypassCacheForRequest(event.request)) {
     return;
   }
 
-  try {
-    const requestUrl = new URL(event.request.url);
-    if (requestUrl.pathname.startsWith("/api/")) {
-      return;
-    }
-  } catch {
-    // Ignore malformed URL edge cases
-  }
-
-  // Network-First, falling back to Cache
+  // Network-First, falling back to Cache (strictly same-origin app shell & static assets)
   const isNavigation = event.request.mode === "navigate";
   const isUnexpectedHtml = (response) =>
     !isNavigation && response.headers.get("content-type")?.includes("text/html");
@@ -135,7 +189,7 @@ self.addEventListener("fetch", (event) => {
         if (isUnexpectedHtml(networkResponse)) {
           throw new Error("HTML received for an asset request");
         }
-        // Cache the successful network response for offline availability
+        // Cache the successful same-origin static/navigation response for offline availability
         if (networkResponse && networkResponse.status === 200) {
           const responseClone = networkResponse.clone();
           caches.open(CACHE_NAME).then((cache) => {

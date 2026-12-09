@@ -497,11 +497,15 @@ export function renderStudentDetailModal(studentId, context, onClose) {
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       if (context.actions?.createObservation) {
-        context.actions.createObservation({
+        const res = context.actions.createObservation({
           studentId: student.id,
           text: input.value.trim(),
           type: typeSelect.value
         });
+        if (res && res.success === false) {
+          return;
+        }
+        input.value = "";
       }
     });
 

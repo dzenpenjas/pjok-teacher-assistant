@@ -53,6 +53,9 @@ export class SessionManager {
       status: SESSION_STATUS.planned,
       state: SESSION_ENGINE_STATE.NOT_STARTED
     });
+    if (created && created.success === false) {
+      throw created.error || new Error("Gagal menyimpan sesi baru ke penyimpanan lokal.");
+    }
     const newSession = Array.isArray(created) ? created.at(-1) : created;
 
     if (options.startImmediately && newSession) {
@@ -91,7 +94,10 @@ export class SessionManager {
       { startTime: session.startTime || startedAt }
     );
 
-    this.sessionRepository.update(session.id, updatedSession);
+    const updateRes = this.sessionRepository.update(session.id, updatedSession);
+    if (updateRes && updateRes.success === false) {
+      throw updateRes.error || new Error("Gagal menyimpan status mulai sesi.");
+    }
     return this.sessionRepository.findById(session.id);
   }
 
@@ -108,7 +114,10 @@ export class SessionManager {
       "session-paused"
     );
 
-    this.sessionRepository.update(session.id, updatedSession);
+    const updateRes = this.sessionRepository.update(session.id, updatedSession);
+    if (updateRes && updateRes.success === false) {
+      throw updateRes.error || new Error("Gagal menyimpan status jeda sesi.");
+    }
     return this.sessionRepository.findById(session.id);
   }
 
@@ -129,7 +138,10 @@ export class SessionManager {
       ...updates,
       updatedAt: new Date().toISOString()
     };
-    this.sessionRepository.update(sessionId, updated);
+    const updateRes = this.sessionRepository.update(sessionId, updated);
+    if (updateRes && updateRes.success === false) {
+      throw updateRes.error || new Error("Gagal menyimpan pembaruan sesi.");
+    }
     return this.sessionRepository.findById(sessionId);
   }
 
@@ -151,7 +163,10 @@ export class SessionManager {
       { endTime: finishedAt }
     );
 
-    this.sessionRepository.update(session.id, updatedSession);
+    const updateRes = this.sessionRepository.update(session.id, updatedSession);
+    if (updateRes && updateRes.success === false) {
+      throw new Error("Status sesi gagal disimpan. Periksa ruang penyimpanan browser lalu coba kembali.");
+    }
     const persisted = this.sessionRepository.findById(session.id);
     if (persisted?.status !== SESSION_STATUS.completed || persisted.endTime !== finishedAt) {
       throw new Error("Status sesi gagal disimpan. Periksa ruang penyimpanan browser lalu coba kembali.");
@@ -176,7 +191,10 @@ export class SessionManager {
       { endTime: new Date().toISOString() }
     );
 
-    this.sessionRepository.update(session.id, updatedSession);
+    const updateRes = this.sessionRepository.update(session.id, updatedSession);
+    if (updateRes && updateRes.success === false) {
+      throw updateRes.error || new Error("Gagal menyimpan pembatalan sesi.");
+    }
     return this.sessionRepository.findById(session.id);
   }
 

@@ -1,5 +1,11 @@
 import { SCREENS } from "./data/schema.js";
-import { createStudent, createStudentNote, createGrowthRecord } from "./data/models.js";
+import {
+  createStudent,
+  createStudentNote,
+  createGrowthRecord,
+  createAttendanceRecord,
+  createSessionActivity
+} from "./data/models.js";
 import {
   importStateFromJson,
   exportStateAsJson,
@@ -7,7 +13,13 @@ import {
   generateBackupFilename,
   recordManualExport
 } from "./storage/backup.js";
-import { loadState, loadStateWithStatus, saveState } from "./storage/storage.js";
+import {
+  loadState,
+  loadStateWithStatus,
+  saveState,
+  createSafetySnapshot,
+  restoreSafetySnapshot
+} from "./storage/storage.js";
 import { createRepositoryContext } from "./repositories/repository-context.js";
 import { SessionManager } from "./services/session-manager.js";
 import { createNavigation } from "./ui/navigation.js";
@@ -35,11 +47,17 @@ const appRoot = typeof document !== "undefined" && typeof document.querySelector
 let startupIssue = null;
 const initialStorageLoad = loadStateWithStatus();
 let appState = initialStorageLoad.state;
-if (initialStorageLoad.status === "corrupt" || initialStorageLoad.status === "storage_unavailable") {
+if (
+  initialStorageLoad.status === "corrupt" ||
+  initialStorageLoad.status === "storage_unavailable" ||
+  initialStorageLoad.status === "unsupported_version" ||
+  initialStorageLoad.status === "invariant_conflict"
+) {
   startupIssue = {
     stage: "storage-init",
     status: initialStorageLoad.status,
     rawState: initialStorageLoad.rawState,
+    invariantConflicts: initialStorageLoad.invariantConflicts || [],
     error: initialStorageLoad.error
   };
 }
@@ -105,10 +123,23 @@ function setScreen(screenId) {
   if (!confirmIfDirty()) {
     return;
   }
-  appState = saveState({
-    ...appState,
-    currentScreen: isKnownScreen(screenId) ? screenId : SCREENS.dashboard
-  });
+  const nextScreen = isKnownScreen(screenId) ? screenId : SCREENS.dashboard;
+  const latestState = loadState();
+  const saveResult = saveState(
+    {
+      ...latestState,
+      currentScreen: nextScreen
+    },
+    Number.isFinite(Number(latestState?._storageRevision))
+      ? { expectedRevision: latestState._storageRevision }
+      : {}
+  );
+  if (saveResult && saveResult.success === false) {
+    appState = { ...saveResult, currentScreen: nextScreen };
+    showToast("Gagal menyimpan posisi layar ke penyimpanan lokal.", 3000);
+  } else {
+    appState = saveResult;
+  }
   renderApp();
 }
 
@@ -121,12 +152,19 @@ function refreshState() {
 function syncSessionPointer() {
   const session = sessionManager.getResumeCandidate();
   const activeSessionId = session ? session.id : null;
+  const latestState = loadState();
 
-  if (appState.activeSessionId !== activeSessionId) {
-    appState = saveState({
-      ...appState,
-      activeSessionId
-    });
+  if (latestState.activeSessionId !== activeSessionId) {
+    const saved = saveState(
+      {
+        ...latestState,
+        activeSessionId
+      },
+      Number.isFinite(Number(latestState?._storageRevision))
+        ? { expectedRevision: latestState._storageRevision }
+        : {}
+    );
+    appState = saved && saved.success !== false ? saved : latestState;
   }
 }
 
@@ -174,18 +212,26 @@ function createCrudActions() {
     // FIRST RUN & SETUP ACTIONS
     completeFirstRunSetup: (vals = {}) => {
       if (vals.schoolName && vals.schoolName.trim()) {
-        repositories.schools.save({
+        const res = repositories.schools.save({
           name: vals.schoolName.trim(),
           address: (vals.schoolAddress || "").trim(),
           phone: (vals.schoolPhone || "").trim()
         });
+        if (res && res.success === false) {
+          showToast("Gagal menyimpan profil sekolah. Periksa penyimpanan browser.", 3500);
+          return { success: false, error: res.error };
+        }
       }
       if (vals.teacherName && vals.teacherName.trim()) {
-        repositories.teachers.save({
+        const res = repositories.teachers.save({
           name: vals.teacherName.trim(),
           employeeNumber: (vals.employeeNumber || "").trim(),
           phone: (vals.teacherPhone || "").trim()
         });
+        if (res && res.success === false) {
+          showToast("Gagal menyimpan profil guru. Periksa penyimpanan browser.", 3500);
+          return { success: false, error: res.error };
+        }
       }
 
       let activeYear = repositories.academicYears.findAll()[0];
@@ -194,13 +240,21 @@ function createCrudActions() {
           name: (vals.academicYearName || "2026/2027").trim(),
           isActive: true
         });
-        activeYear = Array.isArray(res) ? res.at(-1) : res;
+        if (res && res.success === false) {
+          showToast("Gagal menyimpan tahun ajaran awal.", 3500);
+          return { success: false, error: res.error };
+        }
+        activeYear = res?.data || (Array.isArray(res) ? res.at(-1) : res);
       } else if (vals.academicYearName && vals.academicYearName.trim()) {
-        repositories.academicYears.update(activeYear.id, {
+        const res = repositories.academicYears.update(activeYear.id, {
           ...activeYear,
           name: vals.academicYearName.trim(),
           isActive: true
         });
+        if (res && res.success === false) {
+          showToast("Gagal memperbarui tahun ajaran.", 3500);
+          return { success: false, error: res.error };
+        }
       }
 
       let activeSemester = repositories.semesters.findAll()[0];
@@ -210,36 +264,65 @@ function createCrudActions() {
           academicYearId: activeYear ? activeYear.id : "",
           isActive: true
         });
-        activeSemester = Array.isArray(res) ? res.at(-1) : res;
+        if (res && res.success === false) {
+          showToast("Gagal menyimpan semester awal.", 3500);
+          return { success: false, error: res.error };
+        }
+        activeSemester = res?.data || (Array.isArray(res) ? res.at(-1) : res);
       } else {
-        repositories.semesters.update(activeSemester.id, {
+        const res = repositories.semesters.update(activeSemester.id, {
           ...activeSemester,
           name: (vals.semesterName && vals.semesterName.trim()) ? vals.semesterName.trim() : activeSemester.name,
           academicYearId: activeYear ? activeYear.id : activeSemester.academicYearId,
           isActive: true
         });
+        if (res && res.success === false) {
+          showToast("Gagal memperbarui semester.", 3500);
+          return { success: false, error: res.error };
+        }
       }
 
       const latestState = loadState();
-      appState = saveState({
-        ...latestState,
-        activeAcademicYearId: activeYear?.id || null,
-        activeSemesterId: activeSemester?.id || null,
-        currentScreen: SCREENS.dashboard
-      });
+      const saved = saveState(
+        {
+          ...latestState,
+          activeAcademicYearId: activeYear?.id || null,
+          activeSemesterId: activeSemester?.id || null,
+          currentScreen: SCREENS.dashboard
+        },
+        Number.isFinite(Number(latestState?._storageRevision))
+          ? { expectedRevision: latestState._storageRevision }
+          : {}
+      );
+      if (saved && saved.success === false) {
+        showToast("Gagal menyelesaikan penyiapan awal. Data gagal disimpan.", 3500);
+        return { success: false, error: saved.error };
+      }
+      appState = saved;
       refreshState();
+      return { success: true, error: null };
     },
 
     loadDemoData: () => {
       const seed = createSeedData();
-      appState = saveState({
-        ...appState,
-        ...seed,
-        activeAcademicYearId: seed.academicYears[0]?.id || null,
-        activeSemesterId: seed.semesters[0]?.id || null,
-        currentScreen: SCREENS.dashboard
-      });
+      const latestState = loadState();
+      const saved = saveState(
+        {
+          ...latestState,
+          ...seed,
+          activeAcademicYearId: seed.academicYears[0]?.id || null,
+          activeSemesterId: seed.semesters[0]?.id || null,
+          currentScreen: SCREENS.dashboard
+        },
+        { force: true }
+      );
+      if (saved && saved.success === false) {
+        showToast("Gagal memuat data demo ke penyimpanan lokal.", 3500);
+        return { success: false, error: saved.error };
+      }
+      appState = saved;
       refreshState();
+      return { success: true, error: null };
     },
 
     // SESSION SELECTION & LAUNCHER
@@ -277,10 +360,16 @@ function createCrudActions() {
           }
         }
 
-        const resumed = sessionManager.resumeSession(pausedForClass.id);
+        let resumed = null;
+        try {
+          resumed = sessionManager.resumeSession(pausedForClass.id);
+        } catch (resumeErr) {
+          showToast(resumeErr?.message || "Sesi gagal dilanjutkan. Periksa penyimpanan lokal.", 3500);
+          return { success: false, error: resumeErr };
+        }
         if (!resumed || resumed.status !== "active") {
-          window.alert("Sesi gagal dilanjutkan. Silakan coba kembali.");
-          return;
+          showToast("Sesi gagal dilanjutkan. Silakan coba kembali.", 3500);
+          return { success: false, error: new Error("Sesi gagal dilanjutkan.") };
         }
         explicitSessionId = resumed.id;
         refreshState();
@@ -315,23 +404,29 @@ function createCrudActions() {
       const academicYear = appState.academicYears.find((y) => y.id === appState.activeAcademicYearId) || appState.academicYears[0];
       const semester = appState.semesters.find((s) => s.id === appState.activeSemesterId) || appState.semesters[0];
 
-      const newSession = sessionManager.createSession(
-        {
-          schoolId: school?.id || "",
-          teacherId: teacher?.id || "",
-          academicYearId: academicYear?.id || "",
-          semesterId: semester?.id || "",
-          classId,
-          sessionNumber: nextNum,
-          date: today,
-          startTime: overrides.startTime || "07:30",
-          topic: overrides.topic || `Pertemuan PJOK Ke-${nextNum}`,
-          material: overrides.material || "Praktik Kebugaran & Gerak Dasar",
-          location: overrides.location || "Lapangan Utama",
-          weather: overrides.weather || "Cerah"
-        },
-        { startImmediately: true, autoPauseOther: true }
-      );
+      let newSession = null;
+      try {
+        newSession = sessionManager.createSession(
+          {
+            schoolId: school?.id || "",
+            teacherId: teacher?.id || "",
+            academicYearId: academicYear?.id || "",
+            semesterId: semester?.id || "",
+            classId,
+            sessionNumber: nextNum,
+            date: today,
+            startTime: overrides.startTime || "07:30",
+            topic: overrides.topic || `Pertemuan PJOK Ke-${nextNum}`,
+            material: overrides.material || "Praktik Kebugaran & Gerak Dasar",
+            location: overrides.location || "Lapangan Utama",
+            weather: overrides.weather || "Cerah"
+          },
+          { startImmediately: true, autoPauseOther: true }
+        );
+      } catch (sessionErr) {
+        showToast(sessionErr?.message || "Gagal memulai sesi mengajar baru.", 3500);
+        return { success: false, error: sessionErr };
+      }
 
       if (newSession) {
         explicitSessionId = newSession.id;
@@ -347,92 +442,176 @@ function createCrudActions() {
 
     // SINGLETON PROFILES
     saveSchool: (input) => {
-      repositories.schools.save(input);
+      const res = repositories.schools.save(input);
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan profil sekolah. Periksa ruang penyimpanan.", 3500);
+        return { success: false, data: null, error: res.error };
+      }
       refreshState();
+      return { success: true, data: res?.data || res, error: null };
     },
     saveSchoolProfile: (input) => {
-      repositories.schools.save(input);
+      const res = repositories.schools.save(input);
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan profil sekolah. Periksa ruang penyimpanan.", 3500);
+        return { success: false, data: null, error: res.error };
+      }
       refreshState();
+      return { success: true, data: res?.data || res, error: null };
     },
     saveTeacher: (input) => {
-      repositories.teachers.save(input);
+      const res = repositories.teachers.save(input);
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan profil guru. Periksa ruang penyimpanan.", 3500);
+        return { success: false, data: null, error: res.error };
+      }
       refreshState();
+      return { success: true, data: res?.data || res, error: null };
     },
     saveTeacherProfile: (input) => {
-      repositories.teachers.save(input);
+      const res = repositories.teachers.save(input);
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan profil guru. Periksa ruang penyimpanan.", 3500);
+        return { success: false, data: null, error: res.error };
+      }
       refreshState();
+      return { success: true, data: res?.data || res, error: null };
     },
 
     // MASTER DATA ACTIONS
     createSchool: (input) => {
-      repositories.schools.save(input);
+      const res = repositories.schools.save(input);
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan profil sekolah.", 3500);
+        return { success: false, data: null, error: res.error };
+      }
       refreshState();
+      return { success: true, data: res?.data || res, error: null };
     },
     updateSchool: (id, input) => {
-      repositories.schools.save(input);
+      const res = repositories.schools.save(input);
+      if (res && res.success === false) {
+        showToast("Gagal memperbarui profil sekolah.", 3500);
+        return { success: false, data: null, error: res.error };
+      }
       refreshState();
+      return { success: true, data: res?.data || res, error: null };
     },
     deleteSchool: () => {
-      window.alert("Data sekolah merupakan profil utama dan tidak dapat dihapus.");
+      showToast("Data sekolah merupakan profil utama dan tidak dapat dihapus.", 3000);
+      return { success: false, error: new Error("Profil sekolah tidak dapat dihapus.") };
     },
     createTeacher: (input) => {
-      repositories.teachers.save(input);
+      const res = repositories.teachers.save(input);
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan profil guru.", 3500);
+        return { success: false, data: null, error: res.error };
+      }
       refreshState();
+      return { success: true, data: res?.data || res, error: null };
     },
     updateTeacher: (id, input) => {
-      repositories.teachers.save(input);
+      const res = repositories.teachers.save(input);
+      if (res && res.success === false) {
+        showToast("Gagal memperbarui profil guru.", 3500);
+        return { success: false, data: null, error: res.error };
+      }
       refreshState();
+      return { success: true, data: res?.data || res, error: null };
     },
     deleteTeacher: () => {
-      window.alert("Data guru merupakan profil utama dan tidak dapat dihapus.");
+      showToast("Data guru merupakan profil utama dan tidak dapat dihapus.", 3000);
+      return { success: false, error: new Error("Profil guru tidak dapat dihapus.") };
     },
     createAcademicYear: (input) => {
       const res = repositories.academicYears.create(input);
-      const newYear = Array.isArray(res) ? res.at(-1) : res;
-      if (newYear && !appState.activeAcademicYearId) {
-        repositories.academicYears.setActive(newYear.id);
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan tahun ajaran.", 3500);
+        return { success: false, data: null, error: res.error };
       }
+      const newYear = res?.data || (Array.isArray(res) ? res.at(-1) : res);
       refreshState();
+      return { success: true, data: newYear, error: null };
     },
     updateAcademicYear: (id, input) => {
-      repositories.academicYears.update(id, input);
+      const res = repositories.academicYears.update(id, input);
+      if (res && res.success === false) {
+        showToast("Gagal memperbarui tahun ajaran.", 3500);
+        return { success: false, error: res.error };
+      }
       refreshState();
+      return { success: true, error: null };
+    },
+    setActiveAcademicYear: (id) => {
+      const res = repositories.academicYears.setActive(id);
+      if (res && res.success === false) {
+        showToast(res.error?.message || "Gagal mengaktifkan tahun ajaran.", 3500);
+        return { success: false, data: null, error: res.error };
+      }
+      refreshState();
+      return { success: true, data: res?.data || res, error: null };
     },
     deleteAcademicYear: (id) => {
       if (window.confirm("Hapus tahun ajaran ini?")) {
-        repositories.academicYears.delete(id);
+        const res = repositories.academicYears.delete(id);
+        if (res && res.success === false) {
+          showToast("Gagal menghapus tahun ajaran.", 3500);
+          return { success: false, error: res.error };
+        }
         refreshState();
+        return { success: true, error: null };
       }
+      return { success: false, cancelled: true, error: null };
     },
     createSemester: (input) => {
       const activeYear = repositories.academicYears.getActive();
       if (!activeYear) {
-        window.alert("Tambahkan Tahun Ajaran terlebih dahulu.");
-        return;
+        showToast("Tambahkan Tahun Ajaran terlebih dahulu.", 3000);
+        return { success: false, data: null, error: new Error("Tahun ajaran aktif belum tersedia.") };
       }
 
       const res = repositories.semesters.create({
         ...input,
         academicYearId: activeYear.id,
-        isActive: !appState.activeSemesterId
+        isActive: input?.isActive !== undefined ? Boolean(input.isActive) : !appState.activeSemesterId
       });
-      const newSemester = Array.isArray(res) ? res.at(-1) : res;
-
-      if (newSemester && !appState.activeSemesterId) {
-        repositories.semesters.setActive(newSemester.id);
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan semester.", 3500);
+        return { success: false, data: null, error: res.error };
       }
-
+      const newSemester = res?.data || (Array.isArray(res) ? res.at(-1) : res);
       refreshState();
+      return { success: true, data: newSemester, error: null };
     },
     updateSemester: (id, input) => {
-      repositories.semesters.update(id, input);
+      const res = repositories.semesters.update(id, input);
+      if (res && res.success === false) {
+        showToast("Gagal memperbarui semester.", 3500);
+        return { success: false, error: res.error };
+      }
       refreshState();
+      return { success: true, error: null };
+    },
+    setActiveSemester: (id) => {
+      const res = repositories.semesters.setActive(id);
+      if (res && res.success === false) {
+        showToast(res.error?.message || "Gagal mengaktifkan semester.", 3500);
+        return { success: false, data: null, error: res.error };
+      }
+      refreshState();
+      return { success: true, data: res?.data || res, error: null };
     },
     deleteSemester: (id) => {
       if (window.confirm("Hapus semester ini?")) {
-        repositories.semesters.delete(id);
+        const res = repositories.semesters.delete(id);
+        if (res && res.success === false) {
+          showToast("Gagal menghapus semester.", 3500);
+          return { success: false, error: res.error };
+        }
         refreshState();
+        return { success: true, error: null };
       }
+      return { success: false, cancelled: true, error: null };
     },
     createClass: (input) => {
       const name = String(input?.name || "").trim();
@@ -587,18 +766,34 @@ function createCrudActions() {
       };
     },
     createTag: (input) => {
-      repositories.tags.create(input);
+      const res = repositories.tags.create(input);
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan tag siswa.", 3500);
+        return { success: false, error: res.error };
+      }
       refreshState();
+      return { success: true, data: res.at(-1), error: null };
     },
     updateTag: (id, input) => {
-      repositories.tags.update(id, input);
+      const res = repositories.tags.update(id, input);
+      if (res && res.success === false) {
+        showToast("Gagal memperbarui tag siswa.", 3500);
+        return { success: false, error: res.error };
+      }
       refreshState();
+      return { success: true, error: null };
     },
     deleteTag: (id) => {
       if (window.confirm("Hapus tag ini?")) {
-        repositories.tags.delete(id);
+        const res = repositories.tags.delete(id);
+        if (res && res.success === false) {
+          showToast("Gagal menghapus tag siswa.", 3500);
+          return { success: false, error: res.error };
+        }
         refreshState();
+        return { success: true, error: null };
       }
+      return { success: false, cancelled: true, error: null };
     },
     createStudent: (input) => {
       const state = repositories.students.loadState();
@@ -785,7 +980,9 @@ function createCrudActions() {
     setAttendanceStatus: (studentId, status) => {
       const sessionContext = getSessionContext();
       const session = sessionContext.session;
-      if (!session || sessionManager.isReadOnly(session)) return;
+      if (!session || sessionManager.isReadOnly(session)) {
+        return { success: false, error: new Error("Sesi tidak aktif atau hanya baca.") };
+      }
 
       const existing = repositories.attendanceRecords.findBySessionAndStudent(session.id, studentId);
       const payload = {
@@ -795,102 +992,176 @@ function createCrudActions() {
         recordedAt: new Date().toISOString()
       };
 
-      if (existing) {
-        repositories.attendanceRecords.update(existing.id, payload);
-      } else {
-        repositories.attendanceRecords.create(payload);
+      const res = existing
+        ? repositories.attendanceRecords.update(existing.id, payload)
+        : repositories.attendanceRecords.create(payload);
+
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan presensi siswa. Periksa penyimpanan lokal.", 3500);
+        return { success: false, error: res.error || new Error("Gagal menyimpan presensi siswa.") };
       }
 
       refreshState();
+      return { success: true, error: null };
     },
 
     markAllPresent: (sessionId) => {
       const session = repositories.sessions.findById(sessionId) || getSessionContext().session;
-      if (!session || sessionManager.isReadOnly(session)) return;
+      if (!session || sessionManager.isReadOnly(session)) {
+        return { success: false, error: new Error("Sesi tidak aktif atau hanya baca.") };
+      }
 
-      const classStudents = repositories.students.findByClass(session.classId);
+      const latestState = loadState();
+      const classStudents = (latestState.students || []).filter((s) => s.classId === session.classId);
       const now = new Date().toISOString();
+      const nextRecords = [...(latestState.attendanceRecords || [])];
 
       classStudents.forEach((student) => {
-        const existing = repositories.attendanceRecords.findBySessionAndStudent(session.id, student.id);
-        if (existing) {
-          repositories.attendanceRecords.update(existing.id, {
-            ...existing,
+        const idx = nextRecords.findIndex(
+          (r) => r.sessionId === session.id && r.studentId === student.id
+        );
+        if (idx >= 0) {
+          nextRecords[idx] = createAttendanceRecord({
+            ...nextRecords[idx],
+            id: nextRecords[idx].id,
+            createdAt: nextRecords[idx].createdAt,
             status: "present",
             recordedAt: now
           });
         } else {
-          repositories.attendanceRecords.create({
-            sessionId: session.id,
-            studentId: student.id,
-            status: "present",
-            recordedAt: now
-          });
+          nextRecords.push(
+            createAttendanceRecord({
+              sessionId: session.id,
+              studentId: student.id,
+              status: "present",
+              recordedAt: now
+            })
+          );
         }
       });
 
+      const saveResult = saveState(
+        {
+          ...latestState,
+          attendanceRecords: nextRecords
+        },
+        Number.isFinite(Number(latestState?._storageRevision))
+          ? { expectedRevision: latestState._storageRevision }
+          : {}
+      );
+
+      if (saveResult && saveResult.success === false) {
+        showToast("Gagal menyimpan presensi massal. Periksa penyimpanan lokal.", 3500);
+        return { success: false, error: saveResult.error || new Error("Gagal menyimpan presensi massal.") };
+      }
+
       refreshState();
+      return { success: true, error: null };
     },
 
     // ACTIVITY & TIMER ACTIONS
     loadDefaultActivities: (sessionId) => {
       const session = repositories.sessions.findById(sessionId);
-      if (!session || sessionManager.isReadOnly(session)) return;
-      loadDefaultActivitiesForSession(sessionId);
+      if (!session || sessionManager.isReadOnly(session)) {
+        return { success: false, error: new Error("Sesi tidak dapat diubah.") };
+      }
+      const res = loadDefaultActivitiesForSession(sessionId);
+      if (res && res.success === false) {
+        showToast("Gagal memuat aktivitas standar.", 3500);
+        return res;
+      }
       refreshState();
+      return { success: true, error: null };
     },
     createSessionActivity: (input) => {
       if (input.sessionId) {
         const session = repositories.sessions.findById(input.sessionId);
-        if (session && sessionManager.isReadOnly(session)) return;
+        if (session && sessionManager.isReadOnly(session)) {
+          return { success: false, error: new Error("Sesi hanya baca.") };
+        }
       }
-      repositories.sessionActivities.create(input);
+      const res = repositories.sessionActivities.create(input);
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan aktivitas sesi.", 3500);
+        return { success: false, error: res.error };
+      }
       refreshState();
+      return { success: true, data: res.at(-1), error: null };
     },
     updateSessionActivity: (id, input) => {
       const activity = repositories.sessionActivities.findById(id);
       if (activity && activity.sessionId) {
         const session = repositories.sessions.findById(activity.sessionId);
-        if (session && sessionManager.isReadOnly(session)) return;
+        if (session && sessionManager.isReadOnly(session)) {
+          return { success: false, error: new Error("Sesi hanya baca.") };
+        }
       }
-      // Ensure sessionId is not modified for archived or existing sessions
       const protectedInput = { ...input };
       delete protectedInput.sessionId;
-      repositories.sessionActivities.update(id, protectedInput);
+      const res = repositories.sessionActivities.update(id, protectedInput);
+      if (res && res.success === false) {
+        showToast("Gagal memperbarui aktivitas sesi.", 3500);
+        return { success: false, error: res.error };
+      }
       refreshState();
+      return { success: true, error: null };
     },
     deleteSessionActivity: (id) => {
       const activity = repositories.sessionActivities.findById(id);
       if (activity && activity.sessionId) {
         const session = repositories.sessions.findById(activity.sessionId);
-        if (session && sessionManager.isReadOnly(session)) return;
+        if (session && sessionManager.isReadOnly(session)) {
+          return { success: false, error: new Error("Sesi hanya baca.") };
+        }
       }
-      repositories.sessionActivities.delete(id);
+      const res = repositories.sessionActivities.delete(id);
+      if (res && res.success === false) {
+        showToast("Gagal menghapus aktivitas sesi.", 3500);
+        return { success: false, error: res.error };
+      }
       refreshState();
+      return { success: true, error: null };
     },
 
     // ASSESSMENT ACTIONS
     createAssessmentDefinition: (input) => {
       const res = repositories.assessmentDefinitions.create(input);
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan instrumen asesmen.", 3500);
+        return null;
+      }
       refreshState();
       return Array.isArray(res) ? res.at(-1) : res;
     },
     updateAssessmentDefinition: (id, input) => {
-      repositories.assessmentDefinitions.update(id, input);
+      const res = repositories.assessmentDefinitions.update(id, input);
+      if (res && res.success === false) {
+        showToast("Gagal memperbarui instrumen asesmen.", 3500);
+        return { success: false, error: res.error };
+      }
       refreshState();
+      return { success: true, error: null };
     },
     deleteAssessmentDefinition: (id) => {
       if (window.confirm("Hapus definisi tes/penilaian ini?")) {
-        repositories.assessmentDefinitions.delete(id);
+        const res = repositories.assessmentDefinitions.delete(id);
+        if (res && res.success === false) {
+          showToast("Gagal menghapus instrumen asesmen.", 3500);
+          return { success: false, error: res.error };
+        }
         refreshState();
+        return { success: true, error: null };
       }
+      return { success: false, cancelled: true, error: null };
     },
     createAssessmentSession: (input) => {
       if (input.sessionId) {
         const session = repositories.sessions.findById(input.sessionId);
-        if (!session || sessionManager.isReadOnly(session)) return;
+        if (!session || sessionManager.isReadOnly(session)) {
+          return null;
+        }
       }
-      
+
       let rubricSnapshot = input && input.rubricSnapshot && input.rubricSnapshot.levels && input.rubricSnapshot.levels.length > 0
         ? input.rubricSnapshot
         : { scale: 0, levels: [] };
@@ -915,34 +1186,54 @@ function createCrudActions() {
         ...input,
         rubricSnapshot
       });
+      if (res && res.success === false) {
+        showToast("Gagal membuat sesi asesmen. Periksa ruang penyimpanan.", 3500);
+        return null;
+      }
       refreshState();
       return Array.isArray(res) ? res.at(-1) : res;
     },
     batchImportAssessmentPackage: ({ newDefinitions = [], newSessions = [] }) => {
-      const curDefs = appState.assessmentDefinitions || [];
-      const curSess = appState.assessmentSessions || [];
-      appState = saveState({
-        ...appState,
-        assessmentDefinitions: [...curDefs, ...newDefinitions],
-        assessmentSessions: [...curSess, ...newSessions]
-      });
+      const latestState = loadState();
+      const curDefs = latestState.assessmentDefinitions || [];
+      const curSess = latestState.assessmentSessions || [];
+      const saved = saveState(
+        {
+          ...latestState,
+          assessmentDefinitions: [...curDefs, ...newDefinitions],
+          assessmentSessions: [...curSess, ...newSessions]
+        },
+        Number.isFinite(Number(latestState?._storageRevision))
+          ? { expectedRevision: latestState._storageRevision }
+          : {}
+      );
+      if (saved && saved.success === false) {
+        showToast("Gagal mengimpor paket asesmen ke penyimpanan lokal.", 3500);
+        return {
+          success: false,
+          error: saved.error || new Error("Gagal menyimpan paket asesmen.")
+        };
+      }
+      appState = saved;
       refreshState();
+      return { success: true, error: null };
     },
     saveAssessmentResult: (input) => {
       // 1. Resolve parent teaching session and validate input consistency
       let parentSessionId = input.sessionId;
-      
+
       if (input.assessmentSessionId) {
         const assessment = repositories.assessmentSessions.findById(input.assessmentSessionId);
         if (!assessment) {
           console.warn("Gagal: Assessment session tidak ditemukan.");
-          return;
+          showToast("Gagal menyimpan nilai: sesi asesmen tidak ditemukan.", 3000);
+          return { success: false, error: new Error("Assessment session tidak ditemukan.") };
         }
         if (assessment.sessionId) {
           if (parentSessionId && parentSessionId !== assessment.sessionId) {
-            // Conflict between provided sessionId and parent of assessmentSessionId
             console.warn("Konflik: sessionId input berbeda dengan sesi induk asesmen.");
-            return;
+            showToast("Gagal menyimpan nilai: konflik referensi sesi.", 3000);
+            return { success: false, error: new Error("Konflik sessionId input dengan sesi induk asesmen.") };
           }
           parentSessionId = assessment.sessionId;
         }
@@ -952,13 +1243,13 @@ function createCrudActions() {
       if (parentSessionId) {
         const session = repositories.sessions.findById(parentSessionId);
         if (!session) {
-          // Linked to non-existent session
           console.warn("Gagal: Sesi induk tidak ditemukan.");
-          return;
+          showToast("Gagal menyimpan nilai: sesi pembelajaran tidak ditemukan.", 3000);
+          return { success: false, error: new Error("Sesi induk tidak ditemukan.") };
         }
         if (sessionManager.isReadOnly(session)) {
-          // Reject if session is completed or cancelled
-          return;
+          showToast("Sesi sudah selesai/dibatalkan dan bersifat hanya baca.", 3000);
+          return { success: false, error: new Error("Sesi hanya baca.") };
         }
       }
 
@@ -980,136 +1271,138 @@ function createCrudActions() {
         );
       }
 
-      // If existing exists, re-verify status and consistency
       if (existing) {
         const existingParentSessionId = existing.sessionId;
         const existingAssessment = existing.assessmentSessionId ? repositories.assessmentSessions.findById(existing.assessmentSessionId) : null;
         const existingAssessmentParentId = existingAssessment ? existingAssessment.sessionId : null;
 
-        // Ensure both refs (if exist) point to same parent session
         if (existingParentSessionId && existingAssessmentParentId && existingParentSessionId !== existingAssessmentParentId) {
           console.warn("Gagal: Inkonsistensi sesi induk pada hasil existing.");
-          return;
+          return { success: false, error: new Error("Inkonsistensi sesi induk pada hasil existing.") };
         }
-        
+
         const finalParentId = existingParentSessionId || existingAssessmentParentId;
-        
-        // Cegah pembaruan nilai dari sesi induk yang berbeda
+
         if (finalParentId && parentSessionId && finalParentId !== parentSessionId) {
           console.warn("Gagal: Sesi induk input berbeda dari hasil existing.");
-          return;
+          return { success: false, error: new Error("Sesi induk input berbeda dari hasil existing.") };
         }
 
         if (finalParentId) {
           const session = repositories.sessions.findById(finalParentId);
           if (!session || sessionManager.isReadOnly(session)) {
             console.warn("Gagal: Sesi induk hasil existing tidak valid atau sudah diarsipkan.");
-            return;
+            return { success: false, error: new Error("Sesi induk tidak valid atau sudah diarsipkan.") };
           }
         }
-        
-        // Ensure not updating an assessment linked to a teaching session if assessmentSessionId was provided, 
-        // but assessment session itself missing
+
         if (existing.assessmentSessionId && !existingAssessment) {
           console.warn("Gagal: Assessment session tidak ditemukan.");
-          return;
+          return { success: false, error: new Error("Assessment session tidak ditemukan.") };
         }
       }
 
-      // 4. Perform update/create with protection
+      // 4. Perform update/create with write verification
+      let saveRes;
       if (existing) {
-        // Protect existing relational fields from being altered via input
         const protectedUpdate = {
           ...input,
           id: existing.id,
           studentId: existing.studentId,
-          // Maintain original session references
           sessionId: existing.sessionId,
           assessmentSessionId: existing.assessmentSessionId
         };
-        repositories.assessmentResults.update(existing.id, protectedUpdate);
+        saveRes = repositories.assessmentResults.update(existing.id, protectedUpdate);
       } else {
-        repositories.assessmentResults.create({
+        saveRes = repositories.assessmentResults.create({
           ...input,
-          sessionId: parentSessionId // Ensure correct binding
+          sessionId: parentSessionId
         });
       }
+
+      if (saveRes && saveRes.success === false) {
+        const errMsg = saveRes.error?.name === "QuotaExceededError"
+          ? "Penyimpanan penuh! Nilai tidak tersimpan."
+          : "Gagal menyimpan nilai asesmen ke penyimpanan lokal.";
+        showToast(errMsg, 3500);
+        return {
+          success: false,
+          data: null,
+          error: saveRes.error || new Error(errMsg)
+        };
+      }
+
       refreshState();
+      const savedEntity = existing
+        ? (Array.isArray(saveRes) ? saveRes.find((r) => r.id === existing.id) : null)
+        : (Array.isArray(saveRes) ? saveRes.at(-1) : null);
+      return { success: true, data: savedEntity, error: null };
     },
 
     // GROWTH RECORDS & MEASUREMENTS
     createGrowthRecord: (input) => {
       if (Array.isArray(input)) {
-        input.forEach((item) => repositories.growthRecords.create(item));
-      } else {
-        repositories.growthRecords.create(input);
+        const latestState = loadState();
+        const createdRecords = input.map((item) => createGrowthRecord(item));
+        const saveResult = saveState(
+          {
+            ...latestState,
+            growthRecords: [...(latestState.growthRecords || []), ...createdRecords]
+          },
+          Number.isFinite(Number(latestState?._storageRevision))
+            ? { expectedRevision: latestState._storageRevision }
+            : {}
+        );
+        if (saveResult && saveResult.success === false) {
+          showToast("Gagal menyimpan pemeriksaan pertumbuhan siswa.", 3500);
+          return {
+            success: false,
+            data: [],
+            error: saveResult.error || new Error("Gagal menyimpan pemeriksaan pertumbuhan.")
+          };
+        }
+        refreshState();
+        return { success: true, data: createdRecords, error: null };
+      }
+
+      const res = repositories.growthRecords.create(input);
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan catatan pertumbuhan siswa.", 3500);
+        return { success: false, data: null, error: res.error };
       }
       refreshState();
+      return { success: true, data: Array.isArray(res) ? res.at(-1) : res, error: null };
     },
     deleteGrowthRecord: (id) => {
-      repositories.growthRecords.delete(id);
+      const res = repositories.growthRecords.delete(id);
+      if (res && res.success === false) {
+        showToast("Gagal menghapus catatan pertumbuhan.", 3500);
+        return { success: false, error: res.error };
+      }
       refreshState();
+      return { success: true, error: null };
     },
 
     // OBSERVATIONS
     createObservation: (input) => {
       const result = repositories.observations.create(input);
+      if (result && result.success === false) {
+        showToast("Gagal menyimpan observasi siswa.", 3500);
+        return { success: false, data: null, error: result.error };
+      }
       refreshState();
-      return result;
+      return Object.assign(result, { success: true, error: null });
     },
 
     // STUDENT REPORTS PERSISTENCE
     saveStudentReport: (report) => {
-      if (!report || !report.studentId || !report.classId) {
-        return { success: false, report: null, error: new Error("studentId dan classId wajib diisi.") };
+      const savedResult = repositories.studentReports.upsertForStudent(report);
+      if (!savedResult.success) {
+        showToast("Gagal menyimpan draf laporan siswa ke penyimpanan lokal.", 3500);
+        return savedResult;
       }
-      const existing = Array.isArray(appState.studentReports) ? [...appState.studentReports] : [];
-      const resolvedAcademicYearId =
-        report.academicYearId || appState.activeAcademicYearId || null;
-      const resolvedSemesterId =
-        report.semesterId || appState.activeSemesterId || null;
-
-      const idx = existing.findIndex(
-        (r) =>
-          r.studentId === report.studentId &&
-          r.classId === report.classId &&
-          (r.academicYearId || null) === resolvedAcademicYearId &&
-          (r.semesterId || null) === resolvedSemesterId
-      );
-      const now = new Date().toISOString();
-      const resolvedAiMetadata = report.aiMetadata && typeof report.aiMetadata === "object"
-        ? { ...report.aiMetadata }
-        : (idx >= 0 && existing[idx]?.aiMetadata ? { ...existing[idx].aiMetadata } : null);
-      const record = {
-        id: report.id || (idx >= 0 ? existing[idx].id : `report-${report.studentId}-${Date.now()}`),
-        studentId: report.studentId,
-        classId: report.classId,
-        reportContext: report.reportContext,
-        draft: report.draft,
-        academicYearId: resolvedAcademicYearId,
-        semesterId: resolvedSemesterId,
-        generatedAt: report.generatedAt || (idx >= 0 ? existing[idx].generatedAt : now),
-        updatedAt: now,
-        ...(resolvedAiMetadata ? { aiMetadata: resolvedAiMetadata } : {})
-      };
-      if (idx >= 0) {
-        existing[idx] = record;
-      } else {
-        existing.push(record);
-      }
-      const savedResult = saveState({
-        ...appState,
-        studentReports: existing
-      });
-      appState = savedResult;
       refreshState();
-
-      const isSuccess = Boolean(savedResult?.success !== false && !savedResult?.error);
-      return {
-        success: isSuccess,
-        report: isSuccess ? record : null,
-        error: isSuccess ? null : (savedResult?.error || new Error("Gagal menyimpan laporan"))
-      };
+      return savedResult;
     },
 
     // TEACHING SESSION LIFECYCLE
@@ -1118,35 +1411,67 @@ function createCrudActions() {
       if (activeSession && (activeSession.status === "active" || activeSession.status === "paused")) {
         const proceed = window.confirm("Terdapat sesi aktif yang akan dijeda. Lanjutkan?");
         if (!proceed) {
-          return;
+          return { success: false, cancelled: true };
         }
       }
 
-      const created = sessionManager.createSession(input, { startImmediately: true });
-      const newSession = Array.isArray(created) ? created.at(-1) : created;
-      if (newSession && newSession.status === "active") {
-        explicitSessionId = newSession.id;
-        loadDefaultActivitiesForSession(newSession.id);
-        refreshState();
+      try {
+        const created = sessionManager.createSession(input, { startImmediately: true });
+        const newSession = Array.isArray(created) ? created.at(-1) : created;
+        if (newSession && newSession.status === "active") {
+          explicitSessionId = newSession.id;
+          loadDefaultActivitiesForSession(newSession.id);
+          refreshState();
+          return { success: true, data: newSession, error: null };
+        }
+        return { success: false, error: new Error("Sesi gagal dibuat.") };
+      } catch (err) {
+        showToast(err?.message || "Gagal membuat sesi pembelajaran.", 3500);
+        return { success: false, error: err };
       }
     },
     startSession: (id) => {
-      sessionManager.startSession(id);
-      refreshState();
+      try {
+        sessionManager.startSession(id);
+        refreshState();
+        return { success: true, error: null };
+      } catch (err) {
+        showToast(err?.message || "Gagal memulai sesi.", 3500);
+        return { success: false, error: err };
+      }
     },
     pauseSession: (id) => {
-      sessionManager.pauseSession(id);
-      refreshState();
+      try {
+        sessionManager.pauseSession(id);
+        refreshState();
+        return { success: true, error: null };
+      } catch (err) {
+        showToast(err?.message || "Gagal menjeda sesi.", 3500);
+        return { success: false, error: err };
+      }
     },
     resumeSession: (id) => {
-      sessionManager.resumeSession(id);
-      refreshState();
+      try {
+        sessionManager.resumeSession(id);
+        refreshState();
+        return { success: true, error: null };
+      } catch (err) {
+        showToast(err?.message || "Gagal melanjutkan sesi.", 3500);
+        return { success: false, error: err };
+      }
     },
     updateSessionNotes: (id, notes) => {
       const session = repositories.sessions.findById(id);
-      if (session && sessionManager.isReadOnly(session)) return;
-      repositories.sessions.update(id, { notes });
+      if (session && sessionManager.isReadOnly(session)) {
+        return { success: false, error: new Error("Sesi hanya baca.") };
+      }
+      const res = repositories.sessions.update(id, { notes });
+      if (res && res.success === false) {
+        showToast("Gagal menyimpan catatan sesi.", 3500);
+        return { success: false, error: res.error };
+      }
       refreshState();
+      return { success: true, error: null };
     },
     finishSession: (id) => {
       const session = repositories.sessions.findById(id);
@@ -1160,9 +1485,16 @@ function createCrudActions() {
     },
     cancelSession: (id) => {
       if (window.confirm("Batalkan sesi ini?")) {
-        sessionManager.cancelSession(id);
-        refreshState();
+        try {
+          sessionManager.cancelSession(id);
+          refreshState();
+          return { success: true, error: null };
+        } catch (err) {
+          showToast(err?.message || "Gagal membatalkan sesi.", 3500);
+          return { success: false, error: err };
+        }
       }
+      return { success: false, cancelled: true };
     },
     setSettingsActiveTab: (tabId) => {
       const allowed = ["school-teacher", "academic", "tags", "assessments", "ai", "backup"];
@@ -1184,8 +1516,9 @@ function createCrudActions() {
 }
 
 function loadDefaultActivitiesForSession(sessionId) {
-  const existing = repositories.sessionActivities.findBySession(sessionId);
-  if (existing.length > 0) return;
+  const latestState = loadState();
+  const existing = (latestState.sessionActivities || []).filter((a) => a.sessionId === sessionId);
+  if (existing.length > 0) return { success: true, error: null };
 
   const defaults = [
     {
@@ -1228,9 +1561,22 @@ function loadDefaultActivitiesForSession(sessionId) {
       notes: "Pelepasan otot, evaluasi bersama, dan rekap kehadiran",
       status: "pending"
     }
-  ];
+  ].map((d) => createSessionActivity(d));
 
-  defaults.forEach((d) => repositories.sessionActivities.create(d));
+  const saved = saveState(
+    {
+      ...latestState,
+      sessionActivities: [...(latestState.sessionActivities || []), ...defaults]
+    },
+    Number.isFinite(Number(latestState?._storageRevision))
+      ? { expectedRevision: latestState._storageRevision }
+      : {}
+  );
+
+  if (saved && saved.success === false) {
+    return { success: false, error: saved.error };
+  }
+  return { success: true, error: null };
 }
 
 function exportData() {
@@ -1826,8 +2172,29 @@ if (typeof window !== "undefined") {
   window.addEventListener("online", () => renderApp());
   window.addEventListener("offline", () => renderApp());
 
-  if (!startupIssue) {
-    appState = saveState(appState);
+  if (!startupIssue && initialStorageLoad.status === "ok" && initialStorageLoad.needsMigration) {
+    const snapRes = createSafetySnapshot(initialStorageLoad.rawState);
+    if (!snapRes.success) {
+      startupIssue = {
+        stage: "storage-init",
+        status: "migration_snapshot_failed",
+        rawState: initialStorageLoad.rawState,
+        error: snapRes.error || new Error("Gagal membuat snapshot pengaman sebelum migrasi data.")
+      };
+    } else {
+      const migratedSave = saveState(appState, { force: true });
+      if (!migratedSave || migratedSave.success === false) {
+        restoreSafetySnapshot();
+        startupIssue = {
+          stage: "storage-init",
+          status: "migration_failed",
+          rawState: initialStorageLoad.rawState,
+          error: migratedSave?.error || new Error("Gagal menyimpan hasil migrasi skema data lokal.")
+        };
+      } else {
+        appState = migratedSave;
+      }
+    }
   }
   renderApp();
   if (!isNativeAndroid()) {

@@ -44,12 +44,14 @@ export class StudentRepository extends BaseRepository {
       studentNotes,
       studentReports
     };
-    const result = this.saveState(nextState);
-    
+    const revOpt = Number.isFinite(Number(state._storageRevision)) ? { expectedRevision: state._storageRevision } : {};
+    const result = this.saveState(nextState, revOpt);
+    const saveSuccess = Boolean(result && result.success !== false);
+
     return {
-      success: result.success,
-      data: result.success ? student : null,
-      error: result.error
+      success: saveSuccess,
+      data: saveSuccess ? student : null,
+      error: saveSuccess ? null : (result?.error || new Error("Gagal menghapus data siswa."))
     };
   }
 }

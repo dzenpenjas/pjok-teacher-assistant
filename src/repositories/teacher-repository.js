@@ -28,7 +28,18 @@ export class TeacherRepository extends BaseRepository {
       id: existing?.id || data.id || "teacher-singleton",
       createdAt: existing?.createdAt
     });
-    this.persistCollection(state, [updated]);
-    return updated;
+    const res = this.persistCollection(state, [updated]);
+    if (res && res.success === false) {
+      return Object.assign({ ...(existing || {}) }, {
+        success: false,
+        data: null,
+        error: res.error || new Error("Gagal menyimpan data guru.")
+      });
+    }
+    return Object.assign(updated, {
+      success: true,
+      data: updated,
+      error: null
+    });
   }
 }

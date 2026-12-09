@@ -478,8 +478,10 @@ export function renderSettingsScreen(state, actions, options = {}) {
       e.preventDefault();
       const payload = formToObject(schoolForm);
       if (actions?.saveSchoolProfile) {
-        actions.saveSchoolProfile(payload);
-        showToast("Profil tersimpan");
+        const res = actions.saveSchoolProfile(payload);
+        if (!res || res.success !== false) {
+          showToast("Profil tersimpan");
+        }
       }
     });
 
@@ -508,8 +510,10 @@ export function renderSettingsScreen(state, actions, options = {}) {
       e.preventDefault();
       const payload = formToObject(teacherForm);
       if (actions?.saveTeacherProfile) {
-        actions.saveTeacherProfile(payload);
-        showToast("Profil tersimpan");
+        const res = actions.saveTeacherProfile(payload);
+        if (!res || res.success !== false) {
+          showToast("Profil tersimpan");
+        }
       }
     });
 

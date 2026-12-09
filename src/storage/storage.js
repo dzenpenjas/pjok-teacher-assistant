@@ -2,6 +2,60 @@ import { APP_SCHEMA_VERSION, COLLECTIONS, createInitialState } from "../data/sch
 import { createSeedData } from "../data/seed.js";
 
 const STORAGE_KEY = "pjokTeacherAssistant.state";
+const SAFETY_SNAPSHOT_KEY = "pjokTeacherAssistant.safetySnapshot";
+
+let customStorageAdapter = null;
+
+function resolveDefaultStorage() {
+  if (typeof window !== "undefined" && window.localStorage) {
+    return window.localStorage;
+  }
+  if (typeof globalThis !== "undefined" && globalThis.localStorage) {
+    return globalThis.localStorage;
+  }
+  return null;
+}
+
+/**
+ * Storage Adapter boundary (S01 synchronous gateway readiness for future S02 IndexedDB + Outbox).
+ */
+export function getStorageAdapter() {
+  return customStorageAdapter || resolveDefaultStorage();
+}
+
+export function setStorageAdapter(adapter) {
+  if (!adapter || typeof adapter.getItem !== "function" || typeof adapter.setItem !== "function") {
+    throw new Error("Storage adapter harus memiliki metode getItem dan setItem.");
+  }
+  customStorageAdapter = adapter;
+}
+
+export function _resetStorageAdapterForTesting() {
+  customStorageAdapter = null;
+}
+
+function adapterGetItem(key) {
+  const adapter = getStorageAdapter();
+  if (!adapter || typeof adapter.getItem !== "function") {
+    throw new Error("Penyimpanan lokal tidak tersedia pada lingkungan ini.");
+  }
+  return adapter.getItem(key);
+}
+
+function adapterSetItem(key, value) {
+  const adapter = getStorageAdapter();
+  if (!adapter || typeof adapter.setItem !== "function") {
+    throw new Error("Penyimpanan lokal tidak mendukung penulisan data.");
+  }
+  adapter.setItem(key, value);
+}
+
+function adapterRemoveItem(key) {
+  const adapter = getStorageAdapter();
+  if (adapter && typeof adapter.removeItem === "function") {
+    adapter.removeItem(key);
+  }
+}
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -237,6 +291,88 @@ function migrateState(rawState) {
   return state;
 }
 
+/**
+ * Inspects parsed raw state BEFORE normalization/migration mutates or slices records.
+ */
+export function inspectStateIntegrity(rawParsed) {
+  if (!isPlainObject(rawParsed)) {
+    return {
+      valid: false,
+      unsupportedVersion: false,
+      invalidVersion: true,
+      needsMigration: false,
+      sourceVersion: null,
+      invariantConflicts: [],
+      error: new Error("Format root data lokal bukan objek JSON yang valid.")
+    };
+  }
+
+  const hasSchemaVersion = rawParsed.schemaVersion !== undefined && rawParsed.schemaVersion !== null;
+  const sourceVersion = hasSchemaVersion ? Number(rawParsed.schemaVersion) : 1;
+
+  if (!Number.isFinite(sourceVersion) || sourceVersion < 1) {
+    return {
+      valid: false,
+      unsupportedVersion: false,
+      invalidVersion: true,
+      needsMigration: false,
+      sourceVersion: rawParsed.schemaVersion,
+      invariantConflicts: [],
+      error: new Error("Versi skema data lokal (schemaVersion) tidak valid.")
+    };
+  }
+
+  if (sourceVersion > APP_SCHEMA_VERSION) {
+    return {
+      valid: false,
+      unsupportedVersion: true,
+      invalidVersion: false,
+      needsMigration: false,
+      sourceVersion,
+      invariantConflicts: [],
+      error: new Error(
+        `Data lokal menggunakan versi skema v${sourceVersion} yang lebih baru dari aplikasi (v${APP_SCHEMA_VERSION}).`
+      )
+    };
+  }
+
+  const invariantConflicts = [];
+  if (Array.isArray(rawParsed.schools) && rawParsed.schools.length > 1) {
+    invariantConflicts.push({
+      type: "multiple_schools",
+      count: rawParsed.schools.length,
+      message: `Ditemukan ${rawParsed.schools.length} data sekolah (seharusnya maksimal 1 profil sekolah).`
+    });
+  }
+  if (Array.isArray(rawParsed.teachers) && rawParsed.teachers.length > 1) {
+    invariantConflicts.push({
+      type: "multiple_teachers",
+      count: rawParsed.teachers.length,
+      message: `Ditemukan ${rawParsed.teachers.length} data guru (seharusnya maksimal 1 profil guru).`
+    });
+  }
+  if (Array.isArray(rawParsed.sessions)) {
+    const activeCount = rawParsed.sessions.filter((s) => s && s.status === "active").length;
+    if (activeCount > 1) {
+      invariantConflicts.push({
+        type: "multiple_active_sessions",
+        count: activeCount,
+        message: `Ditemukan ${activeCount} sesi pembelajaran berstatus aktif secara bersamaan.`
+      });
+    }
+  }
+
+  return {
+    valid: true,
+    unsupportedVersion: false,
+    invalidVersion: false,
+    needsMigration: sourceVersion < APP_SCHEMA_VERSION,
+    sourceVersion,
+    invariantConflicts,
+    error: null
+  };
+}
+
 export function normalizeState(state) {
   if (!isPlainObject(state)) {
     return createInitialState();
@@ -284,19 +420,37 @@ export function normalizeState(state) {
     nextState.currentScreen = "classes";
   }
 
+  // Preserve monotonic storage revision token when present
+  if (Number.isFinite(Number(migrated._storageRevision)) && Number(migrated._storageRevision) >= 0) {
+    nextState._storageRevision = Number(migrated._storageRevision);
+  }
+
   return nextState;
+}
+
+function getPersistedRevisionFromRaw(rawState) {
+  if (!rawState) return 0;
+  try {
+    const parsed = JSON.parse(rawState);
+    const rev = Number(parsed?._storageRevision);
+    return Number.isFinite(rev) && rev >= 0 ? rev : 0;
+  } catch {
+    return 0;
+  }
 }
 
 export function loadStateWithStatus() {
   let rawState = null;
   try {
-    rawState = window.localStorage.getItem(STORAGE_KEY);
+    rawState = adapterGetItem(STORAGE_KEY);
   } catch (error) {
     console.warn("Penyimpanan lokal tidak dapat diakses saat startup.", error);
     return {
       status: "storage_unavailable",
       state: createInitialState(),
       rawState: null,
+      needsMigration: false,
+      invariantConflicts: [],
       error
     };
   }
@@ -306,20 +460,45 @@ export function loadStateWithStatus() {
       status: "empty",
       state: createInitialState(),
       rawState: null,
+      needsMigration: false,
+      invariantConflicts: [],
       error: null
     };
   }
 
   try {
     const parsed = JSON.parse(rawState);
-    if (!isPlainObject(parsed)) {
-      throw new Error("Format root data lokal bukan objek JSON yang valid.");
+    const integrity = inspectStateIntegrity(parsed);
+
+    if (integrity.unsupportedVersion) {
+      return {
+        status: "unsupported_version",
+        state: createInitialState(),
+        rawState,
+        needsMigration: false,
+        sourceVersion: integrity.sourceVersion,
+        invariantConflicts: [],
+        error: integrity.error
+      };
     }
+
+    if (!integrity.valid) {
+      throw integrity.error || new Error("Data lokal tidak valid.");
+    }
+
+    const normalized = normalizeState(parsed);
+    const hasInvariantConflicts = integrity.invariantConflicts.length > 0;
+
     return {
-      status: "ok",
-      state: normalizeState(parsed),
+      status: hasInvariantConflicts ? "invariant_conflict" : "ok",
+      state: normalized,
       rawState,
-      error: null
+      needsMigration: integrity.needsMigration,
+      sourceVersion: integrity.sourceVersion,
+      invariantConflicts: integrity.invariantConflicts,
+      error: hasInvariantConflicts
+        ? new Error(integrity.invariantConflicts.map((c) => c.message).join(" "))
+        : null
     };
   } catch (error) {
     console.warn("Data lokal tersimpan tidak dapat dibaca atau diproses saat startup.", error);
@@ -327,6 +506,8 @@ export function loadStateWithStatus() {
       status: "corrupt",
       state: createInitialState(),
       rawState,
+      needsMigration: false,
+      invariantConflicts: [],
       error
     };
   }
@@ -334,47 +515,137 @@ export function loadStateWithStatus() {
 
 export function loadState() {
   try {
-    const rawState = window.localStorage.getItem(STORAGE_KEY);
-    return normalizeState(rawState ? JSON.parse(rawState) : null);
+    const rawState = adapterGetItem(STORAGE_KEY);
+    if (!rawState) {
+      return createInitialState();
+    }
+    const parsed = JSON.parse(rawState);
+    const normalized = normalizeState(parsed);
+    if (!Number.isFinite(normalized._storageRevision)) {
+      normalized._storageRevision = 0;
+    }
+    return normalized;
   } catch (error) {
     console.warn("Gagal membaca data lokal. State baru digunakan.", error);
     return createInitialState();
   }
 }
 
-export function saveState(state) {
-  const nextState = normalizeState({
-    ...state,
-    updatedAt: new Date().toISOString()
-  });
-
-  let success = true;
-  let saveError = null;
+export function saveState(state, options = {}) {
+  let previousRaw = null;
+  let currentRevision = 0;
 
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
-  } catch (error) {
-    success = false;
-    saveError = error;
-    if (error.name === "QuotaExceededError" || error.code === 22) {
-      console.error("Local Storage kuota hampir penuh saat menyimpan data.", error);
-      if (typeof window !== "undefined" && typeof window.alert === "function") {
-        window.alert("Peringatan: Penyimpanan lokal browser hampir penuh. Silakan ekspor cadangan data di menu Pengaturan.");
-      }
-    } else {
-      console.error("Gagal menyimpan data ke Local Storage:", error);
+    previousRaw = adapterGetItem(STORAGE_KEY);
+    currentRevision = getPersistedRevisionFromRaw(previousRaw);
+  } catch (accessError) {
+    console.error("Penyimpanan lokal tidak dapat diakses saat menyimpan data:", accessError);
+    const fallback = createInitialState();
+    return Object.assign(fallback, {
+      success: false,
+      staleConflict: false,
+      revision: 0,
+      error: accessError
+    });
+  }
+
+  const forceWrite = Boolean(options && options.force);
+  const expectedRevision = options?.expectedRevision;
+  const candidateRevision = Number.isFinite(Number(state?._storageRevision))
+    ? Number(state._storageRevision)
+    : null;
+
+  if (!forceWrite) {
+    if (expectedRevision !== undefined && expectedRevision !== null && Number(expectedRevision) !== currentRevision) {
+      const conflictErr = new Error(
+        `Konflik penyimpanan: revisi data lokal berubah (diharapkan ${expectedRevision}, aktual ${currentRevision}).`
+      );
+      const persisted = loadState();
+      return Object.assign(persisted, {
+        success: false,
+        staleConflict: true,
+        revision: currentRevision,
+        error: conflictErr
+      });
+    }
+
+    if (candidateRevision !== null && candidateRevision > 0 && candidateRevision < currentRevision) {
+      const conflictErr = new Error(
+        `Konflik penyimpanan: snapshot state lebih lama (revisi ${candidateRevision}) daripada data tersimpan (revisi ${currentRevision}).`
+      );
+      const persisted = loadState();
+      return Object.assign(persisted, {
+        success: false,
+        staleConflict: true,
+        revision: currentRevision,
+        error: conflictErr
+      });
     }
   }
 
-  Object.assign(nextState, {
-    success,
-    error: saveError
+  const nextRevision = currentRevision + 1;
+  const nextState = normalizeState({
+    ...state,
+    updatedAt: new Date().toISOString(),
+    _storageRevision: nextRevision
   });
 
-  return nextState;
-}
+  try {
+    const serialized = JSON.stringify(nextState);
+    adapterSetItem(STORAGE_KEY, serialized);
 
-const SAFETY_SNAPSHOT_KEY = "pjokTeacherAssistant.safetySnapshot";
+    // Read-after-write verification
+    const rawReadBack = adapterGetItem(STORAGE_KEY);
+    if (!rawReadBack) {
+      throw new Error("Penyimpanan lokal kosong setelah penulisan data.");
+    }
+
+    const parsedReadBack = JSON.parse(rawReadBack);
+    const normalizedReadBack = normalizeState(parsedReadBack);
+    const integrity = verifyPersistedIntegrity(nextState, normalizedReadBack);
+    if (!integrity.valid) {
+      throw new Error(integrity.error || "Verifikasi integritas data setelah penulisan gagal.");
+    }
+
+    normalizedReadBack._storageRevision = nextRevision;
+
+    return Object.assign(normalizedReadBack, {
+      success: true,
+      staleConflict: false,
+      revision: nextRevision,
+      error: null
+    });
+  } catch (error) {
+    // Rollback previous raw data if write partially mutated or read-back verification failed
+    if (previousRaw !== null) {
+      try {
+        adapterSetItem(STORAGE_KEY, previousRaw);
+      } catch (rollbackError) {
+        console.error("Gagal mengembalikan state sebelumnya setelah error simpan:", rollbackError);
+      }
+    }
+
+    if (error.name === "QuotaExceededError" || error.code === 22) {
+      console.error("Local Storage kuota penuh saat menyimpan data.", error);
+    } else {
+      console.error("Gagal menyimpan data ke Local Storage:", error);
+    }
+
+    let persistedFallback;
+    try {
+      persistedFallback = previousRaw ? normalizeState(JSON.parse(previousRaw)) : createInitialState();
+    } catch {
+      persistedFallback = createInitialState();
+    }
+
+    return Object.assign(persistedFallback, {
+      success: false,
+      staleConflict: false,
+      revision: currentRevision,
+      error
+    });
+  }
+}
 
 export function getSafetySnapshotKey() {
   return SAFETY_SNAPSHOT_KEY;
@@ -382,9 +653,9 @@ export function getSafetySnapshotKey() {
 
 export function createSafetySnapshot(existingRaw) {
   try {
-    const raw = existingRaw !== undefined ? existingRaw : window.localStorage.getItem(STORAGE_KEY);
+    const raw = existingRaw !== undefined ? existingRaw : adapterGetItem(STORAGE_KEY);
     const snapshotValue = raw !== null ? raw : "__EMPTY__";
-    window.localStorage.setItem(SAFETY_SNAPSHOT_KEY, snapshotValue);
+    adapterSetItem(SAFETY_SNAPSHOT_KEY, snapshotValue);
     return { success: true, snapshot: snapshotValue };
   } catch (error) {
     console.error("Gagal menyimpan snapshot pengaman:", error);
@@ -394,15 +665,15 @@ export function createSafetySnapshot(existingRaw) {
 
 export function restoreSafetySnapshot() {
   try {
-    const snapshotRaw = window.localStorage.getItem(SAFETY_SNAPSHOT_KEY);
+    const snapshotRaw = adapterGetItem(SAFETY_SNAPSHOT_KEY);
     if (snapshotRaw === null) {
       return { success: false, error: new Error("Snapshot pengaman tidak ditemukan.") };
     }
     if (snapshotRaw === "__EMPTY__") {
-      window.localStorage.removeItem(STORAGE_KEY);
+      adapterRemoveItem(STORAGE_KEY);
       return { success: true, state: createInitialState() };
     }
-    window.localStorage.setItem(STORAGE_KEY, snapshotRaw);
+    adapterSetItem(STORAGE_KEY, snapshotRaw);
     return { success: true, state: JSON.parse(snapshotRaw) };
   } catch (error) {
     console.error("Gagal memulihkan snapshot pengaman:", error);
@@ -412,27 +683,27 @@ export function restoreSafetySnapshot() {
 
 export function getSafetySnapshot() {
   try {
-    const raw = window.localStorage.getItem(SAFETY_SNAPSHOT_KEY);
+    const raw = adapterGetItem(SAFETY_SNAPSHOT_KEY);
     if (!raw || raw === "__EMPTY__") return null;
     return raw;
-  } catch (_) {
+  } catch {
     return null;
   }
 }
 
 export function hasSafetySnapshot() {
   try {
-    const raw = window.localStorage.getItem(SAFETY_SNAPSHOT_KEY);
+    const raw = adapterGetItem(SAFETY_SNAPSHOT_KEY);
     return Boolean(raw && raw !== "__EMPTY__");
-  } catch (_) {
+  } catch {
     return false;
   }
 }
 
 export function clearSafetySnapshot() {
   try {
-    window.localStorage.removeItem(SAFETY_SNAPSHOT_KEY);
-  } catch (_) {}
+    adapterRemoveItem(SAFETY_SNAPSHOT_KEY);
+  } catch {}
 }
 
 export function verifyPersistedIntegrity(candidate, readBack) {
@@ -447,7 +718,6 @@ export function verifyPersistedIntegrity(candidate, readBack) {
     };
   }
 
-  // Check scalar scoping identifiers
   if (candidate.activeAcademicYearId !== readBack.activeAcademicYearId) {
     return {
       valid: false,
@@ -466,7 +736,6 @@ export function verifyPersistedIntegrity(candidate, readBack) {
     const candidateList = Array.isArray(candidate[col]) ? candidate[col] : [];
     const readBackList = Array.isArray(readBack[col]) ? readBack[col] : [];
 
-    // Verify collection count
     if (candidateList.length !== readBackList.length) {
       return {
         valid: false,
@@ -474,14 +743,12 @@ export function verifyPersistedIntegrity(candidate, readBack) {
       };
     }
 
-    // Build readBack lookup by entity ID or array index
     const readBackMap = new Map();
     readBackList.forEach((item, idx) => {
       const key = item && item.id ? String(item.id) : `__idx_${idx}`;
       readBackMap.set(key, item);
     });
 
-    // Deep content verification of every record (verifies actual fields/photos/scores, not just counts or IDs)
     for (let i = 0; i < candidateList.length; i++) {
       const item = candidateList[i];
       const key = item && item.id ? String(item.id) : `__idx_${i}`;
@@ -508,12 +775,12 @@ export function verifyPersistedIntegrity(candidate, readBack) {
 
 export function replaceState(state) {
   let previousRaw = null;
+  let currentRevision = 0;
   try {
-    previousRaw = window.localStorage.getItem(STORAGE_KEY);
-  } catch (_) {}
+    previousRaw = adapterGetItem(STORAGE_KEY);
+    currentRevision = getPersistedRevisionFromRaw(previousRaw);
+  } catch {}
 
-  // 1. Save safety snapshot of active data before replacement.
-  // If snapshot fails to save reliably, abort restore immediately to prevent data loss.
   const snapshotRes = createSafetySnapshot(previousRaw);
   if (!snapshotRes.success) {
     return {
@@ -523,9 +790,14 @@ export function replaceState(state) {
     };
   }
 
+  const nextRevision = currentRevision + 1;
   let nextState;
   try {
-    nextState = normalizeState(state);
+    nextState = normalizeState({
+      ...state,
+      _storageRevision: nextRevision
+    });
+    nextState._storageRevision = nextRevision;
   } catch (normError) {
     restoreSafetySnapshot();
     return {
@@ -536,10 +808,9 @@ export function replaceState(state) {
   }
 
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+    adapterSetItem(STORAGE_KEY, JSON.stringify(nextState));
 
-    // Read back after write
-    const rawReadBack = window.localStorage.getItem(STORAGE_KEY);
+    const rawReadBack = adapterGetItem(STORAGE_KEY);
     if (!rawReadBack) {
       throw new Error("Penyimpanan lokal kosong setelah penulisan data.");
     }
@@ -547,13 +818,12 @@ export function replaceState(state) {
     const parsedReadBack = JSON.parse(rawReadBack);
     const normalizedReadBack = normalizeState(parsedReadBack);
 
-    // Deep content verification across all records
     const isVerified = verifyPersistedIntegrity(nextState, normalizedReadBack);
     if (!isVerified.valid) {
       throw new Error(isVerified.error || "Verifikasi integritas data tersimpan gagal.");
     }
 
-    // Retain safety snapshot as recovery reserve; do not delete it!
+    normalizedReadBack._storageRevision = nextRevision;
 
     return {
       success: true,
@@ -561,12 +831,11 @@ export function replaceState(state) {
       error: null
     };
   } catch (error) {
-    // Restore previous data from safety snapshot upon any failure
     restoreSafetySnapshot();
 
     if (previousRaw !== null) {
       try {
-        window.localStorage.setItem(STORAGE_KEY, previousRaw);
+        adapterSetItem(STORAGE_KEY, previousRaw);
       } catch (rollbackError) {
         console.error("Gagal mengembalikan state penyimpanan lokal sebelumnya:", rollbackError);
       }
@@ -589,4 +858,3 @@ export function replaceState(state) {
 export function getStorageKey() {
   return STORAGE_KEY;
 }
-

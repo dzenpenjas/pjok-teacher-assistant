@@ -37,7 +37,10 @@ function submitForm(form, action) {
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     if (typeof action === "function") {
-      action(formToObject(form));
+      const res = action(formToObject(form));
+      if (res && res.success === false) {
+        return;
+      }
     }
     form.reset();
   });

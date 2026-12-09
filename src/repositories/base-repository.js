@@ -49,10 +49,27 @@ export class BaseRepository {
   }
 
   persistCollection(state, collection) {
-    this.saveState({
-      ...state,
-      [this.collectionName]: collection
+    const saveResult = this.saveState(
+      {
+        ...state,
+        [this.collectionName]: collection
+      },
+      state && Number.isFinite(Number(state._storageRevision))
+        ? { expectedRevision: state._storageRevision }
+        : {}
+    );
+
+    if (saveResult && saveResult.success === false) {
+      return Object.assign([...(state?.[this.collectionName] || [])], {
+        success: false,
+        data: null,
+        error: saveResult.error || new Error(`Gagal menyimpan data ${this.collectionName}.`)
+      });
+    }
+
+    return Object.assign([...collection], {
+      success: true,
+      error: null
     });
-    return collection;
   }
 }

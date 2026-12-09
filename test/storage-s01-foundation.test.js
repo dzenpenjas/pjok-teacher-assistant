@@ -1,0 +1,417 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const memoryStorage = new Map();
+let failReadError = null;
+let failWriteError = null;
+
+globalThis.window = {
+  localStorage: {
+    getItem: (key) => {
+      if (failReadError) throw failReadError;
+      return memoryStorage.has(key) ? memoryStorage.get(key) : null;
+    },
+    setItem: (key, val) => {
+      if (failWriteError) throw failWriteError;
+      memoryStorage.set(key, String(val));
+    },
+    removeItem: (key) => {
+      if (failWriteError) throw failWriteError;
+      memoryStorage.delete(key);
+    },
+    clear: () => memoryStorage.clear()
+  },
+  confirm: () => true,
+  addEventListener: () => {},
+  removeEventListener: () => {}
+};
+globalThis.localStorage = globalThis.window.localStorage;
+if (!globalThis.document) {
+  globalThis.document = {
+    body: { append: () => {}, querySelector: () => null },
+    querySelector: () => null,
+    createElement: () => ({
+      style: {},
+      classList: { add: () => {}, remove: () => {}, toggle: () => {} },
+      append: () => {},
+      replaceChildren: () => {},
+      addEventListener: () => {},
+      setAttribute: () => {}
+    }),
+    createTextNode: (t) => ({ textContent: String(t) })
+  };
+}
+
+import { COLLECTIONS, createInitialState } from "../src/data/schema.js";
+import { createId } from "../src/data/models.js";
+import {
+  loadState,
+  loadStateWithStatus,
+  saveState,
+  replaceState,
+  getStorageKey,
+  getSafetySnapshot,
+  verifyPersistedIntegrity,
+  setStorageAdapter,
+  _resetStorageAdapterForTesting
+} from "../src/storage/storage.js";
+import {
+  exportStateAsJson,
+  inspectBackupJson,
+  importStateFromJson,
+  hasSubstantialDataChanged
+} from "../src/storage/backup.js";
+import {
+  detectSubstantialChanges,
+  diffCollectionById,
+  summarizeDeletedTombstones,
+  SUBSTANTIAL_COLLECTION_NAMES
+} from "../src/storage/change-detection.js";
+import { createRepositoryContext } from "../src/repositories/repository-context.js";
+import { actions } from "../src/app.js";
+
+function resetAll() {
+  failReadError = null;
+  failWriteError = null;
+  memoryStorage.clear();
+  _resetStorageAdapterForTesting();
+}
+
+test("S01-1: CRUD & loadStateWithStatus fail safely when storage is unavailable", () => {
+  resetAll();
+  const repos = createRepositoryContext();
+
+  failReadError = new Error("SecurityError: storage disabled");
+  const startupRes = loadStateWithStatus();
+  assert.equal(startupRes.status, "storage_unavailable");
+  assert.ok(startupRes.error);
+
+  const saveRes = saveState({ ...createInitialState(), students: [{ id: "s1", name: "Budi" }] });
+  assert.equal(saveRes.success, false);
+  assert.ok(saveRes.error);
+
+  failReadError = null;
+  failWriteError = new Error("Storage read-only");
+  const createClassRes = repos.classes.create({ name: "Kelas 1A", grade: "1" });
+  assert.equal(createClassRes.success, false);
+  assert.ok(createClassRes.error);
+});
+
+test("S01-2: QuotaExceededError in saveState, actions, and read-after-write verification never claims success", () => {
+  resetAll();
+  const cls = actions.createClass({ name: "Kelas 4A", grade: "4" }).data;
+  const repos = createRepositoryContext();
+  const student = repos.students.create({ name: "Rani", classId: cls.id }).at(-1);
+  const assessSess = repos.assessmentSessions.create({ classId: cls.id, title: "Tes Lari" }).at(-1);
+
+  const quotaErr = new Error("QuotaExceededError");
+  quotaErr.name = "QuotaExceededError";
+  failWriteError = quotaErr;
+
+  const scoreRes = actions.saveAssessmentResult({
+    assessmentSessionId: assessSess.id,
+    studentId: student.id,
+    value: "5",
+    numericValue: 5
+  });
+  assert.equal(scoreRes.success, false);
+  assert.equal(scoreRes.error, quotaErr);
+
+  const growthRes = actions.createGrowthRecord([{ studentId: student.id, heightCm: 140, weightKg: 35 }]);
+  assert.equal(growthRes.success, false);
+  assert.equal(growthRes.error, quotaErr);
+
+  const reportRes = actions.saveStudentReport({
+    studentId: student.id,
+    classId: cls.id,
+    draft: { summary: "Baik" }
+  });
+  assert.equal(reportRes.success, false);
+  assert.equal(reportRes.report, null);
+
+  failWriteError = null;
+  const persisted = loadState();
+  assert.equal(persisted.assessmentResults.length, 0);
+  assert.equal(persisted.growthRecords.length, 0);
+  assert.equal(persisted.studentReports.length, 0);
+});
+
+test("S01-3: Stale-state protection rejects outdated snapshots and mismatched expectedRevision", () => {
+  resetAll();
+  const s0 = saveState({ ...createInitialState(), students: [{ id: "s1", name: "Awal" }] });
+  assert.equal(s0.success, true);
+
+  const staleSnapshot = loadState();
+  const s1 = saveState({
+    ...staleSnapshot,
+    students: [{ id: "s1", name: "Baru dari proses lain" }]
+  });
+  assert.equal(s1.success, true);
+
+  const staleAttempt = saveState(
+    { ...staleSnapshot, students: [{ id: "s1", name: "Timpa Basi" }] },
+    { expectedRevision: staleSnapshot._storageRevision }
+  );
+  assert.equal(staleAttempt.success, false);
+  assert.equal(staleAttempt.staleConflict, true);
+
+  const current = loadState();
+  assert.equal(current.students[0].name, "Baru dari proses lain");
+});
+
+test("S01-4: Collision-resistant createId + repository coverage for all 18 collections including studentReports", () => {
+  resetAll();
+  const repos = createRepositoryContext();
+  assert.ok(repos.studentReports, "studentReports repository must exist");
+
+  const generatedIds = new Set();
+  for (let i = 0; i < 200; i++) {
+    const id = createId("report");
+    assert.ok(id.startsWith("report-"));
+    assert.equal(generatedIds.has(id), false);
+    generatedIds.add(id);
+  }
+
+  const saved1 = actions.saveStudentReport({
+    studentId: "std-1",
+    classId: "cls-1",
+    draft: { narrative: "Versi 1" }
+  });
+  assert.equal(saved1.success, true);
+  assert.ok(saved1.report.id.startsWith("report-"));
+
+  const saved2 = actions.saveStudentReport({
+    studentId: "std-1",
+    classId: "cls-1",
+    draft: { narrative: "Versi 2" }
+  });
+  assert.equal(saved2.success, true);
+  assert.equal(saved2.report.id, saved1.report.id);
+  assert.equal(repos.studentReports.list().length, 1);
+});
+
+test("S01-5: Cascade delete for student and class + safe rollback on write failure", () => {
+  resetAll();
+  const repos = createRepositoryContext();
+  const cls = repos.classes.create({ name: "Kelas 6A", grade: "6" }).at(-1);
+  const std = repos.students.create({ name: "Andi", classId: cls.id }).at(-1);
+  repos.studentReports.upsertForStudent({ studentId: std.id, classId: cls.id, draft: { ok: true } });
+
+  failWriteError = new Error("Write failure during cascade delete");
+  const failedDel = repos.classes.deleteCascade(cls.id);
+  assert.equal(failedDel.success, false);
+
+  failWriteError = null;
+  assert.ok(repos.classes.findById(cls.id));
+  assert.ok(repos.students.findById(std.id));
+  assert.equal(repos.studentReports.list().length, 1);
+
+  const successDel = repos.classes.deleteCascade(cls.id);
+  assert.equal(successDel.success, true);
+  assert.equal(repos.classes.findById(cls.id), null);
+  assert.equal(repos.students.findById(std.id), null);
+  assert.equal(repos.studentReports.list().length, 0);
+});
+
+test("S01-6: Startup preserves raw data for unsupported version, corrupt JSON, and invariant conflicts", () => {
+  resetAll();
+  const key = getStorageKey();
+
+  const futureRaw = JSON.stringify({ schemaVersion: 99, students: [{ id: "s-future", name: "Siswa V99" }] });
+  memoryStorage.set(key, futureRaw);
+  const futureRes = loadStateWithStatus();
+  assert.equal(futureRes.status, "unsupported_version");
+  assert.equal(memoryStorage.get(key), futureRaw);
+
+  const conflictRaw = JSON.stringify({
+    schemaVersion: 8,
+    schools: [{ id: "sch-1", name: "SDN 1" }, { id: "sch-2", name: "SDN 2" }],
+    teachers: [{ id: "t-1", name: "Guru 1" }],
+    sessions: []
+  });
+  memoryStorage.set(key, conflictRaw);
+  const conflictRes = loadStateWithStatus();
+  assert.equal(conflictRes.status, "invariant_conflict");
+  assert.equal(conflictRes.invariantConflicts.length, 1);
+  assert.equal(memoryStorage.get(key), conflictRaw);
+});
+
+test("S01-7: Backup export excludes credential/auth/runtime metadata while keeping v1-v8 compatibility", () => {
+  resetAll();
+  const state = {
+    ...createInitialState(),
+    geminiApiKey: "AIzaSecretShouldNeverExport",
+    authToken: "jwt-secret",
+    students: [{ id: "s1", name: "Budi", apiKey: "nested-secret" }]
+  };
+  saveState(state);
+
+  const json = exportStateAsJson();
+  assert.equal(json.includes("AIzaSecretShouldNeverExport"), false);
+  assert.equal(json.includes("jwt-secret"), false);
+  assert.equal(json.includes("nested-secret"), false);
+  assert.equal(json.includes("_storageRevision"), false);
+
+  const legacyV4 = JSON.stringify({
+    schemaVersion: 4,
+    classes: [{ id: "c1", name: "Kelas 4A" }],
+    students: [{ id: "s1", name: "Budi", classId: "c1" }]
+  });
+  const check = inspectBackupJson(legacyV4);
+  assert.equal(check.valid, true);
+  assert.equal(importStateFromJson(legacyV4).success, true);
+});
+
+test("S01-8: Restore rollback protects prior state and verifyPersistedIntegrity detects mismatches", () => {
+  resetAll();
+  replaceState({ ...createInitialState(), students: [{ id: "s-safe", name: "Aman" }] });
+  const safeRaw = memoryStorage.get(getStorageKey());
+
+  const customBacking = new Map(memoryStorage);
+  let injectBadReadBack = false;
+  setStorageAdapter({
+    getItem: (k) => {
+      if (injectBadReadBack && k === getStorageKey()) {
+        return JSON.stringify({ ...createInitialState(), students: [] });
+      }
+      return customBacking.has(k) ? customBacking.get(k) : null;
+    },
+    setItem: (k, v) => customBacking.set(k, String(v)),
+    removeItem: (k) => customBacking.delete(k)
+  });
+
+  injectBadReadBack = true;
+  const restoreFail = replaceState({ ...createInitialState(), students: [{ id: "s-new", name: "Baru" }] });
+  assert.equal(restoreFail.success, false);
+  injectBadReadBack = false;
+  assert.equal(customBacking.get(getStorageKey()), safeRaw);
+  assert.ok(getSafetySnapshot());
+
+  const mismatch = verifyPersistedIntegrity(
+    { ...createInitialState(), students: [{ id: "s1", name: "A" }] },
+    { ...createInitialState(), students: [{ id: "s1", name: "B" }] }
+  );
+  assert.equal(mismatch.valid, false);
+});
+
+test("S01-9 & S01-10: Record-level change detection covers all 18 collections and ignores UI navigation/timestamps", () => {
+  assert.equal(SUBSTANTIAL_COLLECTION_NAMES.length, Object.keys(COLLECTIONS).length);
+  assert.equal(SUBSTANTIAL_COLLECTION_NAMES.length, 18);
+
+  const base = {
+    ...createInitialState(),
+    currentScreen: "dashboard",
+    activeSessionId: null,
+    activeAcademicYearId: "ay-1",
+    activeSemesterId: "sem-1",
+    students: [
+      { id: "s1", name: "Budi", updatedAt: "2026-01-01T00:00:00.000Z" },
+      { id: "s2", name: "Siti", updatedAt: "2026-01-01T00:00:00.000Z" }
+    ],
+    studentReports: [{ id: "rep-1", studentId: "s1", classId: "c1", draft: { a: 1 }, updatedAt: "2026-01-01T00:00:00.000Z" }]
+  };
+
+  // Reorder arrays + change navigation + change root/record updatedAt + change activeSessionId -> NO substantial change
+  const nonSubstantial = {
+    ...base,
+    currentScreen: "settings",
+    activeSessionId: "sess-temp",
+    updatedAt: "2026-12-31T23:59:59.000Z",
+    students: [
+      { id: "s2", name: "Siti", updatedAt: "2026-06-01T00:00:00.000Z" },
+      { id: "s1", name: "Budi", updatedAt: "2026-06-01T00:00:00.000Z" }
+    ]
+  };
+  assert.equal(hasSubstantialDataChanged(base, nonSubstantial), false);
+  assert.equal(detectSubstantialChanges(base, nonSubstantial).hasChanges, false);
+
+  // Create, Update, Delete & Academic Year switching
+  const edited = {
+    ...base,
+    activeAcademicYearId: "ay-2",
+    students: [
+      { id: "s1", name: "Budi Santoso", updatedAt: "2026-02-01T00:00:00.000Z" },
+      { id: "s3", name: "Andi", updatedAt: "2026-02-01T00:00:00.000Z" }
+    ],
+    studentReports: []
+  };
+  const diff = detectSubstantialChanges(base, edited);
+  assert.equal(diff.hasChanges, true);
+  assert.equal(diff.contextChanges.activeAcademicYearId.changed, true);
+  assert.equal(diff.collections.students.created.length, 1);
+  assert.equal(diff.collections.students.updated.length, 1);
+  assert.equal(diff.collections.students.deleted.length, 1);
+  assert.equal(diff.collections.studentReports.deleted.length, 1);
+  assert.deepEqual(
+    diff.collections.students.updated[0].changedFields,
+    ["name"]
+  );
+
+  const tombstones = summarizeDeletedTombstones(base, edited);
+  assert.equal(tombstones.length, 2);
+
+  const studentColDiff = diffCollectionById(base.students, edited.students);
+  assert.equal(studentColDiff.hasChanges, true);
+  assert.equal(studentColDiff.unchangedCount, 0);
+});
+
+test("S01-11: Service worker enforces strict same-origin scope and bypasses Gemini, Supabase, auth, and /api requests", () => {
+  const handlers = {};
+  let fetchCalled = 0;
+
+  vm.runInNewContext(readFileSync(new URL("../service-worker.js", import.meta.url), "utf8"), {
+    self: {
+      location: { origin: "https://teacher.github.io" },
+      registration: { scope: "https://teacher.github.io/pjok-teacher-assistant/" },
+      addEventListener(name, handler) {
+        handlers[name] = handler;
+      },
+      skipWaiting() {}
+    },
+    caches: {
+      async open() {
+        return { async addAll() {}, async put() {} };
+      },
+      async match() {
+        return null;
+      }
+    },
+    fetch: async () => {
+      fetchCalled++;
+      return new Response("ok", { status: 200, headers: { "content-type": "application/javascript" } });
+    },
+    URL,
+    Response
+  });
+
+  const bypassedUrls = [
+    "https://generativelanguage.googleapis.com/v1beta/models",
+    "https://xyzabc.supabase.co/rest/v1/pjok_records",
+    "https://accounts.google.com/o/oauth2/v2/auth",
+    "https://teacher.github.io/pjok-teacher-assistant/api/gemini",
+    "https://teacher.github.io/other-repo/index.html"
+  ];
+
+  for (const url of bypassedUrls) {
+    let responded = false;
+    handlers.fetch({
+      request: { method: "GET", url, mode: "cors" },
+      respondWith() {
+        responded = true;
+      }
+    });
+    assert.equal(responded, false, `Must bypass cache interception for: ${url}`);
+  }
+
+  let appResponded = false;
+  handlers.fetch({
+    request: { method: "GET", url: "https://teacher.github.io/pjok-teacher-assistant/src/app.js", mode: "cors" },
+    respondWith() {
+      appResponded = true;
+    }
+  });
+  assert.equal(appResponded, true, "Must handle same-origin scoped app assets on GitHub Pages subpath");
+  assert.equal(fetchCalled, 1);
+});

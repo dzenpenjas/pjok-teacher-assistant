@@ -1,5 +1,25 @@
+let idSequenceCounter = 0;
+
 export function createId(prefix) {
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  idSequenceCounter = (idSequenceCounter + 1) % 1000000;
+  const seqSuffix = idSequenceCounter.toString(36).padStart(2, "0");
+
+  try {
+    const cryptoObj = typeof globalThis !== "undefined" ? globalThis.crypto : null;
+    if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+      return `${prefix}-${cryptoObj.randomUUID()}`;
+    }
+    if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
+      const bytes = new Uint8Array(8);
+      cryptoObj.getRandomValues(bytes);
+      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      return `${prefix}-${Date.now().toString(36)}-${seqSuffix}-${hex}`;
+    }
+  } catch {}
+
+  const randA = Math.random().toString(36).slice(2, 8);
+  const randB = Math.random().toString(36).slice(2, 6);
+  return `${prefix}-${Date.now().toString(36)}-${seqSuffix}-${randA}${randB}`;
 }
 
 export function nowIso() {
@@ -403,5 +423,18 @@ export function createStudentObservation(input = {}) {
     text: input.text || "",
     type: input.type || "umum", // umum, positif, evaluasi, cedera, potensi
     recordedAt: input.recordedAt || nowIso()
+  };
+}
+
+export function createStudentReport(input = {}) {
+  const timestamp = nowIso();
+  return {
+    ...input,
+    ...withMeta(input, "report"),
+    studentId: input.studentId || "",
+    classId: input.classId || "",
+    academicYearId: input.academicYearId !== undefined ? input.academicYearId : null,
+    semesterId: input.semesterId !== undefined ? input.semesterId : null,
+    generatedAt: input.generatedAt || timestamp
   };
 }

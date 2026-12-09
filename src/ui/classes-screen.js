@@ -5902,7 +5902,10 @@ export function renderClassesScreen(state, actions) {
       }
 
       if (actions?.createGrowthRecord) {
-        actions.createGrowthRecord(recordsToSave);
+        const saveRes = actions.createGrowthRecord(recordsToSave);
+        if (saveRes && saveRes.success === false) {
+          return;
+        }
       }
 
       isGrowthDirty = false;
@@ -5923,7 +5926,10 @@ export function renderClassesScreen(state, actions) {
         onImport: ({ newDefinitions, newSessions, count }) => {
           if (count > 0 || (newDefinitions && newDefinitions.length > 0)) {
             if (actions?.batchImportAssessmentPackage) {
-              actions.batchImportAssessmentPackage({ newDefinitions, newSessions });
+              const importRes = actions.batchImportAssessmentPackage({ newDefinitions, newSessions });
+              if (importRes && importRes.success === false) {
+                return;
+              }
             }
             showToast(`✓ ${count} asesmen berhasil ditambahkan.`);
             render();
@@ -6729,6 +6735,10 @@ export function renderClassesScreen(state, actions) {
         ? actions.createAssessmentDefinition(definitionPayload)
         : null;
 
+      if (actions?.createAssessmentDefinition && !createdDef) {
+        return;
+      }
+
       const defToUse = createdDef || {
         id: "",
         name: definitionPayload.name,
@@ -6742,7 +6752,7 @@ export function renderClassesScreen(state, actions) {
 
       const today = new Date().toISOString().slice(0, 10);
       if (actions?.createAssessmentSession) {
-        actions.createAssessmentSession({
+        const createdSess = actions.createAssessmentSession({
           classId: classRoom.id,
           definitionId: defToUse.id,
           date: today,
@@ -6757,6 +6767,9 @@ export function renderClassesScreen(state, actions) {
             levels: []
           }
         });
+        if (!createdSess) {
+          return;
+        }
       }
 
       isCreateDirty = false;
@@ -7160,15 +7173,8 @@ export function renderClassesScreen(state, actions) {
             const currentItemIdx = classUi.activeAssessmentItemIndex;
             const isLastItem = currentItemIdx === assessmentItems.length - 1;
 
-            if (isLastItem) {
-              classUi.completedStudentId = currentStudent.id;
-            } else {
-              classUi.activeAssessmentItemIndex++;
-              classUi.completedStudentId = null;
-            }
-
             if (actions?.saveAssessmentResult) {
-              actions.saveAssessmentResult({
+              const saveRes = actions.saveAssessmentResult({
                 assessmentSessionId: as.id,
                 definitionId: as.definitionId || "",
                 studentId: currentStudent.id,
@@ -7180,8 +7186,22 @@ export function renderClassesScreen(state, actions) {
                 formattedValue,
                 note: currentResult?.note || ""
               });
-              if (!isLastItem) {
+              if (saveRes && saveRes.success === false) {
+                return;
+              }
+              if (isLastItem) {
+                classUi.completedStudentId = currentStudent.id;
+              } else {
+                classUi.activeAssessmentItemIndex++;
+                classUi.completedStudentId = null;
                 showToast(`✓ Butir ${currentItemIdx + 1} tersimpan • lanjut ke Butir ${currentItemIdx + 2}`, 1800);
+              }
+            } else {
+              if (isLastItem) {
+                classUi.completedStudentId = currentStudent.id;
+              } else {
+                classUi.activeAssessmentItemIndex++;
+                classUi.completedStudentId = null;
               }
             }
           });
@@ -7272,12 +7292,8 @@ export function renderClassesScreen(state, actions) {
           );
 
           rBtn.addEventListener("click", () => {
-            if (classUi.activeAssessmentStudentIndex < classStudents.length - 1) {
-              classUi.activeAssessmentStudentIndex++;
-            }
-
             if (actions?.saveAssessmentResult) {
-              actions.saveAssessmentResult({
+              const saveRes = actions.saveAssessmentResult({
                 assessmentSessionId: as.id,
                 definitionId: as.definitionId || "",
                 studentId: currentStudent.id,
@@ -7287,7 +7303,15 @@ export function renderClassesScreen(state, actions) {
                 formattedValue: `Skala ${lvl.level} (${lvl.label})`,
                 note: noteInput.value.trim()
               });
+              if (saveRes && saveRes.success === false) {
+                return;
+              }
+              if (classUi.activeAssessmentStudentIndex < classStudents.length - 1) {
+                classUi.activeAssessmentStudentIndex++;
+              }
               showToast("✓ Nilai tersimpan", 1800);
+            } else if (classUi.activeAssessmentStudentIndex < classStudents.length - 1) {
+              classUi.activeAssessmentStudentIndex++;
             }
           });
 
@@ -7317,11 +7341,8 @@ export function renderClassesScreen(state, actions) {
           const val = valInput.value.trim();
           if (!val) return;
           const num = parseFloat(val);
-          if (classUi.activeAssessmentStudentIndex < classStudents.length - 1) {
-            classUi.activeAssessmentStudentIndex++;
-          }
           if (actions?.saveAssessmentResult) {
-            actions.saveAssessmentResult({
+            const saveRes = actions.saveAssessmentResult({
               assessmentSessionId: as.id,
               definitionId: as.definitionId || "",
               studentId: currentStudent.id,
@@ -7330,6 +7351,15 @@ export function renderClassesScreen(state, actions) {
               formattedValue: `${val} ${def?.unit || ""}`.trim(),
               note: noteInput.value.trim()
             });
+            if (saveRes && saveRes.success === false) {
+              return;
+            }
+            if (classUi.activeAssessmentStudentIndex < classStudents.length - 1) {
+              classUi.activeAssessmentStudentIndex++;
+            }
+            showToast("✓ Nilai tersimpan", 1800);
+          } else if (classUi.activeAssessmentStudentIndex < classStudents.length - 1) {
+            classUi.activeAssessmentStudentIndex++;
           }
         });
 

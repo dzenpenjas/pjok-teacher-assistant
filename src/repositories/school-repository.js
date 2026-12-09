@@ -28,7 +28,18 @@ export class SchoolRepository extends BaseRepository {
       id: existing?.id || data.id || "school-singleton",
       createdAt: existing?.createdAt
     });
-    this.persistCollection(state, [updated]);
-    return updated;
+    const res = this.persistCollection(state, [updated]);
+    if (res && res.success === false) {
+      return Object.assign({ ...(existing || {}) }, {
+        success: false,
+        data: null,
+        error: res.error || new Error("Gagal menyimpan data sekolah.")
+      });
+    }
+    return Object.assign(updated, {
+      success: true,
+      data: updated,
+      error: null
+    });
   }
 }

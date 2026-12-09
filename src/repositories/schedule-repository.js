@@ -86,41 +86,53 @@ export class ScheduleRepository extends BaseRepository {
   create(input) {
     this.validateScheduleInput(input);
     const schedule = createTeachingSchedule(input);
-    const list = [...this.list(), schedule];
     const state = this.loadState();
-    this.persistCollection(state, list);
+    const list = [...(state.schedules || []), schedule];
+    const res = this.persistCollection(state, list);
+    if (res && res.success === false) {
+      throw res.error || new Error("Gagal menyimpan jadwal mengajar.");
+    }
     return schedule;
   }
 
   update(id, updates) {
-    const existing = this.findById(id);
+    const state = this.loadState();
+    const existing = (state.schedules || []).find((s) => s.id === id) || null;
     if (!existing) {
       throw new Error("Jadwal tidak ditemukan.");
     }
 
-    const merged = { ...existing, ...updates };
+    const merged = { ...existing, ...updates, id: existing.id, createdAt: existing.createdAt };
     this.validateScheduleInput(merged, id);
 
     const updated = createTeachingSchedule(merged);
-    const list = this.list().map((s) => (s.id === id ? updated : s));
-    const state = this.loadState();
-    this.persistCollection(state, list);
+    const list = (state.schedules || []).map((s) => (s.id === id ? updated : s));
+    const res = this.persistCollection(state, list);
+    if (res && res.success === false) {
+      throw res.error || new Error("Gagal memperbarui jadwal mengajar.");
+    }
     return updated;
   }
 
   deactivateForClass(classId) {
-    const list = this.list().map((s) =>
+    const state = this.loadState();
+    const list = (state.schedules || []).map((s) =>
       s.classId === classId ? { ...s, active: false } : s
     );
-    const state = this.loadState();
-    this.persistCollection(state, list);
+    const res = this.persistCollection(state, list);
+    if (res && res.success === false) {
+      throw res.error || new Error("Gagal menonaktifkan jadwal kelas.");
+    }
     return list;
   }
 
   delete(id) {
-    const list = this.list().filter((s) => s.id !== id);
     const state = this.loadState();
-    this.persistCollection(state, list);
+    const list = (state.schedules || []).filter((s) => s.id !== id);
+    const res = this.persistCollection(state, list);
+    if (res && res.success === false) {
+      throw res.error || new Error("Gagal menghapus jadwal mengajar.");
+    }
     return list;
   }
 }

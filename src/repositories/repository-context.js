@@ -15,6 +15,7 @@ import { AssessmentSessionRepository } from "./assessment-session-repository.js"
 import { AssessmentResultRepository } from "./assessment-result-repository.js";
 import { GrowthRecordRepository } from "./growth-record-repository.js";
 import { ObservationRepository } from "./observation-repository.js";
+import { StudentReportRepository } from "./student-report-repository.js";
 
 import { ScheduleRepository } from "./schedule-repository.js";
 
@@ -41,6 +42,7 @@ export function createRepositoryContext() {
     assessmentSessions: new AssessmentSessionRepository(storage),
     assessmentResults: new AssessmentResultRepository(storage),
     growthRecords: new GrowthRecordRepository(storage),
-    observations: new ObservationRepository(storage)
+    observations: new ObservationRepository(storage),
+    studentReports: new StudentReportRepository(storage)
   };
 }

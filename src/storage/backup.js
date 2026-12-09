@@ -1,5 +1,10 @@
-import { APP_SCHEMA_VERSION, COLLECTIONS } from "../data/schema.js";
+import { APP_SCHEMA_VERSION } from "../data/schema.js";
 import { loadState, replaceState } from "./storage.js";
+import {
+  detectSubstantialChanges,
+  extractCanonicalSubstantialState,
+  getCanonicalSubstantialSignature
+} from "./change-detection.js";
 
 // --- 1. TIMESTAMPED BACKUP FILENAME GENERATOR ---
 let lastExportTimestamp = "";
@@ -45,10 +50,45 @@ export function _resetBackupFilenameCounterForTesting() {
   lastExportCollisionCounter = 0;
 }
 
+const CREDENTIAL_AND_RUNTIME_KEYS = new Set([
+  "geminiApiKey",
+  "apiKey",
+  "authToken",
+  "accessToken",
+  "refreshToken",
+  "supabaseAuth",
+  "sessionToken",
+  "password",
+  "secret",
+  "_storageRevision",
+  "success",
+  "error",
+  "staleConflict",
+  "revision"
+]);
+
+function stripSensitiveAndRuntimeFields(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSensitiveAndRuntimeFields(item));
+  }
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+  const clean = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (CREDENTIAL_AND_RUNTIME_KEYS.has(key) || /apiKey|accessToken|refreshToken|authToken|password/i.test(key)) {
+      continue;
+    }
+    clean[key] = stripSensitiveAndRuntimeFields(val);
+  }
+  return clean;
+}
+
 // --- 2. BACKUP EXPORT (Pure generation, does NOT mark remote destination backup as done) ---
 export function exportStateAsJson() {
   const state = loadState();
-  return JSON.stringify(state, null, 2);
+  const sanitized = stripSensitiveAndRuntimeFields(state);
+  return JSON.stringify(sanitized, null, 2);
 }
 
 // --- 3. BACKUP INSPECTION & VERSION-SPECIFIC VALIDATION ---
@@ -313,43 +353,27 @@ export function saveBackupMetadata(metadata) {
   }
 }
 
-/**
- * Extracts only substantial entities, ignoring transient UI states,
- * navigation screens (currentScreen), timestamps (updatedAt), and temporary UI filters.
- */
 export function extractSubstantialState(state) {
   if (!state || typeof state !== "object") return {};
-
-  const substantial = {};
-  const collectionNames = Object.values(COLLECTIONS).sort();
-
-  for (const col of collectionNames) {
-    substantial[col] = Array.isArray(state[col]) ? state[col] : [];
-  }
-
-  // Include crucial scoping IDs
-  substantial.activeAcademicYearId = state.activeAcademicYearId || null;
-  substantial.activeSemesterId = state.activeSemesterId || null;
-
-  return substantial;
+  return extractCanonicalSubstantialState(state);
 }
 
 /**
  * Computes a deterministic string signature for the substantial data.
  */
 export function getSubstantialDataSignature(state) {
-  const substantial = extractSubstantialState(state);
-  return JSON.stringify(substantial);
+  return getCanonicalSubstantialSignature(state);
 }
 
 /**
  * Compares two states and returns true only if substantial data has changed.
- * Ignores currentScreen, updatedAt, and transient UI fields.
+ * Uses record-level ID comparison across all 18 collections and academic context,
+ * ignoring currentScreen, updatedAt, activeSessionId, and transient UI fields.
  */
 export function hasSubstantialDataChanged(prevState, nextState) {
   if (!prevState && !nextState) return false;
   if (!prevState || !nextState) return true;
-  return getSubstantialDataSignature(prevState) !== getSubstantialDataSignature(nextState);
+  return detectSubstantialChanges(prevState, nextState).hasChanges;
 }
 
 /**

@@ -23,10 +23,11 @@ export class ClassRepository extends BaseRepository {
     const state = this.loadState();
     const entity = this.createEntity(input);
     const classes = [...(state.classes || []), entity];
+    const revOpt = Number.isFinite(Number(state._storageRevision)) ? { expectedRevision: state._storageRevision } : {};
     const result = this.saveState({
       ...state,
       classes
-    });
+    }, revOpt);
     const saveSuccess = Boolean(result && (result.success !== false));
     if (!saveSuccess) {
       return Object.assign([...(state.classes || [])], {
@@ -63,10 +64,11 @@ export class ClassRepository extends BaseRepository {
       });
       return updatedEntity;
     });
+    const revOpt = Number.isFinite(Number(state._storageRevision)) ? { expectedRevision: state._storageRevision } : {};
     const result = this.saveState({
       ...state,
       classes
-    });
+    }, revOpt);
     const saveSuccess = Boolean(result && (result.success !== false));
     if (!saveSuccess) {
       return Object.assign([...(state.classes || [])], {
@@ -100,7 +102,8 @@ export class ClassRepository extends BaseRepository {
       classes,
       schedules
     };
-    const result = this.saveState(nextState);
+    const revOpt = Number.isFinite(Number(state._storageRevision)) ? { expectedRevision: state._storageRevision } : {};
+    const result = this.saveState(nextState, revOpt);
     const saveSuccess = Boolean(result && (result.success !== false));
     const updatedClass = classes.find((c) => c.id === classId) || null;
     return {
@@ -124,7 +127,8 @@ export class ClassRepository extends BaseRepository {
       ...state,
       classes
     };
-    const result = this.saveState(nextState);
+    const revOpt = Number.isFinite(Number(state._storageRevision)) ? { expectedRevision: state._storageRevision } : {};
+    const result = this.saveState(nextState, revOpt);
     const saveSuccess = Boolean(result && (result.success !== false));
     const updatedClass = classes.find((c) => c.id === classId) || null;
     return {
@@ -206,7 +210,8 @@ export class ClassRepository extends BaseRepository {
       sessionActivities,
       assessmentSessions
     };
-    const result = this.saveState(nextState);
+    const revOpt = Number.isFinite(Number(state._storageRevision)) ? { expectedRevision: state._storageRevision } : {};
+    const result = this.saveState(nextState, revOpt);
     const saveSuccess = Boolean(result && (result.success !== false));
 
     return {
