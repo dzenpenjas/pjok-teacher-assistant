@@ -1,4 +1,4 @@
-const CACHE_NAME = "pjok-teacher-assistant-v58";
+const CACHE_NAME = "pjok-teacher-assistant-v59";
 
 const APP_ASSETS = [
   "./",
@@ -26,6 +26,7 @@ const APP_ASSETS = [
   "./src/data/growth-reference/who2007/wfa-girls.js",
   "./src/storage/backup.js",
   "./src/storage/change-detection.js",
+  "./src/storage/indexed-db-storage.js",
   "./src/storage/storage.js",
   "./src/repositories/academic-year-repository.js",
   "./src/repositories/base-repository.js",
