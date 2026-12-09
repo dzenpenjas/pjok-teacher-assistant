@@ -45,9 +45,22 @@ create table if not exists public.pjok_applied_operations (
   primary key (workspace_id, operation_id)
 );
 
+create table if not exists public.pjok_mutation_groups (
+  workspace_id uuid not null references public.pjok_workspaces(id) on delete cascade,
+  mutation_group_id text not null check (length(btrim(mutation_group_id)) > 0),
+  request_payload jsonb not null check (jsonb_typeof(request_payload) = 'object'),
+  result_payload jsonb not null check (jsonb_typeof(result_payload) = 'object'),
+  outcome text not null check (outcome in ('applied', 'conflict')),
+  recorded_at timestamptz not null default now(),
+  primary key (workspace_id, mutation_group_id)
+);
+
 create table if not exists public.pjok_change_feed (
   workspace_id uuid not null references public.pjok_workspaces(id) on delete cascade,
   server_cursor bigint not null check (server_cursor > 0),
+  mutation_group_id text not null check (length(btrim(mutation_group_id)) > 0),
+  mutation_index integer not null check (mutation_index > 0),
+  mutation_size integer not null check (mutation_size > 0 and mutation_index <= mutation_size),
   collection_name text not null check (collection_name in (
     'schools', 'academicYears', 'semesters', 'teachers', 'classes', 'students',
     'studentNotes', 'studentTags', 'sessions', 'schedules', 'attendanceRecords',
@@ -66,11 +79,13 @@ create table if not exists public.pjok_change_feed (
 alter table public.pjok_workspaces enable row level security;
 alter table public.pjok_records enable row level security;
 alter table public.pjok_applied_operations enable row level security;
+alter table public.pjok_mutation_groups enable row level security;
 alter table public.pjok_change_feed enable row level security;
 
 alter table public.pjok_workspaces force row level security;
 alter table public.pjok_records force row level security;
 alter table public.pjok_applied_operations force row level security;
+alter table public.pjok_mutation_groups force row level security;
 alter table public.pjok_change_feed force row level security;
 
 drop policy if exists pjok_workspaces_owner_access on public.pjok_workspaces;
@@ -103,6 +118,18 @@ create policy pjok_applied_operations_owner_access on public.pjok_applied_operat
     where w.id = workspace_id and w.owner_user_id = (select auth.uid())
   ));
 
+drop policy if exists pjok_mutation_groups_owner_access on public.pjok_mutation_groups;
+create policy pjok_mutation_groups_owner_access on public.pjok_mutation_groups
+  for all to authenticated
+  using (exists (
+    select 1 from public.pjok_workspaces w
+    where w.id = workspace_id and w.owner_user_id = (select auth.uid())
+  ))
+  with check (exists (
+    select 1 from public.pjok_workspaces w
+    where w.id = workspace_id and w.owner_user_id = (select auth.uid())
+  ));
+
 drop policy if exists pjok_change_feed_owner_access on public.pjok_change_feed;
 create policy pjok_change_feed_owner_access on public.pjok_change_feed
   for all to authenticated
@@ -116,10 +143,10 @@ create policy pjok_change_feed_owner_access on public.pjok_change_feed
   ));
 
 revoke all on table public.pjok_workspaces, public.pjok_records,
-  public.pjok_applied_operations, public.pjok_change_feed
+  public.pjok_applied_operations, public.pjok_mutation_groups, public.pjok_change_feed
   from public, anon, authenticated;
 grant select on table public.pjok_workspaces, public.pjok_records,
-  public.pjok_applied_operations, public.pjok_change_feed to authenticated;
+  public.pjok_applied_operations, public.pjok_mutation_groups, public.pjok_change_feed to authenticated;
 
 create or replace function public._pjok_require_user()
 returns uuid
@@ -192,6 +219,9 @@ begin
   if p_operation = 'delete' and p_payload ->> '_tombstone' is distinct from 'true' then
     raise exception using errcode = '22023', message = 'Deletes must use a tombstone payload.';
   end if;
+  if p_operation = 'restore' and p_payload ->> '_tombstone' = 'true' then
+    raise exception using errcode = '22023', message = 'Restore payload must be a live record.';
+  end if;
 
   with recursive nodes(value) as (
     select p_payload
@@ -245,7 +275,11 @@ create or replace function public._pjok_apply_change(
   p_record_id text,
   p_payload jsonb,
   p_server_revision bigint,
-  p_deleted boolean
+  p_deleted boolean,
+  p_mutation_group_id text,
+  p_mutation_index integer,
+  p_mutation_size integer,
+  p_insert_only boolean
 )
 returns jsonb
 language plpgsql
@@ -268,29 +302,42 @@ begin
   end if;
   v_deleted_at := case when p_deleted then v_changed_at else null end;
 
-  insert into public.pjok_records (
-    workspace_id, collection_name, record_id, payload, server_revision,
-    last_change_cursor, deleted_at, server_updated_at
-  ) values (
-    p_workspace_id, p_collection, p_record_id, p_payload, p_server_revision,
-    v_cursor, v_deleted_at, v_changed_at
-  )
-  on conflict (workspace_id, collection_name, record_id) do update
-    set payload = excluded.payload,
-        server_revision = excluded.server_revision,
-        last_change_cursor = excluded.last_change_cursor,
-        deleted_at = excluded.deleted_at,
-        server_updated_at = excluded.server_updated_at;
+  if p_insert_only then
+    insert into public.pjok_records (
+      workspace_id, collection_name, record_id, payload, server_revision,
+      last_change_cursor, deleted_at, server_updated_at
+    ) values (
+      p_workspace_id, p_collection, p_record_id, p_payload, p_server_revision,
+      v_cursor, v_deleted_at, v_changed_at
+    );
+  else
+    insert into public.pjok_records (
+      workspace_id, collection_name, record_id, payload, server_revision,
+      last_change_cursor, deleted_at, server_updated_at
+    ) values (
+      p_workspace_id, p_collection, p_record_id, p_payload, p_server_revision,
+      v_cursor, v_deleted_at, v_changed_at
+    )
+    on conflict (workspace_id, collection_name, record_id) do update
+      set payload = excluded.payload,
+          server_revision = excluded.server_revision,
+          last_change_cursor = excluded.last_change_cursor,
+          deleted_at = excluded.deleted_at,
+          server_updated_at = excluded.server_updated_at;
+  end if;
 
   insert into public.pjok_change_feed (
-    workspace_id, server_cursor, collection_name, record_id, payload,
-    server_revision, deleted_at, changed_at
+    workspace_id, server_cursor, mutation_group_id, mutation_index, mutation_size,
+    collection_name, record_id, payload, server_revision, deleted_at, changed_at
   ) values (
-    p_workspace_id, v_cursor, p_collection, p_record_id, p_payload,
-    p_server_revision, v_deleted_at, v_changed_at
+    p_workspace_id, v_cursor, p_mutation_group_id, p_mutation_index, p_mutation_size,
+    p_collection, p_record_id, p_payload, p_server_revision, v_deleted_at, v_changed_at
   );
 
   return jsonb_build_object(
+    'mutationGroupId', p_mutation_group_id,
+    'mutationIndex', p_mutation_index,
+    'mutationSize', p_mutation_size,
     'collectionName', p_collection,
     'recordId', p_record_id,
     'serverRevision', p_server_revision,
@@ -299,7 +346,9 @@ begin
   );
 end
 $function$;
-revoke all on function public._pjok_apply_change(uuid, text, text, jsonb, bigint, boolean)
+revoke all on function public._pjok_apply_change(
+  uuid, text, text, jsonb, bigint, boolean, text, integer, integer, boolean
+)
   from public, anon, authenticated;
 
 create or replace function public.pjok_initialize_workspace()
@@ -384,7 +433,10 @@ declare
   v_request jsonb;
   v_previous_request jsonb;
   v_result jsonb;
-  v_record_count bigint := 0;
+  v_record_count bigint := 2;
+  v_group_size integer;
+  v_mutation_index integer := 0;
+  v_duplicate_id boolean;
   v_cursor bigint;
 begin
   if p_operation_id is null or length(btrim(p_operation_id)) = 0
@@ -408,6 +460,53 @@ begin
           and jsonb_typeof(p_snapshot -> 'activeSemesterId') <> 'string') then
     raise exception using errcode = '22023', message = 'Initial upload requires valid academic context.';
   end if;
+
+  foreach v_collection in array array[
+    'schools', 'academicYears', 'semesters', 'teachers', 'classes', 'students',
+    'studentNotes', 'studentTags', 'sessions', 'schedules', 'attendanceRecords',
+    'sessionActivities', 'assessmentDefinitions', 'assessmentSessions',
+    'assessmentResults', 'growthRecords', 'studentObservations', 'studentReports'
+  ] loop
+    if jsonb_typeof(p_snapshot -> v_collection) is distinct from 'array' then
+      raise exception using errcode = '22023', message = 'Every V8 collection must be an array.';
+    end if;
+    for v_record in
+      select entries.value
+        from jsonb_array_elements(p_snapshot -> v_collection)
+          with ordinality as entries(value, ordinal)
+       order by entries.ordinal
+    loop
+      if jsonb_typeof(v_record) is distinct from 'object' then
+        raise exception using errcode = '22023', message = 'Every collection entry must be an object.';
+      end if;
+      v_record_id := v_record ->> 'id';
+      perform public._pjok_validate_record(v_collection, v_record_id, v_record, 'create');
+      v_record_count := v_record_count + 1;
+    end loop;
+    select exists (
+      select 1
+        from jsonb_array_elements(p_snapshot -> v_collection) entries(value)
+       group by entries.value ->> 'id'
+      having count(*) > 1
+    ) into v_duplicate_id;
+    if v_duplicate_id then
+      raise exception using errcode = '22023', message = 'Duplicate record ID in initial collection.';
+    end if;
+  end loop;
+
+  foreach v_context_field in array array['activeAcademicYearId', 'activeSemesterId']
+  loop
+    perform public._pjok_validate_record(
+      'academicContext',
+      v_context_field,
+      jsonb_build_object(v_context_field, p_snapshot -> v_context_field),
+      'update'
+    );
+  end loop;
+  if v_record_count > 2147483647 then
+    raise exception using errcode = '22023', message = 'Initial snapshot contains too many records.';
+  end if;
+  v_group_size := v_record_count::integer;
 
   v_request := jsonb_build_object('kind', 'initial_upload', 'snapshot', p_snapshot);
   select * into v_workspace
@@ -441,38 +540,36 @@ begin
     'sessionActivities', 'assessmentDefinitions', 'assessmentSessions',
     'assessmentResults', 'growthRecords', 'studentObservations', 'studentReports'
   ] loop
-    if jsonb_typeof(p_snapshot -> v_collection) is distinct from 'array' then
-      raise exception using errcode = '22023', message = 'Every V8 collection must be an array.';
-    end if;
-    for v_record in select value from jsonb_array_elements(p_snapshot -> v_collection)
+    for v_record in
+      select entries.value
+        from jsonb_array_elements(p_snapshot -> v_collection)
+          with ordinality as entries(value, ordinal)
+       order by entries.ordinal
     loop
-      if jsonb_typeof(v_record) <> 'object' then
-        raise exception using errcode = '22023', message = 'Every collection entry must be an object.';
-      end if;
       v_record_id := v_record ->> 'id';
-      perform public._pjok_validate_record(v_collection, v_record_id, v_record, 'create');
-      perform public._pjok_apply_change(v_workspace.id, v_collection, v_record_id, v_record, 1, false);
-      v_record_count := v_record_count + 1;
+      v_mutation_index := v_mutation_index + 1;
+      perform public._pjok_apply_change(
+        v_workspace.id, v_collection, v_record_id, v_record, 1, false,
+        p_operation_id, v_mutation_index, v_group_size, true
+      );
     end loop;
   end loop;
 
   foreach v_context_field in array array['activeAcademicYearId', 'activeSemesterId']
   loop
-    perform public._pjok_validate_record(
-      'academicContext',
-      v_context_field,
-      jsonb_build_object(v_context_field, p_snapshot -> v_context_field),
-      'update'
-    );
+    v_mutation_index := v_mutation_index + 1;
     perform public._pjok_apply_change(
       v_workspace.id,
       'academicContext',
       v_context_field,
       jsonb_build_object(v_context_field, p_snapshot -> v_context_field),
       1,
-      false
+      false,
+      p_operation_id,
+      v_mutation_index,
+      v_group_size,
+      true
     );
-    v_record_count := v_record_count + 1;
   end loop;
 
   select current_server_cursor into v_cursor
@@ -513,11 +610,15 @@ declare
   v_expected_revision bigint;
   v_current public.pjok_records%rowtype;
   v_request jsonb;
+  v_group_request jsonb;
+  v_previous_group_request jsonb;
+  v_previous_group_result jsonb;
   v_conflicts jsonb := '[]'::jsonb;
   v_results jsonb := '[]'::jsonb;
   v_result jsonb;
   v_existing_count bigint;
-  v_mutation_count bigint;
+  v_mutation_count integer;
+  v_mutation_index integer := 0;
   v_revision bigint;
   v_deleted boolean;
 begin
@@ -528,13 +629,17 @@ begin
   end if;
 
   select count(*) into v_mutation_count from jsonb_array_elements(p_mutations);
-  for v_operation in select value from jsonb_array_elements(p_mutations)
+  for v_operation in
+    select entries.value
+      from jsonb_array_elements(p_mutations)
+        with ordinality as entries(value, ordinal)
+     order by entries.ordinal
   loop
     v_operation_id := v_operation ->> 'operationId';
     v_collection := v_operation ->> 'collectionName';
     v_record_id := v_operation ->> 'recordId';
     v_action := v_operation ->> 'operation';
-    if jsonb_typeof(v_operation) <> 'object'
+    if jsonb_typeof(v_operation) is distinct from 'object'
        or (v_operation - array[
          'operationId', 'collectionName', 'recordId', 'operation',
          'expectedServerRevision', 'payload'
@@ -543,7 +648,7 @@ begin
        or left(v_operation_id, length(p_mutation_group_id) + 1) <> p_mutation_group_id || ':'
        or v_collection is null or v_record_id is null
        or v_action is null
-       or v_action not in ('create', 'update', 'delete') then
+       or v_action not in ('create', 'update', 'delete', 'restore') then
       raise exception using errcode = '22023', message = 'Malformed mutation entry.';
     end if;
     perform public._pjok_validate_record(v_collection, v_record_id, v_operation -> 'payload', v_action);
@@ -553,7 +658,7 @@ begin
         raise exception using errcode = '22023', message = 'Create requires a null expected server revision.';
       end if;
     elsif coalesce(v_operation ->> 'expectedServerRevision', '') !~ '^[1-9][0-9]*$' then
-      raise exception using errcode = '22023', message = 'Update and delete require an expected server revision.';
+      raise exception using errcode = '22023', message = 'Update, delete, and restore require an expected server revision.';
     end if;
   end loop;
 
@@ -578,31 +683,37 @@ begin
     raise exception using errcode = 'P0001', message = 'Explicit initial upload is required before pushing changes.';
   end if;
 
+  v_group_request := jsonb_build_object(
+    'mutationGroupId', p_mutation_group_id,
+    'mutations', p_mutations
+  );
+  select request_payload, result_payload
+    into v_previous_group_request, v_previous_group_result
+    from public.pjok_mutation_groups
+   where workspace_id = v_workspace.id
+     and mutation_group_id = p_mutation_group_id;
+  if found then
+    if v_previous_group_request <> v_group_request then
+      raise exception using errcode = 'P0001', message = 'Mutation group ID was already used for a different request.';
+    end if;
+    return v_previous_group_result;
+  end if;
+
   select count(*) into v_existing_count
     from public.pjok_applied_operations applied
    where applied.workspace_id = v_workspace.id
      and applied.operation_id in (
        select value ->> 'operationId' from jsonb_array_elements(p_mutations)
      );
-  if v_existing_count = v_mutation_count then
-    for v_operation in select value from jsonb_array_elements(p_mutations)
-    loop
-      v_operation_id := v_operation ->> 'operationId';
-      v_request := jsonb_build_object('mutationGroupId', p_mutation_group_id, 'operation', v_operation);
-      select request_payload, result_payload into v_request, v_result
-        from public.pjok_applied_operations
-       where workspace_id = v_workspace.id and operation_id = v_operation_id;
-      if v_request <> jsonb_build_object('mutationGroupId', p_mutation_group_id, 'operation', v_operation) then
-        raise exception using errcode = 'P0001', message = 'Operation ID was already used for a different request.';
-      end if;
-      v_results := v_results || jsonb_build_array(v_result);
-    end loop;
-    return jsonb_build_object('status', 'applied', 'idempotentReplay', true, 'results', v_results);
-  elsif v_existing_count > 0 then
+  if v_existing_count > 0 then
     raise exception using errcode = 'P0001', message = 'Mutation group replay is incomplete.';
   end if;
 
-  for v_operation in select value from jsonb_array_elements(p_mutations)
+  for v_operation in
+    select entries.value
+      from jsonb_array_elements(p_mutations)
+        with ordinality as entries(value, ordinal)
+     order by entries.ordinal
   loop
     v_collection := v_operation ->> 'collectionName';
     v_record_id := v_operation ->> 'recordId';
@@ -620,6 +731,9 @@ begin
     if (v_action = 'create' and found)
        or (v_action in ('update', 'delete')
            and (not found or v_current.deleted_at is not null
+                or v_current.server_revision <> v_expected_revision))
+       or (v_action = 'restore'
+           and (not found or v_current.deleted_at is null
                 or v_current.server_revision <> v_expected_revision)) then
       v_conflicts := v_conflicts || jsonb_build_array(jsonb_build_object(
         'operationId', v_operation ->> 'operationId',
@@ -634,10 +748,24 @@ begin
   end loop;
 
   if jsonb_array_length(v_conflicts) > 0 then
-    return jsonb_build_object('status', 'conflict', 'conflicts', v_conflicts);
+    v_result := jsonb_build_object(
+      'status', 'conflict',
+      'mutationGroupId', p_mutation_group_id,
+      'conflicts', v_conflicts
+    );
+    insert into public.pjok_mutation_groups (
+      workspace_id, mutation_group_id, request_payload, result_payload, outcome
+    ) values (
+      v_workspace.id, p_mutation_group_id, v_group_request, v_result, 'conflict'
+    );
+    return v_result;
   end if;
 
-  for v_operation in select value from jsonb_array_elements(p_mutations)
+  for v_operation in
+    select entries.value
+      from jsonb_array_elements(p_mutations)
+        with ordinality as entries(value, ordinal)
+     order by entries.ordinal
   loop
     v_operation_id := v_operation ->> 'operationId';
     v_collection := v_operation ->> 'collectionName';
@@ -654,13 +782,18 @@ begin
          and record_id = v_record_id;
     end if;
 
+    v_mutation_index := v_mutation_index + 1;
     v_result := public._pjok_apply_change(
       v_workspace.id,
       v_collection,
       v_record_id,
       v_operation -> 'payload',
       v_revision,
-      v_deleted
+      v_deleted,
+      p_mutation_group_id,
+      v_mutation_index,
+      v_mutation_count,
+      v_action = 'create'
     );
     v_request := jsonb_build_object('mutationGroupId', p_mutation_group_id, 'operation', v_operation);
     insert into public.pjok_applied_operations (
@@ -671,7 +804,17 @@ begin
     v_results := v_results || jsonb_build_array(v_result);
   end loop;
 
-  return jsonb_build_object('status', 'applied', 'idempotentReplay', false, 'results', v_results);
+  v_result := jsonb_build_object(
+    'status', 'applied',
+    'mutationGroupId', p_mutation_group_id,
+    'results', v_results
+  );
+  insert into public.pjok_mutation_groups (
+    workspace_id, mutation_group_id, request_payload, result_payload, outcome
+  ) values (
+    v_workspace.id, p_mutation_group_id, v_group_request, v_result, 'applied'
+  );
+  return v_result;
 end
 $function$;
 revoke all on function public.pjok_push_mutation_group(text, jsonb) from public, anon, authenticated;
@@ -699,7 +842,8 @@ begin
 
   select * into v_workspace
     from public.pjok_workspaces
-   where owner_user_id = v_user_id;
+   where owner_user_id = v_user_id
+   for share;
   if not found then
     raise exception using errcode = 'P0002', message = 'Workspace not found.';
   end if;
@@ -714,6 +858,9 @@ begin
       select f.server_cursor,
              jsonb_build_object(
                'serverCursor', f.server_cursor,
+               'mutationGroupId', f.mutation_group_id,
+               'mutationIndex', f.mutation_index,
+               'mutationSize', f.mutation_size,
                'collectionName', f.collection_name,
                'recordId', f.record_id,
                'payload', f.payload,
@@ -744,7 +891,9 @@ revoke all on function public.pjok_pull_changes(bigint, integer) from public, an
 
 revoke all on function public._pjok_require_user() from public, anon, authenticated;
 revoke all on function public._pjok_validate_record(text, text, jsonb, text) from public, anon, authenticated;
-revoke all on function public._pjok_apply_change(uuid, text, text, jsonb, bigint, boolean) from public, anon, authenticated;
+revoke all on function public._pjok_apply_change(
+  uuid, text, text, jsonb, bigint, boolean, text, integer, integer, boolean
+) from public, anon, authenticated;
 revoke all on function public.pjok_initialize_workspace() from public, anon, authenticated;
 revoke all on function public.pjok_workspace_status() from public, anon, authenticated;
 revoke all on function public.pjok_upload_initial(text, jsonb) from public, anon, authenticated;

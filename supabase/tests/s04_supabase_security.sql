@@ -32,6 +32,12 @@ declare
   v_count integer;
   v_page_count integer := 0;
   v_saw_tombstone boolean := false;
+  v_saw_restore boolean := false;
+  v_group_first_cursor bigint;
+  v_group_second_cursor bigint;
+  v_group_id text;
+  v_group_index integer;
+  v_group_size integer;
 begin
   perform set_config('request.jwt.claim.role', 'authenticated', true);
   perform set_config('request.jwt.claim.sub', v_user_a::text, true);
@@ -43,7 +49,7 @@ begin
      where n.nspname = 'public'
        and c.relname in (
          'pjok_workspaces', 'pjok_records',
-         'pjok_applied_operations', 'pjok_change_feed'
+         'pjok_applied_operations', 'pjok_mutation_groups', 'pjok_change_feed'
        )
        and (
          has_table_privilege('anon', c.oid, 'SELECT')
@@ -52,6 +58,33 @@ begin
          or has_table_privilege('authenticated', c.oid, 'DELETE')
        )
   )
+     or exists (
+       select 1
+         from pg_class c
+         join pg_namespace n on n.oid = c.relnamespace
+        where n.nspname = 'public'
+          and c.relname in (
+            'pjok_workspaces', 'pjok_records', 'pjok_applied_operations',
+            'pjok_mutation_groups', 'pjok_change_feed'
+          )
+          and (not c.relrowsecurity or not c.relforcerowsecurity)
+     )
+     or exists (
+       select 1
+         from pg_proc p
+         join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'public'
+          and p.prosecdef
+          and p.proname in (
+            '_pjok_require_user', '_pjok_validate_record', '_pjok_apply_change',
+            'pjok_initialize_workspace', 'pjok_workspace_status',
+            'pjok_upload_initial', 'pjok_push_mutation_group', 'pjok_pull_changes'
+          )
+          and not (
+            coalesce(p.proconfig, '{}'::text[])
+            @> array['search_path=pg_catalog, auth']::text[]
+          )
+     )
      or has_function_privilege('anon', 'public.pjok_initialize_workspace()', 'EXECUTE')
      or has_function_privilege('anon', 'public.pjok_workspace_status()', 'EXECUTE')
      or has_function_privilege('anon', 'public.pjok_upload_initial(text,jsonb)', 'EXECUTE')
@@ -59,7 +92,11 @@ begin
      or has_function_privilege('anon', 'public.pjok_pull_changes(bigint,integer)', 'EXECUTE')
      or has_function_privilege('authenticated', 'public._pjok_require_user()', 'EXECUTE')
      or has_function_privilege('authenticated', 'public._pjok_validate_record(text,text,jsonb,text)', 'EXECUTE')
-     or has_function_privilege('authenticated', 'public._pjok_apply_change(uuid,text,text,jsonb,bigint,boolean)', 'EXECUTE')
+     or has_function_privilege(
+          'authenticated',
+          'public._pjok_apply_change(uuid,text,text,jsonb,bigint,boolean,text,integer,integer,boolean)',
+          'EXECUTE'
+        )
      or position('workspace' in pg_get_function_arguments(
           'public.pjok_push_mutation_group(text,jsonb)'::regprocedure
         )) > 0 then
@@ -105,12 +142,65 @@ begin
     'studentObservations', '[]'::jsonb,
     'studentReports', '[]'::jsonb
   );
+
+  v_snapshot := jsonb_set(
+    v_snapshot,
+    '{students}',
+    jsonb_build_array(
+      jsonb_build_object('id', 'duplicate-id', 'name', 'First', 'photo', ''),
+      jsonb_build_object('id', 'duplicate-id', 'name', 'Second', 'photo', '')
+    )
+  );
+  begin
+    perform public.pjok_upload_initial('s04-invalid-duplicate-a', v_snapshot);
+    raise exception 'Initial upload accepted a duplicate collection ID.';
+  exception when sqlstate '22023' then
+    null;
+  end;
+  if (select current_server_cursor from public.pjok_workspaces where id = v_workspace_a) <> 0
+     or exists (select 1 from public.pjok_records where workspace_id = v_workspace_a)
+     or exists (
+       select 1 from public.pjok_applied_operations
+        where workspace_id = v_workspace_a and operation_id = 's04-invalid-duplicate-a'
+     ) then
+    raise exception 'Invalid duplicate snapshot changed the cursor, records, or operation ledger.';
+  end if;
+
+  v_snapshot := jsonb_set(
+    v_snapshot,
+    '{students}',
+    jsonb_build_array(jsonb_build_object('id', 'shared-id', 'name', 'Synthetic A', 'photo', ''))
+  );
+  v_snapshot := jsonb_set(
+    v_snapshot,
+    '{studentReports}',
+    jsonb_build_array(jsonb_build_object('name', 'Invalid late record'))
+  );
+  begin
+    perform public.pjok_upload_initial('s04-invalid-late-a', v_snapshot);
+    raise exception 'Initial upload accepted an invalid late collection entry.';
+  exception when sqlstate '22023' then
+    null;
+  end;
+  if (select current_server_cursor from public.pjok_workspaces where id = v_workspace_a) <> 0
+     or exists (select 1 from public.pjok_records where workspace_id = v_workspace_a)
+     or exists (
+       select 1 from public.pjok_applied_operations
+        where workspace_id = v_workspace_a and operation_id = 's04-invalid-late-a'
+     ) then
+    raise exception 'Invalid late snapshot changed the cursor, records, or operation ledger.';
+  end if;
+  v_snapshot := jsonb_set(v_snapshot, '{studentReports}', '[]'::jsonb);
+
   v_reply := public.pjok_upload_initial('s04-initial-a', v_snapshot);
   if v_reply ->> 'status' <> 'applied' or (v_reply ->> 'serverCursor')::bigint <> 3 then
     raise exception 'Initial upload did not atomically create the record and academic context.';
   end if;
   v_replay := public.pjok_upload_initial('s04-initial-a', v_snapshot);
-  if v_replay <> v_reply then
+  if v_replay <> v_reply
+     or (select current_server_cursor from public.pjok_workspaces where id = v_workspace_a) <> 3
+     or (select count(*) from public.pjok_change_feed
+          where workspace_id = v_workspace_a and mutation_group_id = 's04-initial-a') <> 3 then
     raise exception 'Initial upload retry was not idempotent.';
   end if;
 
@@ -134,10 +224,83 @@ begin
     raise exception 'Mutation did not increment the independent server revision and cursor.';
   end if;
   v_replay := public.pjok_push_mutation_group('s04-update-a', v_group);
-  if v_replay ->> 'idempotentReplay' <> 'true'
-     or v_replay #>> '{results,0,serverCursor}' <> v_reply #>> '{results,0,serverCursor}' then
-    raise exception 'Mutation retry was not idempotent.';
+  if v_replay <> v_reply
+     or (select current_server_cursor from public.pjok_workspaces where id = v_workspace_a) <> 4
+     or (select count(*) from public.pjok_change_feed
+          where workspace_id = v_workspace_a and mutation_group_id = 's04-update-a') <> 1 then
+    raise exception 'Mutation group retry did not return the exact saved response.';
   end if;
+
+  begin
+    perform public.pjok_push_mutation_group(
+      's04-update-a',
+      jsonb_set(v_group, '{0,payload,name}', '"Changed request"'::jsonb)
+    );
+    raise exception using errcode = 'P9999', message = 'Mutation group ID was reused with a changed payload.';
+  exception when sqlstate 'P0001' then
+    null;
+  end;
+  begin
+    perform public.pjok_push_mutation_group(
+      's04-update-a',
+      jsonb_set(v_group, '{0,operationId}', '"s04-update-a:changed"'::jsonb)
+    );
+    raise exception using errcode = 'P9999', message = 'Mutation group ID was reused with a changed operation ID.';
+  exception when sqlstate 'P0001' then
+    null;
+  end;
+
+  v_group := jsonb_build_array(
+    jsonb_build_object(
+      'operationId', 's04-page-group-a:0',
+      'collectionName', 'students',
+      'recordId', 'page-group-one',
+      'operation', 'create',
+      'expectedServerRevision', null,
+      'payload', jsonb_build_object('id', 'page-group-one', 'name', 'Synthetic one')
+    ),
+    jsonb_build_object(
+      'operationId', 's04-page-group-a:1',
+      'collectionName', 'students',
+      'recordId', 'page-group-two',
+      'operation', 'create',
+      'expectedServerRevision', null,
+      'payload', jsonb_build_object('id', 'page-group-two', 'name', 'Synthetic two')
+    )
+  );
+  v_reply := public.pjok_push_mutation_group('s04-page-group-a', v_group);
+  if v_reply ->> 'status' <> 'applied' then
+    raise exception 'Two-operation mutation group failed.';
+  end if;
+  v_replay := public.pjok_push_mutation_group('s04-page-group-a', v_group);
+  if v_replay <> v_reply
+     or (select current_server_cursor from public.pjok_workspaces where id = v_workspace_a) <> 6
+     or (select count(*) from public.pjok_change_feed
+          where workspace_id = v_workspace_a and mutation_group_id = 's04-page-group-a') <> 2 then
+    raise exception 'Two-operation group retry did not return the exact saved response.';
+  end if;
+  begin
+    perform public.pjok_push_mutation_group('s04-page-group-a', jsonb_build_array(v_group -> 0));
+    raise exception using errcode = 'P9999', message = 'Partial mutation group replay was accepted.';
+  exception when sqlstate 'P0001' then
+    null;
+  end;
+  begin
+    perform public.pjok_push_mutation_group(
+      's04-page-group-a',
+      v_group || jsonb_build_array(jsonb_build_object(
+        'operationId', 's04-page-group-a:2',
+        'collectionName', 'students',
+        'recordId', 'page-group-three',
+        'operation', 'create',
+        'expectedServerRevision', null,
+        'payload', jsonb_build_object('id', 'page-group-three', 'name', 'Synthetic three')
+      ))
+    );
+    raise exception using errcode = 'P9999', message = 'Mutation group ID was reused with changed membership.';
+  exception when sqlstate 'P0001' then
+    null;
+  end;
 
   v_group := jsonb_build_array(
     jsonb_build_object(
@@ -161,9 +324,25 @@ begin
   if v_reply ->> 'status' <> 'conflict'
      or (select count(*) from public.pjok_records
           where workspace_id = v_workspace_a and record_id = 'must-not-exist') <> 0
-     or (select current_server_cursor from public.pjok_workspaces where id = v_workspace_a) <> 4 then
+     or (select current_server_cursor from public.pjok_workspaces where id = v_workspace_a) <> 6 then
     raise exception 'Revision conflict partially applied a mutation group.';
   end if;
+  v_replay := public.pjok_push_mutation_group('s04-atomic-a', v_group);
+  if v_replay <> v_reply
+     or (select current_server_cursor from public.pjok_workspaces where id = v_workspace_a) <> 6
+     or (select count(*) from public.pjok_mutation_groups
+          where workspace_id = v_workspace_a and mutation_group_id = 's04-atomic-a') <> 1 then
+    raise exception 'Conflict replay did not return the exact saved group result.';
+  end if;
+  begin
+    perform public.pjok_push_mutation_group(
+      's04-atomic-a',
+      jsonb_set(v_group, '{1,payload,name}', '"Changed conflict request"'::jsonb)
+    );
+    raise exception using errcode = 'P9999', message = 'Conflicted mutation group accepted changed content.';
+  exception when sqlstate 'P0001' then
+    null;
+  end;
 
   v_group := jsonb_build_array(jsonb_build_object(
     'operationId', 's04-create-a:0',
@@ -196,6 +375,57 @@ begin
           and payload ->> '_tombstone' = 'true'
      ) then
     raise exception 'Delete did not persist a tombstone.';
+  end if;
+
+  v_group := jsonb_build_array(jsonb_build_object(
+    'operationId', 's04-no-resurrect-a:0',
+    'collectionName', 'students',
+    'recordId', 'tombstone-target',
+    'operation', 'create',
+    'expectedServerRevision', null,
+    'payload', jsonb_build_object('id', 'tombstone-target', 'name', 'Must not resurrect')
+  ));
+  v_reply := public.pjok_push_mutation_group('s04-no-resurrect-a', v_group);
+  if v_reply ->> 'status' <> 'conflict'
+     or (select current_server_cursor from public.pjok_workspaces where id = v_workspace_a) <> 8 then
+    raise exception 'Ordinary create resurrected a tombstoned record.';
+  end if;
+
+  v_group := jsonb_build_array(jsonb_build_object(
+    'operationId', 's04-restore-a:0',
+    'collectionName', 'students',
+    'recordId', 'tombstone-target',
+    'operation', 'restore',
+    'expectedServerRevision', 2,
+    'payload', jsonb_build_object('id', 'tombstone-target', 'name', 'Synthetic restored')
+  ));
+  v_reply := public.pjok_push_mutation_group('s04-restore-a', v_group);
+  if v_reply ->> 'status' <> 'applied'
+     or (v_reply #>> '{results,0,serverRevision}')::bigint <> 3
+     or not exists (
+       select 1 from public.pjok_records
+        where workspace_id = v_workspace_a
+          and collection_name = 'students'
+          and record_id = 'tombstone-target'
+          and server_revision = 3
+          and deleted_at is null
+          and payload ->> 'name' = 'Synthetic restored'
+     ) then
+    raise exception 'Explicit tombstone restore did not preserve the ID and increment revision.';
+  end if;
+
+  v_group := jsonb_build_array(jsonb_build_object(
+    'operationId', 's04-stale-restore-a:0',
+    'collectionName', 'students',
+    'recordId', 'tombstone-target',
+    'operation', 'restore',
+    'expectedServerRevision', 2,
+    'payload', jsonb_build_object('id', 'tombstone-target', 'name', 'Stale restore')
+  ));
+  v_reply := public.pjok_push_mutation_group('s04-stale-restore-a', v_group);
+  if v_reply ->> 'status' <> 'conflict'
+     or (select current_server_cursor from public.pjok_workspaces where id = v_workspace_a) <> 9 then
+    raise exception 'Stale tombstone restore did not conflict without writing.';
   end if;
 
   begin
@@ -270,17 +500,39 @@ begin
     end if;
     for v_change in select value from jsonb_array_elements(v_page -> 'changes')
     loop
+      v_group_id := v_change ->> 'mutationGroupId';
+      v_group_index := (v_change ->> 'mutationIndex')::integer;
+      v_group_size := (v_change ->> 'mutationSize')::integer;
+      if v_group_id = 's04-page-group-a' then
+        if v_group_size <> 2 then
+          raise exception 'Feed omitted the mutation group size needed for page buffering.';
+        elsif v_group_index = 1 then
+          v_group_first_cursor := (v_change ->> 'serverCursor')::bigint;
+        elsif v_group_index = 2 then
+          v_group_second_cursor := (v_change ->> 'serverCursor')::bigint;
+        else
+          raise exception 'Feed returned an invalid mutation-group index.';
+        end if;
+      end if;
       if v_change ->> 'recordId' = 'tombstone-target'
          and v_change ->> 'deletedAt' is not null
          and v_change #>> '{payload,_tombstone}' = 'true' then
         v_saw_tombstone := true;
       end if;
+      if v_change ->> 'recordId' = 'tombstone-target'
+         and v_change ->> 'deletedAt' is null
+         and v_change #>> '{payload,name}' = 'Synthetic restored' then
+        v_saw_restore := true;
+      end if;
     end loop;
   end loop;
   if not v_saw_tombstone
+     or not v_saw_restore
+     or v_group_first_cursor is null
+     or v_group_second_cursor <> v_group_first_cursor + 1
      or v_cursor <> (public.pjok_workspace_status() ->> 'serverCursor')::bigint
-     or v_page_count <> 6 then
-    raise exception 'Incremental pull pagination missed feed entries or the tombstone.';
+     or v_page_count <> 9 then
+    raise exception 'Incremental pull pagination missed feed entries, mutation-group boundaries, or tombstone history.';
   end if;
 
   perform set_config('request.jwt.claim.sub', v_user_b::text, true);
@@ -296,6 +548,19 @@ begin
     raise exception 'Second synthetic user could not initialize an independent workspace.';
   end if;
 
+  v_group := jsonb_build_array(jsonb_build_object(
+    'operationId', 's04-unauthorized-restore-b:0',
+    'collectionName', 'students',
+    'recordId', 'tombstone-target',
+    'operation', 'restore',
+    'expectedServerRevision', 2,
+    'payload', jsonb_build_object('id', 'tombstone-target', 'name', 'Unauthorized restore')
+  ));
+  v_reply := public.pjok_push_mutation_group('s04-unauthorized-restore-b', v_group);
+  if v_reply ->> 'status' <> 'conflict' then
+    raise exception 'Second account unexpectedly restored a record in another workspace.';
+  end if;
+
   perform set_config('request.jwt.claim.sub', v_user_a::text, true);
   select count(*) into v_count
     from public.pjok_records
@@ -307,11 +572,16 @@ begin
        where workspace_id = v_workspace_a and record_id = 'shared-id') <> 'Synthetic A updated' then
     raise exception 'The first user''s record changed during second-user setup.';
   end if;
+  if (select payload ->> 'name' from public.pjok_records
+       where workspace_id = v_workspace_a and record_id = 'tombstone-target')
+       <> 'Synthetic restored' then
+    raise exception 'The second user changed the first user''s restored record.';
+  end if;
 end
 $test$;
 
 reset role;
 rollback;
 
--- Run s04_cursor_concurrency.sql separately for the manual two-session cursor
--- race check; a single-session SQL script cannot prove concurrent serialization.
+-- The CI workflow runs the two-connection cursor race in
+-- s04_cursor_concurrency_ci.sh; one SQL connection cannot prove serialization.
