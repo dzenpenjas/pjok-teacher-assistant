@@ -15,8 +15,11 @@ test('service worker precaches report detail controls and final report builder',
   handlers.install({ waitUntil(promise) { installation = promise; } });
   await installation;
   assert.notEqual(cacheName, 'pjok-teacher-assistant-v44');
-  assert.equal(cacheName, 'pjok-teacher-assistant-v60');
+  assert.equal(cacheName, 'pjok-teacher-assistant-v61');
   for (const asset of [
+    './vendor/supabase-2.120.0.js',
+    './src/services/account-auth.js',
+    './src/ui/account-screen.js',
     './src/storage/indexed-db-storage.js',
     './src/storage/storage.js',
     './src/storage/change-detection.js',
@@ -35,9 +38,9 @@ test('service worker precaches report detail controls and final report builder',
   }
 });
 
-test("a failed v60 precache preserves v59 until a successful activation", async () => {
+test("a failed v61 precache preserves v60 until a successful activation", async () => {
   const handlers = {};
-  const cacheNames = new Set(["pjok-teacher-assistant-v59"]);
+  const cacheNames = new Set(["pjok-teacher-assistant-v60"]);
   let shouldFail = true;
   let skipped = false;
   let claimed = false;
@@ -63,12 +66,12 @@ test("a failed v60 precache preserves v59 until a successful activation", async 
   };
   await assert.rejects(run("install"), /offline asset unavailable/);
   assert.equal(skipped, false);
-  assert.ok(cacheNames.has("pjok-teacher-assistant-v59"));
+  assert.ok(cacheNames.has("pjok-teacher-assistant-v60"));
   shouldFail = false;
   await run("install");
   assert.equal(skipped, true);
-  assert.ok(cacheNames.has("pjok-teacher-assistant-v59"));
+  assert.ok(cacheNames.has("pjok-teacher-assistant-v60"));
   await run("activate");
-  assert.deepEqual([...cacheNames], ["pjok-teacher-assistant-v60"]);
+  assert.deepEqual([...cacheNames], ["pjok-teacher-assistant-v61"]);
   assert.equal(claimed, true);
 });

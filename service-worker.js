@@ -1,4 +1,4 @@
-const CACHE_NAME = "pjok-teacher-assistant-v60";
+const CACHE_NAME = "pjok-teacher-assistant-v61";
 
 const APP_ASSETS = [
   "./",
@@ -11,6 +11,10 @@ const APP_ASSETS = [
   "./src/services/pwa-install-service.js",
   "./vendor/html2pdf.bundle.min.js",
   "./vendor/xlsx.full.min.js",
+  "./vendor/supabase-2.120.0.js",
+  "./src/config/supabase.js",
+  "./src/services/account-auth.js",
+  "./src/ui/account-screen.js",
   "./src/app.js",
   "./src/styles.css",
   "./src/data/models.js",
@@ -162,6 +166,7 @@ function shouldBypassCacheForRequest(request) {
   }
 
   const pathLower = requestUrl.pathname.toLowerCase();
+  if (requestUrl.searchParams.has("recovery") || requestUrl.searchParams.has("code")) return true;
   if (
     pathLower.startsWith("/api/") ||
     pathLower.includes("/api/") ||

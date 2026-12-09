@@ -21,7 +21,16 @@ import {
   setIndexedReadModel,
   stageWorkspaceCommand
 } from "./storage/storage.js";
-import { getWorkspaceView, getWorkspaceState, migrateLocalStorageToIndexedDB, mutateWorkspace } from "./storage/indexed-db-storage.js";
+import {
+  decideLegacyClaim, getLegacyClaimOffer, getWorkspaceView, getWorkspaceState,
+  initializeWorkspace, isLegacyWorkspaceClaimed, LOCAL_WORKSPACE_ID,
+  migrateLocalStorageToIndexedDB, mutateWorkspace, recordWorkspaceExport
+} from "./storage/indexed-db-storage.js";
+import { supabaseConfig } from "./config/supabase.js";
+import { accountWorkspaceId, createAccountController, createSupabaseAuth } from "./services/account-auth.js";
+import { renderAccountScreen } from "./ui/account-screen.js";
+import { clearClassWorkspaceUi } from "./ui/classes-screen.js";
+import { closeWorkspaceCamera } from "./ui/camera-modal.js";
 import { exportWorkspaceBackup, restoreWorkspaceBackup } from "./storage/workspace-backup.js";
 import { createRepositoryContext } from "./repositories/repository-context.js";
 import { SessionManager } from "./services/session-manager.js";
@@ -29,7 +38,7 @@ import { createNavigation } from "./ui/navigation.js";
 import { renderScreen } from "./ui/screens.js";
 import { renderStudentDetailModal } from "./ui/student-detail-modal.js";
 import { createSeedData } from "./data/seed.js";
-import { confirmIfDirty, showToast as showImmediateToast, showConfirmModal, showInfoModal } from "./ui/feedback.js";
+import { confirmIfDirty, showToast as showImmediateToast, showConfirmModal, showInfoModal, clearWorkspaceFeedback } from "./ui/feedback.js";
 import { BATCH_STAGES, getDiagnosticStageLabel } from "./services/ai-diagnostic-service.js";
 import { initPwaInstallService, isNativeAndroid } from "./services/pwa-install-service.js";
 
@@ -52,7 +61,13 @@ const usesIndexedDB = typeof window !== "undefined" &&
   typeof document !== "undefined" && document.defaultView === window;
 let storageStarting = usesIndexedDB;
 let storageStatus = "Menyiapkan penyimpanan lokal…";
-let storageReady = false;
+const localWorkspaceSession = usesIndexedDB && !supabaseConfig.url && !supabaseConfig.publishableKey
+  ? { workspaceId: LOCAL_WORKSPACE_ID, controller: new AbortController() }
+  : null;
+let workspaceSession = null;
+let accountCandidate = null;
+let accountAuth = null;
+let accountState = null;
 let pendingChanges = 0;
 let commandEffects = null;
 if (usesIndexedDB) setIndexedReadModel(null);
@@ -94,28 +109,32 @@ let activeModalStudentId = null;
 let explicitSessionId = null;
 let settingsActiveTab = "school-teacher";
 
-const uiState = {
-  classes: {
-    selectedClassId: null,
-    mode: "list",
-    activeTab: "students",
-    activeAssessmentSessionId: null,
-    activeAssessmentStudentIndex: 0,
-    activeAssessmentItemIndex: 0,
-    studentSearchQuery: "",
-    reportStudentId: null,
-    reportSelection: {
-      assessmentSessionIds: [],
-      growthRecordIds: [],
-      observationIds: []
+function createUiState() {
+  return {
+    classes: {
+      selectedClassId: null,
+      mode: "list",
+      activeTab: "students",
+      activeAssessmentSessionId: null,
+      activeAssessmentStudentIndex: 0,
+      activeAssessmentItemIndex: 0,
+      studentSearchQuery: "",
+      reportStudentId: null,
+      reportSelection: {
+        assessmentSessionIds: [],
+        growthRecordIds: [],
+        observationIds: []
+      }
+    },
+    session: {
+      activeTab: "attendance",
+      activeAssessmentDefinitionId: null,
+      lastCapturedStopwatchTime: null
     }
-  },
-  session: {
-    activeTab: "attendance",
-    activeAssessmentDefinitionId: null,
-    lastCapturedStopwatchTime: null
-  }
-};
+  };
+}
+
+let uiState = createUiState();
 
 // Export and expose actions globally early so external/test environments have access
 export let actions = {};
@@ -1655,10 +1674,12 @@ function loadDefaultActivitiesForSession(sessionId) {
   return { success: true, error: null };
 }
 
-async function exportData() {
+async function exportData(lease) {
   try {
     const filename = generateBackupFilename();
-    const backup = usesIndexedDB ? await exportWorkspaceBackup() : null;
+    if (usesIndexedDB) assertWorkspaceSession(lease);
+    const backup = usesIndexedDB ? await exportWorkspaceBackup(lease.workspaceId) : null;
+    if (usesIndexedDB) assertWorkspaceSession(lease);
     const persisted = backup?.state ?? loadState();
     const jsonContent = backup?.json ?? exportStateAsJson(persisted);
     const blob = new Blob([jsonContent], { type: "application/json" });
@@ -1668,10 +1689,12 @@ async function exportData() {
     link.download = filename;
     link.click();
     URL.revokeObjectURL(url);
-    recordManualExport({ filename, state: persisted });
+    if (lease?.identity) void recordWorkspaceExport(lease.workspaceId, filename, () => assertWorkspaceSession(lease)).catch(() => {});
+    else recordManualExport({ filename, state: persisted });
     showToast(`✓ Cadangan diekspor: ${filename}`, 2500);
     return { success: true, filename, content: jsonContent };
   } catch (error) {
+    if (usesIndexedDB && !isWorkspaceSession(lease)) return { success: false, cancelled: true };
     console.warn("Gagal mengekspor data cadangan:", error);
     const errMsg = formatSafeStartupError(error);
     showToast(`Ekspor cadangan gagal: ${errMsg}`, 4000);
@@ -1702,11 +1725,13 @@ function formatSafeRestoreError(error) {
   return cleanMessage.length > 320 ? `${cleanMessage.slice(0, 317)}...` : cleanMessage;
 }
 
-async function importData(fileOrText) {
-  if (isImportingBackup) {
+async function importData(fileOrText, lease) {
+  if (usesIndexedDB && !isWorkspaceSession(lease)) return { success: false, cancelled: true };
+  if (lease?.importingBackup || (!lease && isImportingBackup)) {
     return { success: false, cancelled: true };
   }
-  isImportingBackup = true;
+  if (lease) lease.importingBackup = true;
+  else isImportingBackup = true;
 
   const getTextPromise = typeof fileOrText === "string"
     ? Promise.resolve(fileOrText)
@@ -1714,6 +1739,7 @@ async function importData(fileOrText) {
 
   try {
     const text = await getTextPromise;
+    if (lease) assertWorkspaceSession(lease);
     const check = inspectBackupJson(text);
     if (!check.valid) {
       showToast(`Impor gagal: ${check.error}`, 3500);
@@ -1756,7 +1782,7 @@ async function importData(fileOrText) {
     );
 
     const confirmMessage = summaryLines.join("\n");
-    const restoreRevision = usesIndexedDB ? (await readAuthoritativeState())._storageRevision : null;
+    const restoreRevision = usesIndexedDB ? (await readAuthoritativeState(lease))._storageRevision : null;
     const userConfirmed = await showConfirmModal({
       title: "Pulihkan Data Cadangan",
       message: confirmMessage,
@@ -1766,13 +1792,14 @@ async function importData(fileOrText) {
       danger: true
     });
 
+    if (lease) assertWorkspaceSession(lease);
     if (!userConfirmed) {
       showToast("Pemulihan data dibatalkan oleh pengguna.", 2500);
       return { success: false, cancelled: true };
     }
 
     const result = usesIndexedDB
-      ? await restoreWorkspace(text, restoreRevision)
+      ? await restoreWorkspace(text, restoreRevision, lease)
       : importStateFromJson(text);
     if (!result || !result.success) {
       const errMsg = formatSafeRestoreError(result?.error);
@@ -1803,8 +1830,10 @@ async function importData(fileOrText) {
       buttonText: "Tutup",
       tone: "success"
     });
+    if (lease) assertWorkspaceSession(lease);
     return { success: true, state: appState };
   } catch (error) {
+    if (lease && !isWorkspaceSession(lease)) return { success: false, cancelled: true };
     const errMsg = formatSafeRestoreError(error);
     showToast("Pemulihan data gagal.", 3500);
     await showInfoModal({
@@ -1816,7 +1845,8 @@ async function importData(fileOrText) {
     console.warn("Import data gagal.", error);
     return { success: false, error };
   } finally {
-    isImportingBackup = false;
+    if (lease) lease.importingBackup = false;
+    else isImportingBackup = false;
   }
 }
 
@@ -1828,15 +1858,32 @@ function acceptWorkspaceState(state, pendingCount) {
   }
 }
 
-async function readAuthoritativeState() {
-  if (!storageReady) throw new Error("IndexedDB belum siap.");
-  const state = await getWorkspaceState();
+function isWorkspaceSession(lease) {
+  return Boolean(lease && lease === workspaceSession && !lease.controller.signal.aborted &&
+    (!lease.identity || accountAuth?.allows(lease.identity)));
+}
+
+function assertWorkspaceSession(lease) {
+  if (!isWorkspaceSession(lease)) throw new Error("Sesi workspace telah berubah.");
+}
+
+async function readAuthoritativeState(lease) {
+  assertWorkspaceSession(lease);
+  const state = await getWorkspaceState(lease.workspaceId);
+  assertWorkspaceSession(lease);
   if (!state) throw new Error("Workspace IndexedDB tidak ditemukan.");
   return state;
 }
 
-async function restoreWorkspace(text, expectedRevision) {
-  const result = await restoreWorkspaceBackup(text, { expectedRevision });
+async function restoreWorkspace(text, expectedRevision, lease) {
+  assertWorkspaceSession(lease);
+  const result = await restoreWorkspaceBackup(text, {
+    expectedRevision,
+    workspaceId: lease.workspaceId,
+    signal: lease.controller.signal,
+    assertActive: () => assertWorkspaceSession(lease)
+  });
+  assertWorkspaceSession(lease);
   acceptWorkspaceState(result.state, result.pendingCount);
   return { success: true, state: result.state };
 }
@@ -1846,11 +1893,12 @@ function showToast(message, duration) {
   else showImmediateToast(message, duration);
 }
 
-async function runWorkspaceCommand(name, command, args) {
-  if (!storageReady) return { success: false, error: new Error("IndexedDB belum siap.") };
+async function runWorkspaceCommand(name, command, args, lease) {
+  if (!isWorkspaceSession(lease)) return { success: false, cancelled: true };
   const effects = { render: false, toasts: [] };
   try {
     const result = await mutateWorkspace((current) => {
+      assertWorkspaceSession(lease);
       const previous = { appState, activeModalStudentId, explicitSessionId };
       commandEffects = effects;
       appState = current;
@@ -1864,13 +1912,15 @@ async function runWorkspaceCommand(name, command, args) {
         ({ appState, activeModalStudentId, explicitSessionId } = previous);
         commandEffects = null;
       }
-    });
+    }, { workspaceId: lease.workspaceId, signal: lease.controller.signal });
+    assertWorkspaceSession(lease);
     acceptWorkspaceState(result.state, result.pendingCount);
     if (effects.selection) ({ activeModalStudentId, explicitSessionId } = effects.selection);
     if (effects.render) renderApp();
     for (const [message, duration] of effects.toasts) showToast(message, duration);
     return result.value;
   } catch (error) {
+    if (!isWorkspaceSession(lease)) return { success: false, cancelled: true };
     showToast("Penyimpanan gagal. " + formatSafeStartupError(error), 4000);
     if (name === "finishSession") throw error;
     if (name === "createAssessmentSession" || name === "createAssessmentDefinition") return null;
@@ -1882,22 +1932,28 @@ const viewActions = new Set([
   "openStudentDetail", "closeStudentDetail", "setSettingsActiveTab", "requestAppRender"
 ]);
 
-function createAppActions(sessionContext = {}) {
+function createAppActions(sessionContext = {}, lease = workspaceSession) {
   const commands = { navigate: setScreen, ...createCrudActions() };
   if (!usesIndexedDB) delete commands.createClassAssessment;
   if (usesIndexedDB) {
     for (const [name, command] of Object.entries(commands)) {
-      if (!viewActions.has(name)) {
-        commands[name] = (...args) => commandEffects
-          ? command(...args)
-          : runWorkspaceCommand(name, command, args);
-      }
+      commands[name] = (...args) => {
+        if (!isWorkspaceSession(lease)) return { success: false, cancelled: true };
+        return commandEffects || viewActions.has(name) ? command(...args) : runWorkspaceCommand(name, command, args, lease);
+      };
     }
   }
-  return { ...sessionContext, exportData, importData, ...commands, atomicAssessmentSetup: usesIndexedDB };
+  return {
+    ...sessionContext, ...commands,
+    exportData: () => exportData(lease),
+    importData: (content) => importData(content, lease),
+    logout: lease?.identity ? () => isWorkspaceSession(lease) && accountAuth.signOut() : undefined,
+    workspaceSignal: lease?.controller.signal,
+    atomicAssessmentSetup: usesIndexedDB
+  };
 }
 
-Object.assign(actions, createAppActions());
+Object.assign(actions, createAppActions({}, localWorkspaceSession));
 
 function formatSafeStartupError(error) {
   if (!error) {
@@ -2071,6 +2127,13 @@ export function renderApp(options = {}) {
     return { ok: false, stage: startupIssue.stage, preserved: false, error: startupIssue.error };
   }
 
+  if (usesIndexedDB && !isWorkspaceSession(workspaceSession)) {
+    const target = options.root ?? appRoot;
+    if (target) target.replaceChildren(renderAccountScreen(accountState ?? { status: "initializing" }, accountActions));
+    setBootDiagnosticState("auth", true);
+    return { ok: true, stage: "auth" };
+  }
+
   const sessionContext = getSessionContext();
 
   const appActions = createAppActions(sessionContext);
@@ -2119,6 +2182,7 @@ export function renderApp(options = {}) {
         sessionContext,
         settingsActiveTab,
         pendingStorageChanges: usesIndexedDB ? pendingChanges : undefined,
+        account: accountState,
         uiState
       },
       appActions
@@ -2351,9 +2415,124 @@ function registerServiceWorker() {
   });
 }
 
+function clearWorkspaceSession() {
+  workspaceSession?.controller.abort();
+  accountCandidate?.controller.abort();
+  workspaceSession = null;
+  accountCandidate = null;
+  appState = null;
+  setIndexedReadModel(null);
+  pendingChanges = 0;
+  activeModalStudentId = null;
+  explicitSessionId = null;
+  settingsActiveTab = "school-teacher";
+  uiState = createUiState();
+  clearClassWorkspaceUi();
+  closeWorkspaceCamera();
+  clearWorkspaceFeedback();
+  for (const backdrop of document.body?.querySelectorAll?.(".modal-backdrop") ?? []) backdrop.remove();
+  actions = {};
+  window.actions = actions;
+  globalThis.actions = actions;
+}
+
+async function openAccountWorkspace(candidate, { checkOffer = true } = {}) {
+  const { identity, workspaceId } = candidate;
+  const assertActive = () => {
+    if (accountCandidate !== candidate || !accountAuth.allows(identity)) throw new Error("Sesi workspace telah berubah.");
+  };
+  try {
+    assertActive();
+    await initializeWorkspace(workspaceId);
+    assertActive();
+    const offer = checkOffer ? await getLegacyClaimOffer(workspaceId) : null;
+    assertActive();
+    if (offer) {
+      candidate.offer = offer;
+      accountState = { ...identity, status: "claim", offer };
+      renderApp();
+      return;
+    }
+    const { state, pendingCount } = await getWorkspaceView(workspaceId);
+    assertActive();
+    workspaceSession = { workspaceId, identity, controller: candidate.controller };
+    accountState = identity;
+    acceptWorkspaceState(state, pendingCount);
+    renderApp();
+  } catch (error) {
+    if (accountCandidate !== candidate || !accountAuth.allows(identity)) return;
+    accountState = { ...identity, status: "workspace-error", message: formatSafeStartupError(error) };
+    renderApp();
+  }
+}
+
+function handleAccountChange(identity) {
+  if (identity.grantId && accountCandidate?.identity.grantId === identity.grantId) {
+    accountCandidate.identity = identity;
+    if (workspaceSession) {
+      const changed = accountState?.status !== identity.status || accountState?.email !== identity.email;
+      workspaceSession.identity = identity;
+      accountState = identity;
+      if (changed) renderApp();
+    }
+    return;
+  }
+  clearWorkspaceSession();
+  accountState = identity;
+  if (identity.grantId) {
+    accountCandidate = { identity, workspaceId: accountWorkspaceId(identity.userId), controller: new AbortController() };
+    accountState = { ...identity, status: "account-switching" };
+    renderApp();
+    void openAccountWorkspace(accountCandidate);
+  } else {
+    renderApp();
+  }
+}
+
+function recoveryRedirect() {
+  const redirect = new URL("./", window.location.href);
+  if (redirect.protocol !== "https:" && redirect.hostname !== "localhost") {
+    throw new Error("Buka GuruPJOK melalui situs web untuk memulihkan kata sandi.");
+  }
+  redirect.searchParams.set("recovery", "1");
+  return redirect.href;
+}
+
+const accountActions = {
+  login: (email, password) => accountAuth.signIn(email, password),
+  logout: () => accountAuth.signOut(),
+  sendPasswordReset: (email) => accountAuth.sendPasswordReset(email, recoveryRedirect()),
+  updatePassword: (password) => accountAuth.updatePassword(password),
+  retryWorkspace: () => accountCandidate && openAccountWorkspace(accountCandidate),
+  async decideClaim(claim) {
+    const candidate = accountCandidate;
+    if (!candidate?.offer || accountState.status !== "claim") return;
+    const assertActive = () => {
+      if (accountCandidate !== candidate || !accountAuth.allows(candidate.identity)) throw new Error("Sesi workspace telah berubah.");
+    };
+    accountState = { ...candidate.identity, status: "account-switching" };
+    renderApp();
+    try {
+      await decideLegacyClaim(candidate.workspaceId, {
+        claim,
+        expectedRevision: candidate.offer.revision,
+        assertActive,
+        signal: candidate.controller.signal
+      });
+      assertActive();
+      await openAccountWorkspace(candidate, { checkOffer: false });
+    } catch (error) {
+      if (accountCandidate !== candidate || !accountAuth.allows(candidate.identity)) return;
+      accountState = { ...candidate.identity, status: "workspace-error", message: formatSafeStartupError(error) };
+      renderApp();
+    }
+  }
+};
+
 async function startIndexedStorage() {
   let rawState = null;
   try {
+    const configuredAuth = createSupabaseAuth(supabaseConfig);
     await migrateLocalStorageToIndexedDB({
       onMigration(raw) {
         rawState = raw;
@@ -2363,15 +2542,48 @@ async function startIndexedStorage() {
         }
       }
     });
-    const { state, pendingCount } = await getWorkspaceView();
-    acceptWorkspaceState(state, pendingCount);
-    storageReady = true;
-    window.addEventListener("focus", () => void refreshIndexedReadModel());
+    if (!configuredAuth) {
+      accountState = { status: "unconfigured", message: "Konfigurasi akun Supabase belum lengkap." };
+      if (!(await isLegacyWorkspaceClaimed())) {
+        const { state, pendingCount } = await getWorkspaceView(LOCAL_WORKSPACE_ID);
+        workspaceSession = localWorkspaceSession;
+        acceptWorkspaceState(state, pendingCount);
+      }
+    } else {
+      accountAuth = createAccountController({
+        ...configuredAuth, storage: window.localStorage, onChange: handleAccountChange
+      });
+      window.addEventListener("storage", (event) => accountAuth.handleStorageChange(event.key));
+      window.addEventListener("online", () => void accountAuth.restore());
+      window.addEventListener("offline", () => void accountAuth.restore());
+      window.setInterval(() => {
+        if (accountCandidate) void accountAuth.restore();
+      }, 60_000);
+      const url = new URL(window.location.href);
+      if (url.searchParams.has("recovery")) {
+        const code = url.searchParams.get("code");
+        for (const key of ["code", "recovery", "error", "error_code", "error_description"]) url.searchParams.delete(key);
+        url.hash = "";
+        window.history.replaceState(null, "", url.href);
+        await accountAuth.recover(code);
+      } else {
+        await accountAuth.restore();
+      }
+    }
+    window.addEventListener("focus", () => {
+      if (accountCandidate) void accountAuth.restore();
+      void refreshIndexedReadModel();
+    });
   } catch (error) {
-    if (rawState === null) {
+    // Once account authentication is configured, diagnostics never offer the legacy raw data.
+    if (!supabaseConfig.url && !supabaseConfig.publishableKey && rawState === null) {
       try { rawState = window.localStorage.getItem("pjokTeacherAssistant.state"); } catch {}
     }
-    startupIssue = { stage: "storage-init", status: "indexeddb_error", rawState, error };
+    startupIssue = {
+      stage: "storage-init", status: "indexeddb_error",
+      rawState: !supabaseConfig.url && !supabaseConfig.publishableKey ? rawState : null,
+      error
+    };
   } finally {
     storageStarting = false;
     renderApp();
@@ -2379,12 +2591,15 @@ async function startIndexedStorage() {
 }
 
 async function refreshIndexedReadModel() {
+  const lease = workspaceSession;
+  if (!isWorkspaceSession(lease)) return;
   try {
-    const { state, pendingCount } = await getWorkspaceView();
+    const { state, pendingCount } = await getWorkspaceView(lease.workspaceId);
+    if (!isWorkspaceSession(lease)) return;
     acceptWorkspaceState(state, pendingCount);
     if (settingsActiveTab === "backup" && appState.currentScreen === SCREENS.settings) renderApp();
   } catch (error) {
-    showToast("Gagal membaca penyimpanan. " + formatSafeStartupError(error), 4000);
+    if (isWorkspaceSession(lease)) showToast("Gagal membaca penyimpanan. " + formatSafeStartupError(error), 4000);
   }
 }
 

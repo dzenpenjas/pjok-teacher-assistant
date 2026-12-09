@@ -55,16 +55,25 @@ import {
   formatClassName
 } from "./final-report-page-builder.js";
 
-const activeBatchControllers = new Map();
-const activeCooldownTimers = new Map();
+function createClassWorkspaceCache() {
+  return { activeBatchControllers: new Map(), activeCooldownTimers: new Map(), pendingReports: new Map() };
+}
 
-function clearClassCooldownTimer(classId) {
-  if (!classId) return;
-  const timerId = activeCooldownTimers.get(classId);
-  if (timerId) {
-    clearInterval(timerId);
-    activeCooldownTimers.delete(classId);
+let classWorkspaceCache = createClassWorkspaceCache();
+
+export function clearClassWorkspaceUi() {
+  for (const controller of classWorkspaceCache.activeBatchControllers.values()) {
+    controller.abort();
+    if (controller._queueScopeId) sharedAiRequestQueue.cancelScope(controller._queueScopeId);
   }
+  for (const timer of classWorkspaceCache.activeCooldownTimers.values()) clearInterval(timer);
+  classWorkspaceCache.pendingReports.clear();
+  classWorkspaceCache = createClassWorkspaceCache();
+  currentClassUi = null;
+  currentRenderCallback = null;
+  currentAppScreen = null;
+  lastPushedClassState = null;
+  isNavigatingBackInternal = false;
 }
 
 function showReportPdfFailure(studentName, stage, cause) {
@@ -171,7 +180,6 @@ function renderAiDiagnosticBanner(containerEl, diag) {
   containerEl.append(box);
 }
 
-const pendingReports = new Map();
 
 function getPendingKey(studentId, classId, academicYearId, semesterId) {
   return JSON.stringify([
@@ -357,6 +365,13 @@ function createElement(tagName, className, textContent) {
 }
 
 export function renderClassesScreen(state, actions) {
+  const { activeBatchControllers, activeCooldownTimers, pendingReports } = classWorkspaceCache;
+  const workspaceSignal = actions?.workspaceSignal;
+  function clearClassCooldownTimer(classId) {
+    const timer = activeCooldownTimers.get(classId);
+    if (timer) clearInterval(timer);
+    activeCooldownTimers.delete(classId);
+  }
   const screen = createElement("main", "screen wide-screen classes-hub-screen");
 
   const classUi = state?.uiState?.classes || {
@@ -407,6 +422,7 @@ export function renderClassesScreen(state, actions) {
   screen.append(container);
 
   function render() {
+    if (workspaceSignal?.aborted) return;
     const freshState = loadState();
     if (freshState) {
       Object.assign(state, freshState);
@@ -2676,6 +2692,7 @@ export function renderClassesScreen(state, actions) {
               }
 
               const key = getPendingKey(student.id, classRoom.id, classUi.batchState.academicYearId, classUi.batchState.semesterId);
+              if (workspaceSignal?.aborted) break;
               pendingReports.set(key, { draft, reportContext });
 
               const aiMetadata = draft._aiMetadata || {
@@ -4748,6 +4765,7 @@ export function renderClassesScreen(state, actions) {
 
       try {
         const draft = await generateStudentReportWithAI({
+          signal: workspaceSignal,
           apiKey: currentApiKey,
           reportContext,
           retryOptions: actions?.aiRetryOptions,
@@ -4823,6 +4841,7 @@ export function renderClassesScreen(state, actions) {
         activeReportContext = reportContext;
 
         const key = getPendingKey(student.id, classRoom.id, state.activeAcademicYearId || null, state.activeSemesterId || null);
+        if (workspaceSignal?.aborted) return;
         pendingReports.set(key, { draft, reportContext });
 
         let saveResult = { success: false, error: new Error("saveStudentReport is not defined") };
@@ -4885,6 +4904,7 @@ export function renderClassesScreen(state, actions) {
         }
       } catch (err) {
         clearSingleRetryTimer();
+        if (workspaceSignal?.aborted) return;
         console.error("[AI REPORT GENERATION ERROR]", err);
         singleAiDiag = buildAiDiagnosticSnapshot({
           feature: "Laporan Individual AI",
@@ -6466,6 +6486,7 @@ export function renderClassesScreen(state, actions) {
 
           try {
             const result = await generateRubricWithAI({
+              signal: workspaceSignal,
               apiKey,
               gradeLevel,
               phase,
@@ -6548,6 +6569,7 @@ export function renderClassesScreen(state, actions) {
             }
           } catch (err) {
             clearRubricRetryTimer();
+            if (workspaceSignal?.aborted) return;
             console.error("[AI RUBRIC GENERATION ERROR]", err);
             rubricAiDiag = buildAiDiagnosticSnapshot({
               feature: "Pembuatan Rubrik AI",
@@ -7654,4 +7676,3 @@ export function buildSelectedReportContext({
     reportScoring
   };
 }
-

@@ -45,15 +45,29 @@ export function openPjokDatabase() {
 }
 
 // Schedule dependent requests from request events to keep the transaction active in Safari.
-async function transaction(stores, mode, run) {
+async function transaction(stores, mode, run, signal) {
+  if (signal?.aborted) throw signal.reason ?? new Error("Sesi workspace telah berubah.");
   const db = await openPjokDatabase();
   try {
+    if (signal?.aborted) throw signal.reason ?? new Error("Sesi workspace telah berubah.");
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(stores, mode);
       let result;
       let failure;
-      tx.oncomplete = () => resolve(result);
-      tx.onabort = () => reject(failure || tx.error || new Error("Transaksi IndexedDB dibatalkan."));
+      const abort = () => {
+        try { tx.abort(); } catch (error) {
+          if (error.name !== "InvalidStateError") throw error;
+        }
+      };
+      tx.oncomplete = () => {
+        signal?.removeEventListener("abort", abort);
+        resolve(result);
+      };
+      tx.onabort = () => {
+        signal?.removeEventListener("abort", abort);
+        reject(failure || tx.error || new Error("Transaksi IndexedDB dibatalkan."));
+      };
+      signal?.addEventListener("abort", abort, { once: true });
       const guard = (callback) => {
         try {
           callback();
@@ -221,6 +235,130 @@ export function initializeWorkspace(workspaceId) {
   });
 }
 
+const LEGACY_CLAIM_KEY = "legacy-workspace-owner";
+const claimDecisionKey = (workspaceId) => `${workspaceKey(workspaceId)}:legacy-choice`;
+const hasBusinessData = (state) => Boolean(state.activeAcademicYearId || state.activeSemesterId ||
+  Object.values(COLLECTIONS).some((collection) => state[collection].length > 0));
+
+export function getLegacyClaimOffer(workspaceId) {
+  return transaction(["workspaces", "metadata", "outbox"], "readonly", (tx, read, finish) => {
+    const metadata = tx.objectStore("metadata");
+    const workspaces = tx.objectStore("workspaces");
+    read(metadata.get(LEGACY_CLAIM_KEY), (owner) => {
+      if (owner) return finish(null);
+      read(metadata.get(claimDecisionKey(workspaceId)), (decision) => {
+        if (decision) return finish(null);
+        read(workspaces.get(workspaceId), (target) => {
+          if (hasBusinessData(getRequiredState(target))) return finish(null);
+          read(tx.objectStore("outbox").index("workspaceId").count(workspaceId), (count) => {
+            if (count) return finish(null);
+            read(workspaces.get(LOCAL_WORKSPACE_ID), (record) => {
+              const source = getRequiredState(record);
+              read(tx.objectStore("outbox").index("workspaceId").count(LOCAL_WORKSPACE_ID), (pendingHistory) => {
+                if (!hasBusinessData(source) && !pendingHistory) return finish(null);
+                finish({
+                  revision: source._storageRevision,
+                  counts: Object.fromEntries(Object.values(COLLECTIONS).map((name) => [name, source[name].length]))
+                });
+              });
+            });
+          });
+        });
+      });
+    });
+  });
+}
+
+export function isLegacyWorkspaceClaimed() {
+  return transaction(["metadata"], "readonly", (tx, read, finish) => {
+    read(tx.objectStore("metadata").get(LEGACY_CLAIM_KEY), (owner) => finish(Boolean(owner)));
+  });
+}
+
+export function recordWorkspaceExport(workspaceId, filename, assertActive) {
+  return transaction(["metadata"], "readwrite", (tx, _read, finish) => {
+    assertActive?.();
+    tx.objectStore("metadata").put({
+      key: `${workspaceKey(workspaceId)}:last-manual-export`,
+      filename,
+      recordedAt: new Date().toISOString()
+    });
+    finish();
+  });
+}
+
+export function decideLegacyClaim(workspaceId, { claim, expectedRevision, assertActive = () => {}, signal }) {
+  if (!/^supabase:[0-9a-f-]{36}$/.test(workspaceId)) throw new Error("Workspace akun tidak valid.");
+  return transaction(["workspaces", "metadata", "outbox", "recovery"], "readwrite", (tx, read, finish) => {
+    const metadata = tx.objectStore("metadata");
+    const workspaces = tx.objectStore("workspaces");
+    const outbox = tx.objectStore("outbox");
+    const key = workspaceKey(workspaceId);
+    const decisionKey = claimDecisionKey(workspaceId);
+    const sourceKey = workspaceKey(LOCAL_WORKSPACE_ID);
+    assertActive();
+    read(metadata.get(LEGACY_CLAIM_KEY), (owner) => {
+      assertActive();
+      if (owner) {
+        if (claim && owner.workspaceId !== workspaceId) throw new Error("Data lokal sudah dihubungkan ke akun lain.");
+        finish({ claimed: claim && owner.workspaceId === workspaceId });
+        return;
+      }
+      if (!claim) {
+        metadata.put({ key: decisionKey, choice: "skip" });
+        finish({ claimed: false });
+        return;
+      }
+      read(workspaces.get(LOCAL_WORKSPACE_ID), (sourceRecord) => {
+        const state = getRequiredState(sourceRecord);
+        if (state._storageRevision !== expectedRevision) throw new Error("Data lokal berubah. Periksa ringkasan terbaru.");
+        read(workspaces.get(workspaceId), (target) => {
+          const targetState = getRequiredState(target);
+          read(outbox.index("workspaceId").count(workspaceId), (count) => {
+            if (hasBusinessData(targetState) || count) throw new Error("Workspace akun sudah memiliki data.");
+            read(metadata.get(sourceKey), (sourceMeta) => {
+              if (!sourceMeta?.completed || sourceMeta.revision !== state._storageRevision) {
+                throw new Error("Baseline workspace sumber tidak dapat diverifikasi.");
+              }
+              validateState(state);
+              const recordedAt = new Date().toISOString();
+              const baselineKey = `${key}:baseline`;
+              assertActive();
+              const recovery = tx.objectStore("recovery");
+              const transfer = () => verifyWorkspace(tx, read, { id: workspaceId, state, updatedAt: recordedAt }, () => {
+                read(outbox.index("workspaceId").getAll(LOCAL_WORKSPACE_ID), (entries) => {
+                  assertActive();
+                  for (const entry of entries) outbox.put({ ...entry, workspaceId });
+                  metadata.put({
+                    key, completed: true, revision: state._storageRevision,
+                    baselineRevision: sourceMeta.baselineRevision, baselineKey, initialUploadRequired: true
+                  });
+                  metadata.add({ key: LEGACY_CLAIM_KEY, workspaceId, recordedAt });
+                  metadata.put({ key: decisionKey, choice: "claim" });
+                  finish({ claimed: true });
+                });
+              });
+              read(recovery.get(sourceMeta.baselineKey), (baseline) => {
+                if (!baseline?.state) throw new Error("Snapshot baseline sumber tidak ditemukan.");
+                putSnapshot(tx, read, { ...baseline, key: baselineKey }, () => {
+                  read(recovery.get(`${sourceKey}:before-restore`), (previousRestore) => {
+                    const saveClaimSnapshot = () => putSnapshot(tx, read, {
+                      key: `${key}:legacy-claim`, state, recordedAt
+                    }, transfer);
+                    if (previousRestore) {
+                      putSnapshot(tx, read, { ...previousRestore, key: `${key}:before-restore` }, saveClaimSnapshot);
+                    } else saveClaimSnapshot();
+                  });
+                });
+              });
+            });
+          });
+        });
+      });
+    });
+  }, signal);
+}
+
 function buildOutbox(previous, state, workspaceId, recordedAt) {
   const diff = detectSubstantialChanges(previous, state);
   const mutationGroupId = diff.hasChanges ? createId("mutation") : null;
@@ -250,7 +388,7 @@ function buildOutbox(previous, state, workspaceId, recordedAt) {
   return entries;
 }
 
-export function mutateWorkspace(mutator, { workspaceId = LOCAL_WORKSPACE_ID, recovery = false } = {}) {
+export function mutateWorkspace(mutator, { workspaceId = LOCAL_WORKSPACE_ID, recovery = false, signal } = {}) {
   return transaction(["workspaces", "outbox", "metadata", "recovery"], "readwrite", (tx, read, finish) => {
     const key = workspaceKey(workspaceId);
     const metadata = tx.objectStore("metadata");
@@ -260,38 +398,48 @@ export function mutateWorkspace(mutator, { workspaceId = LOCAL_WORKSPACE_ID, rec
         if (!marker?.completed || marker.revision !== current._storageRevision) {
           throw new Error("Metadata atau revisi workspace IndexedDB tidak cocok.");
         }
-        const staged = mutator(JSON.parse(JSON.stringify(current)));
-        if (!staged || staged.then) throw new Error("Perubahan workspace harus selesai dalam callback transaksi.");
-        const { nextState, value } = staged;
-        const outbox = tx.objectStore("outbox");
-        const resolveWithCount = (state, outboxCount, committed) => {
-          read(pendingOutbox(tx).count([workspaceId, "pending"]), (pendingCount) => {
-            finish({ state, value, outboxCount, committed, pendingCount });
+        const stage = () => mutator(JSON.parse(JSON.stringify(current)));
+        const apply = (staged) => {
+          if (!staged || staged.then) throw new Error("Perubahan workspace harus selesai dalam callback transaksi.");
+          const { nextState, value } = staged;
+          const outbox = tx.objectStore("outbox");
+          const resolveWithCount = (state, outboxCount, committed) => {
+            read(pendingOutbox(tx).count([workspaceId, "pending"]), (pendingCount) => {
+              finish({ state, value, outboxCount, committed, pendingCount });
+            });
+          };
+          if (!nextState) {
+            resolveWithCount(current, 0, false);
+            return;
+          }
+          const revision = current._storageRevision + 1;
+          if (!Number.isSafeInteger(revision)) throw new Error("Revisi workspace melampaui batas.");
+          const updatedAt = new Date().toISOString();
+          const state = { ...extractWorkspaceState(nextState), _storageRevision: revision, updatedAt };
+          validateState(state);
+          const entries = buildOutbox(current, state, workspaceId, updatedAt);
+          const save = () => verifyWorkspace(tx, read, { id: workspaceId, state, updatedAt }, () => {
+            for (const entry of entries) outbox.add(entry);
+            metadata.put({ ...marker, revision });
+            resolveWithCount(state, entries.length, true);
           });
+          if (recovery) {
+            putSnapshot(tx, read, { key: `${key}:before-restore`, state: current, recordedAt: updatedAt }, save);
+          } else {
+            save();
+          }
         };
-        if (!nextState) {
-          resolveWithCount(current, 0, false);
-          return;
-        }
-        const revision = current._storageRevision + 1;
-        if (!Number.isSafeInteger(revision)) throw new Error("Revisi workspace melampaui batas.");
-        const updatedAt = new Date().toISOString();
-        const state = { ...extractWorkspaceState(nextState), _storageRevision: revision, updatedAt };
-        validateState(state);
-        const entries = buildOutbox(current, state, workspaceId, updatedAt);
-        const save = () => verifyWorkspace(tx, read, { id: workspaceId, state, updatedAt }, () => {
-          for (const entry of entries) outbox.add(entry);
-          metadata.put({ ...marker, revision });
-          resolveWithCount(state, entries.length, true);
-        });
-        if (recovery) {
-          putSnapshot(tx, read, { key: `${key}:before-restore`, state: current, recordedAt: updatedAt }, save);
+        if (workspaceId === LOCAL_WORKSPACE_ID) {
+          read(metadata.get(LEGACY_CLAIM_KEY), (owner) => {
+            if (owner) throw new Error("Workspace pra-login sudah dihubungkan.");
+            apply(stage());
+          });
         } else {
-          save();
+          apply(stage());
         }
       });
     });
-  });
+  }, signal);
 }
 
 export async function saveWorkspaceStateAtomic({ workspaceId = LOCAL_WORKSPACE_ID, prevState, nextState }) {

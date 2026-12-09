@@ -5953,3 +5953,21 @@ textarea {
 
 
 
+.account-screen {
+  max-width: 30rem;
+  margin-inline: auto;
+}
+
+.account-card {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.account-logo {
+  width: 3rem;
+  height: 3rem;
+}
+
+.account-form > button {
+  justify-self: start;
+}

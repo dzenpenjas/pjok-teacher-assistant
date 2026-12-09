@@ -57,6 +57,12 @@ export function showToast(message, durationMs = 2200) {
 
 let activeModalDismiss = null;
 
+export function clearWorkspaceFeedback() {
+  unregisterDirtyGuard();
+  activeModalDismiss?.();
+  document.querySelector?.(".app-toast")?.remove?.();
+}
+
 function renderFeedbackDialog({
   title = "Konfirmasi Tindakan",
   message = "",

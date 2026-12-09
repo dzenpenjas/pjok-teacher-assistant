@@ -92,6 +92,25 @@ export function renderSettingsScreen(state, actions, options = {}) {
     header.append(titleGroup);
     container.append(header);
 
+    if (state.account) {
+      const account = createElement("section", "settings-card account-settings");
+      account.append(createElement("h2", "section-title", "Akun"));
+      if (state.account.email) account.append(createElement("p", "screen-copy", state.account.email));
+      const label = state.account.status === "authenticated-offline"
+        ? "Akses lokal offline"
+        : state.account.status === "authenticated-online"
+          ? "Terautentikasi · Online"
+          : state.account.message;
+      account.append(createElement("p", "screen-copy", label));
+      if (actions.logout) {
+        const logout = createElement("button", "btn-tool compact-action", "Keluar");
+        logout.type = "button";
+        logout.addEventListener("click", actions.logout);
+        account.append(logout);
+      }
+      container.append(account);
+    }
+
     // 2. Tab switcher
     const tabRow = createElement("div", "settings-nav-tabs");
     SETTINGS_TABS.forEach((tab) => {

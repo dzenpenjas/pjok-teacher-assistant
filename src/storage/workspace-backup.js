@@ -9,7 +9,7 @@ export async function exportWorkspaceBackup(workspaceId) {
   return { state, json: exportStateAsJson(state) };
 }
 
-export async function restoreWorkspaceBackup(jsonText, { workspaceId, expectedRevision } = {}) {
+export async function restoreWorkspaceBackup(jsonText, { workspaceId, expectedRevision, assertActive, signal } = {}) {
   const backup = inspectBackupJson(jsonText);
   if (!backup.valid) throw new Error(backup.error);
   const inspection = inspectStateIntegrity(backup.data);
@@ -28,11 +28,12 @@ export async function restoreWorkspaceBackup(jsonText, { workspaceId, expectedRe
   }
   const nextState = normalizeState(source);
   return mutateWorkspace((current) => {
+    assertActive?.();
     if (expectedRevision !== undefined && current._storageRevision !== expectedRevision) {
       throw new Error("Data berubah selama konfirmasi. Buka kembali pemulihan cadangan.");
     }
     const resume = nextState.sessions.find((session) => session.status === "active") ??
       nextState.sessions.find((session) => session.status === "paused");
     return { nextState: { ...nextState, activeSessionId: resume?.id ?? null } };
-  }, { workspaceId, recovery: true });
+  }, { workspaceId, recovery: true, signal });
 }

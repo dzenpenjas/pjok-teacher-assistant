@@ -15,17 +15,21 @@ import { ICONS } from "./icons.js";
  * @param {Function} [options.onCancel] - optional callback on cancel
  * @param {string} [options.title] - modal title
  */
+let closeActiveCamera = null;
+
+export function closeWorkspaceCamera() {
+  closeActiveCamera?.();
+}
+
 export function openCameraModal({ onCapture, onCancel, title = "Ambil Foto Siswa" }) {
   // Prevent duplicate modals
-  const existingBackdrop = document.querySelector(".camera-modal-backdrop");
-  if (existingBackdrop) {
-    existingBackdrop.remove();
-  }
+  closeWorkspaceCamera();
 
   let currentStream = null;
   let currentFacingMode = "environment"; // Default back camera
   let capturedDataUrl = null;
   let isCleaningUp = false;
+  closeActiveCamera = handleClose;
 
   // Backdrop & Modal Shell
   const backdrop = document.createElement("div");
@@ -128,6 +132,7 @@ export function openCameraModal({ onCapture, onCancel, title = "Ambil Foto Siswa
   function handleClose(wasCaptured = false) {
     if (isCleaningUp) return;
     isCleaningUp = true;
+    if (closeActiveCamera === handleClose) closeActiveCamera = null;
 
     window.removeEventListener("keydown", keyHandler);
     stopCameraStream(currentStream);
@@ -158,7 +163,12 @@ export function openCameraModal({ onCapture, onCancel, title = "Ambil Foto Siswa
     currentStream = null;
 
     try {
-      currentStream = await startCameraStream({ facingMode: currentFacingMode });
+      const stream = await startCameraStream({ facingMode: currentFacingMode });
+      if (isCleaningUp) {
+        stopCameraStream(stream);
+        return;
+      }
+      currentStream = stream;
       video.srcObject = currentStream;
       await video.play().catch(() => {});
       renderLiveControls();
