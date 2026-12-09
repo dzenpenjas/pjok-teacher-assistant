@@ -206,7 +206,7 @@ export function createCloudSync({
     return cloud;
   }
 
-  async function uploadInitial(remoteWorkspaceId) {
+  async function uploadInitial(remoteWorkspaceId, { requireEmpty = false } = {}) {
     const sync = await getWorkspaceSyncMetadata(workspaceId);
     if (!sync?.initialUpload?.operationId) {
       const cloud = await getWorkspaceStatus(remoteWorkspaceId);
@@ -223,9 +223,23 @@ export function createCloudSync({
         return false;
       }
     }
-    const prepared = await prepareInitialSync(
-      workspaceId, createId("initial-upload"), remoteWorkspaceId, storageLease(leaseToken)
-    );
+    let prepared;
+    try {
+      prepared = await prepareInitialSync(
+        workspaceId,
+        createId("initial-upload"),
+        remoteWorkspaceId,
+        storageLease(leaseToken),
+        { requireEmpty }
+      );
+    } catch (error) {
+      if (error?.code !== "INITIAL_UPLOAD_CONSENT_REQUIRED") throw error;
+      const saved = await recordSyncStatus(
+        workspaceId, "initial-consent-required", null, storageLease(leaseToken), false
+      );
+      publish("initial-consent-required", saved);
+      return false;
+    }
     assertActive();
     const snapshot = projectV8Snapshot(prepared.snapshot.state);
     const response = await rpc("pjok_upload_initial", {
@@ -653,15 +667,15 @@ export function createCloudSync({
         }
         if (localHasData && cloud.recordCount === 0) {
           if (allowInitialUpload) {
-            const uploaded = await uploadInitial(initialized.workspaceId);
+            const uploaded = await uploadInitial(initialized.workspaceId, { requireEmpty: true });
             if (!uploaded) return lastStatus;
             metadata = await getWorkspaceSyncMetadata(workspaceId);
           } else {
-          const saved = await recordSyncStatus(
-            workspaceId, "initial-consent-required", null, storageLease(leaseToken), false
-          );
-          publish("initial-consent-required", saved);
-          return lastStatus;
+            const saved = await recordSyncStatus(
+              workspaceId, "initial-consent-required", null, storageLease(leaseToken), false
+            );
+            publish("initial-consent-required", saved);
+            return lastStatus;
           }
         }
         if (!localHasData && cloud.recordCount > 0) {
@@ -680,7 +694,7 @@ export function createCloudSync({
           await prepareInitialSyncDownload(workspaceId, initialized.workspaceId, storageLease(leaseToken));
           metadata = await getWorkspaceSyncMetadata(workspaceId);
         } else if (!localHasData && cloud.recordCount === 0) {
-          const uploaded = await uploadInitial(initialized.workspaceId);
+          const uploaded = await uploadInitial(initialized.workspaceId, { requireEmpty: true });
           if (!uploaded) return lastStatus;
           metadata = await getWorkspaceSyncMetadata(workspaceId);
         }

@@ -1,0 +1,81 @@
+name: S05 Disposable Supabase Integration
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/services/cloud-sync.js'
+      - 'src/storage/indexed-db-storage.js'
+      - 'test/cloud-sync-s05.test.js'
+      - 'test/cloud-sync-s05.integration.js'
+      - 'supabase/**'
+      - 'vendor/supabase-2.120.0.js'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/supabase-sync-integration.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/services/cloud-sync.js'
+      - 'src/storage/indexed-db-storage.js'
+      - 'test/cloud-sync-s05.test.js'
+      - 'test/cloud-sync-s05.integration.js'
+      - 'supabase/**'
+      - 'vendor/supabase-2.120.0.js'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/supabase-sync-integration.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  supabase-sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install test dependencies
+        run: npm ci
+
+      - uses: supabase/setup-cli@1dedf2c611547ede7232d26866dd3c56ab903bbb
+        with:
+          version: 3.5.0
+
+      - name: Start disposable Supabase
+        run: |
+          if ! supabase start --exclude studio,storage-api,postgres-meta,edge-runtime,logflare,vector,inbucket > /dev/null 2>&1; then
+            echo "Disposable Supabase failed to start; CLI output is suppressed to protect ephemeral credentials."
+            exit 1
+          fi
+
+      - name: Apply S04 migration and export local test credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          eval "$(supabase status -o env)"
+          case "$API_URL" in
+            http://127.0.0.1:*|http://localhost:*) ;;
+            *) echo "Refusing non-local Supabase URL"; exit 1 ;;
+          esac
+          supabase db reset --no-seed
+          echo "::add-mask::$ANON_KEY"
+          echo "::add-mask::$SERVICE_ROLE_KEY"
+          {
+            printf 'PJOK_SUPABASE_URL=%s\n' "$API_URL"
+            printf 'PJOK_SUPABASE_ANON_KEY=%s\n' "$ANON_KEY"
+            printf 'PJOK_SUPABASE_SERVICE_ROLE_KEY=%s\n' "$SERVICE_ROLE_KEY"
+          } >> "$GITHUB_ENV"
+
+      - name: Run real-SDK cloud sync integration
+        run: node --test test/cloud-sync-s05.integration.js
+
+      - name: Stop disposable Supabase
+        if: always()
+        run: supabase stop --no-backup

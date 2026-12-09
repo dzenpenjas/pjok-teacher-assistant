@@ -4,6 +4,7 @@ import { IDBFactory } from "fake-indexeddb";
 import { COLLECTIONS, createInitialState } from "../src/data/schema.js";
 import { createCloudSync, projectV8Snapshot } from "../src/services/cloud-sync.js";
 import {
+  acknowledgeSyncMutationGroup,
   acquireWorkspaceSyncLease,
   applyRemoteMutationGroup,
   completeInitialSyncUpload,
@@ -16,6 +17,7 @@ import {
   initializeWorkspace,
   migrateLocalStorageToIndexedDB,
   mutateWorkspace,
+  persistSyncMutationRequest,
   prepareInitialSync,
   recordSyncConflict,
   recordSyncStatus,
@@ -56,6 +58,7 @@ function fakeCloud({
   loseNextPushResponse = false,
   loseNextUploadResponse = false,
   beforeUploadResponse,
+  beforeStatusResponse,
   pushError = null
 } = {}) {
   const records = new Map();
@@ -64,6 +67,7 @@ function fakeCloud({
   const initialOperations = new Map();
   const calls = [];
   let uploaded = false;
+  let statusCallCount = 0;
   let losePush = loseNextPushResponse;
   let loseUpload = loseNextUploadResponse;
   const keyOf = (collection, id) => `${collection}\u0000${id}`;
@@ -90,6 +94,8 @@ function fakeCloud({
         return { data: { workspaceId: remoteWorkspaceId, schemaVersion: 8, serverCursor: feed.length, initialUploadRequired: !uploaded }, error: null };
       }
       if (name === "pjok_workspace_status") {
+        statusCallCount++;
+        if (beforeStatusResponse) await beforeStatusResponse(statusCallCount);
         return {
           data: {
             exists: true,
@@ -286,6 +292,95 @@ test("cloud group application is atomic, creates no outbox, and preserves local 
   assert.deepEqual(await getOutboxEntries(workspaceId), []);
   assert.equal((await getWorkspaceSyncMetadata(workspaceId)).serverCursor, 4);
   assert.equal(prepared.snapshot.state.students[0].photo, "data:image/png;base64,LOCAL");
+});
+
+test("recreating a locally deleted cloud record emits an explicit restore operation", async () => {
+  await prepareWorkspace();
+  const student = { id: "restore-student", name: "Synthetic record" };
+  await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [student] }
+  }), { workspaceId });
+  await withSyncLease((token) => prepareInitialSync(workspaceId, "initial-restore", remoteWorkspaceId, token));
+  await withSyncLease((token) => completeInitialSyncUpload(workspaceId, "initial-restore", {
+    status: "applied", workspaceId: remoteWorkspaceId, serverCursor: 3, recordCount: 3
+  }, token));
+  await withSyncLease((token) => applyRemoteMutationGroup(workspaceId, [{
+    serverCursor: 4,
+    mutationGroupId: "remote-delete",
+    mutationIndex: 1,
+    mutationSize: 1,
+    collectionName: "students",
+    recordId: student.id,
+    payload: { id: student.id, _tombstone: true },
+    serverRevision: 2,
+    deletedAt: "2026-01-01T00:00:00.000Z"
+  }], 3, token));
+  await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [student] }
+  }), { workspaceId });
+
+  const [restore] = await getOutboxEntries(workspaceId);
+  assert.equal(restore.operation, "restore");
+  assert.equal(restore.payload.id, student.id);
+  assert.equal(restore.payload._tombstone, undefined);
+});
+
+test("older pull echoes do not roll back an already acknowledged server revision", async () => {
+  await prepareWorkspace();
+  await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [{ id: "revision-student", name: "Baseline" }] }
+  }), { workspaceId });
+  await withSyncLease((token) => prepareInitialSync(workspaceId, "initial-revision-echo", remoteWorkspaceId, token));
+  await withSyncLease((token) => completeInitialSyncUpload(workspaceId, "initial-revision-echo", {
+    status: "applied", workspaceId: remoteWorkspaceId, serverCursor: 3, recordCount: 3
+  }, token));
+  await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [{ ...state.students[0], name: "Newest server value" }] }
+  }), { workspaceId });
+  const [entry] = await getOutboxEntries(workspaceId);
+  const request = {
+    p_mutation_group_id: entry.mutationGroupId,
+    p_mutations: [{
+      operationId: entry.operationId,
+      collectionName: entry.collectionName,
+      recordId: entry.recordId,
+      operation: entry.operation,
+      expectedServerRevision: 1,
+      payload: entry.payload
+    }]
+  };
+  await withSyncLease((token) =>
+    persistSyncMutationRequest(workspaceId, entry.mutationGroupId, request, token)
+  );
+  await withSyncLease((token) => acknowledgeSyncMutationGroup(workspaceId, entry.mutationGroupId, {
+    status: "applied",
+    mutationGroupId: entry.mutationGroupId,
+    results: [{
+      mutationGroupId: entry.mutationGroupId,
+      collectionName: entry.collectionName,
+      recordId: entry.recordId,
+      serverRevision: 3,
+      serverCursor: 5,
+      mutationIndex: 1,
+      mutationSize: 1,
+      deleted: false
+    }]
+  }, token));
+
+  const result = await withSyncLease((token) => applyRemoteMutationGroup(workspaceId, [{
+    serverCursor: 4,
+    mutationGroupId: "older-remote-echo",
+    mutationIndex: 1,
+    mutationSize: 1,
+    collectionName: "students",
+    recordId: entry.recordId,
+    payload: { id: entry.recordId, name: "Stale server value" },
+    serverRevision: 2,
+    deletedAt: null
+  }], 3, token));
+  assert.equal(result.state.students[0].name, "Newest server value");
+  assert.equal(result.sync.serverRevisions["students\u0000revision-student"].revision, 3);
+  assert.equal(result.sync.serverCursor, 4);
 });
 
 test("push conflict choices preserve a recovery copy and rekey local resolutions", async () => {
@@ -516,6 +611,36 @@ test("initial consent is cancelled when cloud data appears before upload", async
     assert.equal(server.calls.some((call) => call.name === "pjok_upload_initial"), false);
     assert.equal((await getWorkspaceState(workspaceId)).students[0].id, "local-student");
     assert.equal((await getWorkspaceSyncMetadata(workspaceId)).conflicts[0].kind, "initial");
+  } finally {
+    sync.dispose();
+  }
+});
+
+test("empty-workspace auto-upload requires consent when local data appears before snapshot preparation", async () => {
+  await prepareWorkspace();
+  let inserted = false;
+  const server = fakeCloud({
+    beforeStatusResponse: async (count) => {
+      if (count !== 2 || inserted) return;
+      inserted = true;
+      await mutateWorkspace((state) => ({
+        nextState: { ...state, students: [{ id: "late-local-student", name: "Synthetic" }] }
+      }), { workspaceId });
+    }
+  });
+  const sync = createCloudSync({
+    client: server.client,
+    workspaceId,
+    isActive: () => true,
+    online: () => true
+  });
+  try {
+    assert.equal((await sync.sync()).status, "initial-consent-required");
+    assert.equal(inserted, true);
+    assert.equal(server.calls.some((call) => call.name === "pjok_upload_initial"), false);
+    assert.equal((await getWorkspaceState(workspaceId)).students[0].id, "late-local-student");
+    assert.equal((await getOutboxEntries(workspaceId)).length, 1);
+    assert.equal((await getWorkspaceSyncMetadata(workspaceId)).initialUpload, undefined);
   } finally {
     sync.dispose();
   }

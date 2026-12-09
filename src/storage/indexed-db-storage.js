@@ -378,7 +378,7 @@ export function decideLegacyClaim(workspaceId, { claim, expectedRevision, assert
   }, signal);
 }
 
-function buildOutbox(previous, state, workspaceId, recordedAt) {
+function buildOutbox(previous, state, workspaceId, recordedAt, serverRevisions = {}) {
   const diff = detectSubstantialChanges(previous, state);
   const mutationGroupId = diff.hasChanges ? createId("mutation") : null;
   const entries = [];
@@ -397,7 +397,10 @@ function buildOutbox(previous, state, workspaceId, recordedAt) {
   });
   for (const collection of diff.changedCollections) {
     const { created, updated, deleted } = diff.collections[collection];
-    for (const { id, record } of created) add(collection, id, "create", record);
+    for (const { id, record } of created) {
+      const deletedOnServer = serverRevisions[`${collection}\u0000${id}`]?.deleted === true;
+      add(collection, id, deletedOnServer ? "restore" : "create", record);
+    }
     for (const { id, after } of updated) add(collection, id, "update", after);
     for (const { id } of deleted) add(collection, id, "delete", { id, _tombstone: true, deletedAt: recordedAt });
   }
@@ -436,17 +439,20 @@ export function mutateWorkspace(mutator, { workspaceId = LOCAL_WORKSPACE_ID, rec
           const updatedAt = new Date().toISOString();
           const state = { ...extractWorkspaceState(nextState), _storageRevision: revision, updatedAt };
           validateState(state);
-          const entries = buildOutbox(current, state, workspaceId, updatedAt);
-          const save = () => verifyWorkspace(tx, read, { id: workspaceId, state, updatedAt }, () => {
-            for (const entry of entries) outbox.add(entry);
-            metadata.put({ ...marker, revision });
-            resolveWithCount(state, entries.length, true);
-          });
-          if (recovery) {
-            putSnapshot(tx, read, { key: `${key}:before-restore`, state: current, recordedAt: updatedAt }, save);
-          } else {
-            save();
-          }
+          const applyWithServerRevisions = (serverRevisions) => {
+            const entries = buildOutbox(current, state, workspaceId, updatedAt, serverRevisions);
+            const save = () => verifyWorkspace(tx, read, { id: workspaceId, state, updatedAt }, () => {
+              for (const entry of entries) outbox.add(entry);
+              metadata.put({ ...marker, revision });
+              resolveWithCount(state, entries.length, true);
+            });
+            if (recovery) {
+              putSnapshot(tx, read, { key: `${key}:before-restore`, state: current, recordedAt: updatedAt }, save);
+            } else {
+              save();
+            }
+          };
+          read(metadata.get(syncKey(workspaceId)), (sync) => applyWithServerRevisions(sync?.serverRevisions));
         };
         if (workspaceId === LOCAL_WORKSPACE_ID) {
           read(metadata.get(LEGACY_CLAIM_KEY), (owner) => {
@@ -522,8 +528,14 @@ export function recordSyncWorkspaceId(workspaceId, remoteWorkspaceId, leaseToken
   });
 }
 
-export function prepareInitialSync(workspaceId, operationId, remoteWorkspaceId, leaseToken) {
-  return syncTransaction(["workspaces", "metadata", "recovery"], workspaceId, leaseToken, (tx, read, finish) => {
+export function prepareInitialSync(
+  workspaceId,
+  operationId,
+  remoteWorkspaceId,
+  leaseToken,
+  { requireEmpty = false } = {}
+) {
+  return syncTransaction(["workspaces", "metadata", "recovery", "outbox"], workspaceId, leaseToken, (tx, read, finish) => {
     const metadata = tx.objectStore("metadata");
     const key = syncKey(workspaceId);
     read(metadata.get(key), (sync) => {
@@ -538,30 +550,44 @@ export function prepareInitialSync(workspaceId, operationId, remoteWorkspaceId, 
           });
           return;
         }
-        const snapshotKey = `${workspaceKey(workspaceId)}:before-cloud-upload`;
-        const snapshot = {
-          key: snapshotKey,
-          state,
-          recordedAt: new Date().toISOString(),
-          purpose: "before-cloud-upload"
-        };
-        putSnapshot(tx, read, snapshot, () => {
-          const next = {
-            ...(sync ?? { key, workspaceId, serverCursor: null, serverRevisions: {} }),
-            remoteWorkspaceId,
-            initialUpload: {
-              operationId,
-              localRevision: state._storageRevision,
-              snapshotKey,
-              startedAt: snapshot.recordedAt
-            }
+        const prepare = () => {
+          const snapshotKey = `${workspaceKey(workspaceId)}:before-cloud-upload`;
+          const snapshot = {
+            key: snapshotKey,
+            state,
+            recordedAt: new Date().toISOString(),
+            purpose: "before-cloud-upload"
           };
-          metadata.put(next);
-          read(metadata.get(key), (saved) => {
-            verify(saved, next, "metadata unggah awal");
-            finish({ sync: saved, snapshot });
+          putSnapshot(tx, read, snapshot, () => {
+            const next = {
+              ...(sync ?? { key, workspaceId, serverCursor: null, serverRevisions: {} }),
+              remoteWorkspaceId,
+              initialUpload: {
+                operationId,
+                localRevision: state._storageRevision,
+                snapshotKey,
+                startedAt: snapshot.recordedAt
+              }
+            };
+            metadata.put(next);
+            read(metadata.get(key), (saved) => {
+              verify(saved, next, "metadata unggah awal");
+              finish({ sync: saved, snapshot });
+            });
           });
-        });
+        };
+        if (requireEmpty) {
+          read(tx.objectStore("outbox").index("workspaceStatus").count([workspaceId, "pending"]), (pendingCount) => {
+            if (hasBusinessData(state) || pendingCount > 0) {
+              const error = new Error("Data lokal muncul setelah pemeriksaan kosong; persetujuan unggah diperlukan.");
+              error.code = "INITIAL_UPLOAD_CONSENT_REQUIRED";
+              throw error;
+            }
+            prepare();
+          });
+        } else {
+          prepare();
+        }
       });
     });
   });
@@ -1392,7 +1418,7 @@ export function applyRemoteMutationGroup(workspaceId, changes, expectedCursor, l
           const knownRevisions = sync.serverRevisions ?? {};
           const alreadyAppliedEchoes = new Set(changes
             .filter((change) => touched.has(revisionKey(change.collectionName, change.recordId)) &&
-              knownRevisions[revisionKey(change.collectionName, change.recordId)]?.revision === change.serverRevision)
+              knownRevisions[revisionKey(change.collectionName, change.recordId)]?.revision >= change.serverRevision)
             .map((change) => revisionKey(change.collectionName, change.recordId)));
           const localConflicts = pending.filter((entry) => {
             const key = revisionKey(entry.collectionName, entry.recordId);
@@ -1439,10 +1465,10 @@ export function applyRemoteMutationGroup(workspaceId, changes, expectedCursor, l
             }
             const deleted = Boolean(change.deletedAt);
             const recordKey = revisionKey(change.collectionName, change.recordId);
-            serverRevisions[recordKey] = {
-              revision: change.serverRevision,
-              deleted
-            };
+            const knownRevision = serverRevisions[recordKey]?.revision;
+            if (!Number.isSafeInteger(knownRevision) || change.serverRevision > knownRevision) {
+              serverRevisions[recordKey] = { revision: change.serverRevision, deleted };
+            }
             if (alreadyAppliedEchoes.has(recordKey)) continue;
             if (change.collectionName === "academicContext") {
               if (!["activeAcademicYearId", "activeSemesterId"].includes(change.recordId) ||
