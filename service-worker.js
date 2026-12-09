@@ -1,4 +1,4 @@
-const CACHE_NAME = "pjok-teacher-assistant-v62";
+const CACHE_NAME = "pjok-teacher-assistant-v63";
 
 const APP_ASSETS = [
   "./",
@@ -14,6 +14,7 @@ const APP_ASSETS = [
   "./vendor/supabase-2.120.0.js",
   "./src/config/supabase.js",
   "./src/services/account-auth.js",
+  "./src/services/cloud-sync.js",
   "./src/ui/account-screen.js",
   "./src/app.js",
   "./src/styles.css",

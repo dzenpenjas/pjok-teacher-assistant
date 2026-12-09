@@ -35,7 +35,31 @@ test("browser account switching clears the screen, aborts stale AI actions, and 
     },
     async signOut() { signedIn = null; return {}; }
   };
-  globalThis.supabase = { createClient: () => ({ auth }) };
+  globalThis.supabase = {
+    createClient: () => ({
+      auth,
+      async rpc(name) {
+        return {
+          data: name === "pjok_initialize_workspace"
+            ? {
+                workspaceId: "00000000-0000-4000-8000-000000000001",
+                schemaVersion: 8,
+                serverCursor: 0,
+                initialUploadRequired: true
+              }
+            : {
+                exists: true,
+                workspaceId: "00000000-0000-4000-8000-000000000001",
+                schemaVersion: 8,
+                serverCursor: 0,
+                recordCount: 0,
+                initialUploadRequired: true
+              },
+          error: null
+        };
+      }
+    })
+  };
   const configUrl = new URL("../src/config/supabase.js", import.meta.url).href;
   const hooks = registerHooks({
     load(url, context, nextLoad) {

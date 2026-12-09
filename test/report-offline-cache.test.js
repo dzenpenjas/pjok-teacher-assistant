@@ -15,10 +15,11 @@ test('service worker precaches report detail controls and final report builder',
   handlers.install({ waitUntil(promise) { installation = promise; } });
   await installation;
   assert.notEqual(cacheName, 'pjok-teacher-assistant-v44');
-  assert.equal(cacheName, 'pjok-teacher-assistant-v62');
+  assert.equal(cacheName, 'pjok-teacher-assistant-v63');
   for (const asset of [
     './vendor/supabase-2.120.0.js',
     './src/services/account-auth.js',
+    './src/services/cloud-sync.js',
     './src/ui/account-screen.js',
     './src/storage/indexed-db-storage.js',
     './src/storage/storage.js',
@@ -38,7 +39,7 @@ test('service worker precaches report detail controls and final report builder',
   }
 });
 
-test("a failed v62 precache preserves v61 until a successful activation", async () => {
+test("a failed v63 precache preserves v61 until a successful activation", async () => {
   const handlers = {};
   const cacheNames = new Set(["pjok-teacher-assistant-v61"]);
   let shouldFail = true;
@@ -72,6 +73,6 @@ test("a failed v62 precache preserves v61 until a successful activation", async 
   assert.equal(skipped, true);
   assert.ok(cacheNames.has("pjok-teacher-assistant-v61"));
   await run("activate");
-  assert.deepEqual([...cacheNames], ["pjok-teacher-assistant-v62"]);
+  assert.deepEqual([...cacheNames], ["pjok-teacher-assistant-v63"]);
   assert.equal(claimed, true);
 });
