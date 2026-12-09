@@ -208,6 +208,17 @@ function getSessionContext() {
   };
 }
 
+function checkRecordEdit(record, expected) {
+  if (!expected) return;
+  if (Object.keys(expected).some((field) =>
+    JSON.stringify(record?.[field]) !== JSON.stringify(expected[field])
+  )) {
+    const error = new Error("Data sudah diubah sejak formulir dibuka. Muat ulang data sebelum menyimpan.");
+    error.code = "RECORD_EDIT_CONFLICT";
+    throw error;
+  }
+}
+
 function createCrudActions() {
   const commands = {
     // MODAL DIALOG
@@ -466,7 +477,10 @@ function createCrudActions() {
       refreshState();
       return { success: true, data: res?.data || res, error: null };
     },
-    saveSchoolProfile: (input) => {
+    saveSchoolProfile: (input, expected) => {
+      const existing = repositories.schools.get();
+      checkRecordEdit(existing, expected);
+      if (expected && Object.keys(input).length === 0) return { success: true, data: existing };
       const res = repositories.schools.save(input);
       if (res && res.success === false) {
         showToast("Gagal menyimpan profil sekolah. Periksa ruang penyimpanan.", 3500);
@@ -484,7 +498,10 @@ function createCrudActions() {
       refreshState();
       return { success: true, data: res?.data || res, error: null };
     },
-    saveTeacherProfile: (input) => {
+    saveTeacherProfile: (input, expected) => {
+      const existing = repositories.teachers.get();
+      checkRecordEdit(existing, expected);
+      if (expected && Object.keys(input).length === 0) return { success: true, data: existing };
       const res = repositories.teachers.save(input);
       if (res && res.success === false) {
         showToast("Gagal menyimpan profil guru. Periksa ruang penyimpanan.", 3500);
@@ -504,7 +521,8 @@ function createCrudActions() {
       refreshState();
       return { success: true, data: res?.data || res, error: null };
     },
-    updateSchool: (id, input) => {
+    updateSchool: (id, input, expected) => {
+      if (expected) checkRecordEdit(repositories.schools.get(), { ...expected, id });
       const res = repositories.schools.save(input);
       if (res && res.success === false) {
         showToast("Gagal memperbarui profil sekolah.", 3500);
@@ -526,7 +544,8 @@ function createCrudActions() {
       refreshState();
       return { success: true, data: res?.data || res, error: null };
     },
-    updateTeacher: (id, input) => {
+    updateTeacher: (id, input, expected) => {
+      if (expected) checkRecordEdit(repositories.teachers.get(), { ...expected, id });
       const res = repositories.teachers.save(input);
       if (res && res.success === false) {
         showToast("Gagal memperbarui profil guru.", 3500);
@@ -549,7 +568,8 @@ function createCrudActions() {
       refreshState();
       return { success: true, data: newYear, error: null };
     },
-    updateAcademicYear: (id, input) => {
+    updateAcademicYear: (id, input, expected) => {
+      if (expected) checkRecordEdit(repositories.academicYears.findById(id), { ...expected, id });
       const res = repositories.academicYears.update(id, input);
       if (res && res.success === false) {
         showToast("Gagal memperbarui tahun ajaran.", 3500);
@@ -599,7 +619,8 @@ function createCrudActions() {
       refreshState();
       return { success: true, data: newSemester, error: null };
     },
-    updateSemester: (id, input) => {
+    updateSemester: (id, input, expected) => {
+      if (expected) checkRecordEdit(repositories.semesters.findById(id), { ...expected, id });
       const res = repositories.semesters.update(id, input);
       if (res && res.success === false) {
         showToast("Gagal memperbarui semester.", 3500);
@@ -666,30 +687,31 @@ function createCrudActions() {
         error: null
       };
     },
-    updateClass: (id, input) => {
+    updateClass: (id, input, expected) => {
       const targetClass = repositories.classes.findById(id);
       if (!targetClass) {
         const error = new Error("Kelas tidak ditemukan.");
         return { success: false, data: null, error };
       }
+      checkRecordEdit(targetClass, expected);
+      if (expected && Object.keys(input).length === 0) return { success: true, data: targetClass };
       const name = String(input?.name || "").trim();
-      if (!name) {
+      if ((!expected || input.name !== undefined) && !name) {
         const error = new Error("Nama kelas tidak boleh kosong.");
         return { success: false, data: null, error };
       }
-      const rawGrade = String(input.grade ?? input.gradeLevel ?? "").trim();
-      const gradeNum = parseInt(rawGrade, 10);
-      if (isNaN(gradeNum) || gradeNum < 1 || gradeNum > 6) {
+      const gradeChanged = input.grade !== undefined || input.gradeLevel !== undefined;
+      const gradeNum = parseInt(String(input.grade ?? input.gradeLevel ?? "").trim(), 10);
+      if ((!expected || gradeChanged) && (isNaN(gradeNum) || gradeNum < 1 || gradeNum > 6)) {
         const error = new Error("Tingkat kelas harus berada pada rentang 1–6.");
         return { success: false, data: null, error };
       }
       const payload = {
         ...input,
-        name,
-        grade: String(gradeNum),
-        gradeLevel: String(gradeNum),
-        homeroomTeacher: input.homeroomTeacher !== undefined ? String(input.homeroomTeacher).trim() : (targetClass.homeroomTeacher || ""),
-        academicYear: input.academicYear !== undefined ? String(input.academicYear).trim() : (targetClass.academicYear || "")
+        ...(input.name !== undefined && { name }),
+        ...(gradeChanged && { grade: String(gradeNum), gradeLevel: String(gradeNum) }),
+        ...(input.homeroomTeacher !== undefined && { homeroomTeacher: String(input.homeroomTeacher).trim() }),
+        ...(input.academicYear !== undefined && { academicYear: String(input.academicYear).trim() })
       };
       const result = repositories.classes.update(id, payload);
       const isSuccess = Boolean(result && (result.success !== false));
@@ -790,7 +812,8 @@ function createCrudActions() {
       refreshState();
       return { success: true, data: res.at(-1), error: null };
     },
-    updateTag: (id, input) => {
+    updateTag: (id, input, expected) => {
+      if (expected) checkRecordEdit(repositories.tags.findById(id), { ...expected, id });
       const res = repositories.tags.update(id, input);
       if (res && res.success === false) {
         showToast("Gagal memperbarui tag siswa.", 3500);
@@ -910,7 +933,7 @@ function createCrudActions() {
         error: null
       };
     },
-    updateStudent: (id, input) => {
+    updateStudent: (id, input, expected) => {
       const state = repositories.students.loadState();
       const studentIndex = (state.students || []).findIndex((s) => s.id === id);
       if (studentIndex === -1) {
@@ -922,12 +945,17 @@ function createCrudActions() {
       }
 
       const existing = state.students[studentIndex];
-      const updatedStudent = createStudent({
+      checkRecordEdit(existing, expected);
+      if (expected && Object.keys(input).length === 0) return { success: true, data: existing };
+      const normalized = createStudent({ ...existing, ...input, id, createdAt: existing.createdAt });
+      const changedFields = Object.keys(input).filter((key) =>
+        Object.hasOwn(normalized, key) && !["id", "createdAt", "updatedAt"].includes(key)
+      );
+      const updatedStudent = {
         ...existing,
-        ...input,
-        id,
-        createdAt: existing.createdAt
-      });
+        ...Object.fromEntries(changedFields.map((key) => [key, normalized[key]])),
+        updatedAt: normalized.updatedAt
+      };
 
       const nextStudents = [...state.students];
       nextStudents[studentIndex] = updatedStudent;
@@ -1104,8 +1132,9 @@ function createCrudActions() {
       refreshState();
       return { success: true, data: res.at(-1), error: null };
     },
-    updateSessionActivity: (id, input) => {
+    updateSessionActivity: (id, input, expected) => {
       const activity = repositories.sessionActivities.findById(id);
+      checkRecordEdit(activity, expected);
       if (activity && activity.sessionId) {
         const session = repositories.sessions.findById(activity.sessionId);
         if (session && sessionManager.isReadOnly(session)) {
@@ -1149,7 +1178,8 @@ function createCrudActions() {
       refreshState();
       return Array.isArray(res) ? res.at(-1) : res;
     },
-    updateAssessmentDefinition: (id, input) => {
+    updateAssessmentDefinition: (id, input, expected) => {
+      if (expected) checkRecordEdit(repositories.assessmentDefinitions.findById(id), { ...expected, id });
       const res = repositories.assessmentDefinitions.update(id, input);
       if (res && res.success === false) {
         showToast("Gagal memperbarui instrumen asesmen.", 3500);
@@ -1244,7 +1274,7 @@ function createCrudActions() {
       });
       return scheduled ? { success: true, data: scheduled } : { success: false };
     },
-    saveAssessmentResult: (input, assessmentSetup) => {
+    saveAssessmentResult: (input, assessmentSetup, expected) => {
       if (assessmentSetup) {
         const existing = repositories.assessmentSessions.findBySession(assessmentSetup.sessionId)
           .find((session) => session.definitionId === assessmentSetup.definitionId);
@@ -1334,6 +1364,8 @@ function createCrudActions() {
           return { success: false, error: new Error("Assessment session tidak ditemukan.") };
         }
       }
+
+      checkRecordEdit(existing, expected);
 
       // A rubric button computes a replacement array from the score shown on screen.
       // Compare its base after reading the current record inside the transaction.
@@ -1501,8 +1533,9 @@ function createCrudActions() {
         return { success: false, error: err };
       }
     },
-    updateSessionNotes: (id, notes) => {
+    updateSessionNotes: (id, notes, expected) => {
       const session = repositories.sessions.findById(id);
+      checkRecordEdit(session, expected);
       if (session && sessionManager.isReadOnly(session)) {
         return { success: false, error: new Error("Sesi hanya baca.") };
       }

@@ -1,6 +1,6 @@
 # S02 IndexedDB dan persistent outbox
 
-Aplikasi web, PWA, dan Capacitor menunggu IndexedDB sebelum merender data bisnis V8. Database `pjok_teacher_assistant_db` versi 1 menyimpan empat object store.
+Aplikasi web, PWA, dan Capacitor menunggu IndexedDB sebelum merender data bisnis V8. Database `pjok_teacher_assistant_db` versi 2 menyimpan empat object store.
 
 | Store | Isi |
 | --- | --- |
@@ -21,8 +21,8 @@ Transaksi menulis dan membaca ulang snapshot baseline, lalu menulis dan membaca 
 
 Repository dan pengelola sesi menjalankan perintah sinkron terhadap draf yang berasal dari pembacaan terbaru di dalam transaksi IndexedDB. Pembacaan untuk tampilan memakai state dalam memori yang diperbarui setelah transaksi selesai. Transaksi baca-tulis IndexedDB menyerialkan penulisan lintas tab, termasuk perubahan majemuk seperti penghapusan berantai dan pembuatan sesi asesmen bersama penyimpanan nilai pertama. Gateway menyimpan state yang sudah diverifikasi, revisi, dan perubahan substantif dari `change-detection.js` dalam transaksi yang sama. Navigasi dan pointer UI tidak menambah antrean. Form dan auto-next asesmen menunggu konfirmasi penyimpanan.
 
-Ekspor JSON membaca state terkomit dari IndexedDB. Restore memvalidasi backup V8 dan versi lama, memeriksa revisi ketika konfirmasi terbuka, lalu menyimpan snapshot sebelum restore, state pengganti, dan operasi outbox dalam satu transaksi. Panel Cadangan Data menampilkan jumlah perubahan pending.
+Ekspor JSON membaca state terkomit dari IndexedDB. Restore memvalidasi backup V8 dan versi lama, memeriksa revisi ketika konfirmasi terbuka, lalu menyimpan snapshot sebelum restore, state pengganti, dan operasi outbox dalam satu transaksi. Panel Cadangan Data membaca jumlah entri pending workspace dari indeks gabungan workspace dan status. Form edit mengirim field yang berubah beserta nilai awalnya, sehingga konflik pada field yang sama dibatalkan tanpa menimpa data terbaru.
 
 ## Verifikasi
 
-Service worker v59 mencakup seluruh modul storage dan backup yang dipakai untuk startup offline. Pengujian regresi menargetkan transaksi IndexedDB melalui `fake-indexeddb`, termasuk injeksi pembatalan transaksi dan jalur penyimpanan aplikasi dengan DOM tiruan. GitHub Actions menjalankan pengujian resmi. Verifikasi perangkat fisik tetap diperlukan untuk iPhone, Capacitor Android, dan penggunaan Electron. Kapasitas dan retensi IndexedDB ditentukan oleh browser dan sistem operasi.
+Service worker v60 mencakup seluruh modul storage dan backup yang dipakai untuk startup offline. Pengujian regresi menargetkan transaksi IndexedDB melalui `fake-indexeddb`, termasuk injeksi pembatalan transaksi dan jalur penyimpanan aplikasi dengan DOM tiruan. GitHub Actions menjalankan pengujian resmi. Verifikasi perangkat fisik tetap diperlukan untuk iPhone, Capacitor Android, dan penggunaan Electron. Kapasitas dan retensi IndexedDB ditentukan oleh browser dan sistem operasi.

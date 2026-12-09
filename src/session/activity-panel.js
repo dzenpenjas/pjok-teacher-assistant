@@ -271,7 +271,7 @@ export function renderActivityPanel(context) {
         if (act.status === "active") nextStatus = "completed";
         else if (act.status === "completed") nextStatus = "pending";
         if (context.onUpdateActivity) {
-          context.onUpdateActivity(act.id, { status: nextStatus });
+          context.onUpdateActivity(act.id, { status: nextStatus }, { id: act.id, status: act.status });
         }
       });
 

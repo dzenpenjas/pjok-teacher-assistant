@@ -15,6 +15,7 @@ import {
   getOutboxEntries
 } from "../src/storage/indexed-db-storage.js";
 import { exportWorkspaceBackup, restoreWorkspaceBackup } from "../src/storage/workspace-backup.js";
+import { recordEdit } from "../src/ui/form-controls.js";
 import { renderClassesScreen } from "../src/ui/classes-screen.js";
 import { installReportTestEnvironment, findReportButton } from "./helpers/report-test-environment.js";
 
@@ -70,7 +71,7 @@ test("unavailable IndexedDB and a blocked upgrade report errors", async () => {
   globalThis.indexedDB = factory;
   const first = await openPjokDatabase();
   first.onversionchange = null;
-  globalThis.indexedDB = { open: (name) => factory.open(name, 2) };
+  globalThis.indexedDB = { open: (name) => factory.open(name, 3) };
   try {
     await assert.rejects(openPjokDatabase(), /diblokir/i);
   } finally {
@@ -231,6 +232,57 @@ test("workspaces with matching business IDs have independent records, outbox, an
   assert.equal((await getWorkspaceState("teacher-b")).students[0].name, "teacher-b");
 });
 
+test("v1 outbox upgrades without rewriting entries and counts only pending in the requested workspace", async () => {
+  const rows = [
+    { operationId: "a-pending", workspaceId: "teacher-a", status: "pending" },
+    { operationId: "a-sent", workspaceId: "teacher-a", status: "sent" },
+    { operationId: "b-pending", workspaceId: "teacher-b", status: "pending" }
+  ];
+  await new Promise((resolve, reject) => {
+    const request = indexedDB.open("pjok_teacher_assistant_db", 1);
+    request.onerror = () => reject(request.error);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      db.createObjectStore("workspaces", { keyPath: "id" });
+      db.createObjectStore("metadata", { keyPath: "key" });
+      db.createObjectStore("recovery", { keyPath: "key" });
+      const outbox = db.createObjectStore("outbox", { keyPath: "operationId" });
+      outbox.createIndex("status", "status");
+      outbox.createIndex("workspaceId", "workspaceId");
+      rows.forEach((row) => outbox.add(row));
+    };
+    request.onsuccess = () => {
+      request.result.close();
+      resolve();
+    };
+  });
+
+  await initializeWorkspace("teacher-a");
+  await initializeWorkspace("teacher-b");
+  for (const workspaceId of ["teacher-a", "teacher-b"]) {
+    assert.equal((await getWorkspaceView(workspaceId)).pendingCount, 1);
+    assert.deepEqual(await getOutboxEntries(workspaceId), rows.filter((row) =>
+      row.workspaceId === workspaceId && row.status === "pending"
+    ));
+  }
+  const result = await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [{ id: "new" }] }
+  }), { workspaceId: "teacher-a" });
+  assert.equal(result.pendingCount, 2);
+  assert.equal((await getWorkspaceView("teacher-b")).pendingCount, 1);
+  const db = await openPjokDatabase();
+  try {
+    const persisted = await new Promise((resolve, reject) => {
+      const request = db.transaction("outbox").objectStore("outbox").get("a-sent");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    assert.deepEqual(persisted, rows[1]);
+  } finally {
+    db.close();
+  }
+});
+
 test("backup exports committed V8 business data and restore atomically replaces it with older data", async (t) => {
   const migrated = {
     ...createInitialState(),
@@ -274,6 +326,23 @@ test("browser app starts offline using IndexedDB, persists report drafts, and ad
   t.mock.method(globalThis, "fetch", () => { throw new Error("offline"); });
   const { actions, storageInitialization } = await import("../src/app.js");
   await storageInitialization;
+
+  const openedStudent = (await getWorkspaceState()).students[0];
+  const firstEdits = await Promise.all([
+    actions.updateStudent("s1", ...recordEdit(openedStudent, { name: "Nama baru" })),
+    actions.updateStudent("s1", ...recordEdit(openedStudent, { photo: "data:image/png;base64,AAAA" }))
+  ]);
+  assert.ok(firstEdits.every((edit) => edit.success));
+  const updated = (await getWorkspaceState()).students[0];
+  assert.equal(updated.name, "Nama baru");
+  assert.equal(updated.photo, "data:image/png;base64,AAAA");
+  assert.equal(updated.classId, openedStudent.classId);
+  assert.equal(updated.id, openedStudent.id);
+  const beforeConflict = await getWorkspaceView();
+  const conflict = await actions.updateStudent("s1", ...recordEdit(openedStudent, { name: "Nama dari tab lama" }));
+  assert.equal(conflict.success, false);
+  assert.equal(conflict.error.code, "RECORD_EDIT_CONFLICT");
+  assert.deepEqual(await getWorkspaceView(), beforeConflict);
 
   const report = await actions.saveStudentReport({
     studentId: "s1", classId: "c", narrative: { summary: "Draf lokal" }, status: "draft"

@@ -1,4 +1,4 @@
-import { createField, createSelectField, formToObject } from "./form-controls.js";
+import { createField, createSelectField, formToObject, recordEdit } from "./form-controls.js";
 import { ICONS } from "./icons.js";
 import { showToast } from "./feedback.js";
 import {
@@ -478,7 +478,8 @@ export function renderSettingsScreen(state, actions, options = {}) {
       e.preventDefault();
       const payload = formToObject(schoolForm);
       if (actions?.saveSchoolProfile) {
-        let res = actions.saveSchoolProfile(payload);
+        const [patch, expected] = recordEdit(school, payload, { name: school.name || "", address: school.address || "", phone: school.phone || "" });
+        let res = actions.saveSchoolProfile(patch, { ...expected, id: school.id });
         if (res?.then) res = await res;
         if (!res || res.success !== false) {
           showToast("Profil tersimpan");
@@ -511,7 +512,8 @@ export function renderSettingsScreen(state, actions, options = {}) {
       e.preventDefault();
       const payload = formToObject(teacherForm);
       if (actions?.saveTeacherProfile) {
-        let res = actions.saveTeacherProfile(payload);
+        const [patch, expected] = recordEdit(teacher, payload, { name: teacher.name || "", employeeNumber: teacher.employeeNumber || "", phone: teacher.phone || "" });
+        let res = actions.saveTeacherProfile(patch, { ...expected, id: teacher.id });
         if (res?.then) res = await res;
         if (!res || res.success !== false) {
           showToast("Profil tersimpan");

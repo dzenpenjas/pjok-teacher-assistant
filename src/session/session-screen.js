@@ -361,8 +361,8 @@ export function renderSessionScreen(session, context) {
           onCreateActivity: (input) => {
             return context.actions.createSessionActivity(input);
           },
-          onUpdateActivity: (id, input) => {
-            return context.actions.updateSessionActivity(id, input);
+          onUpdateActivity: (id, input, expected) => {
+            return context.actions.updateSessionActivity(id, input, expected);
           },
           onDeleteActivity: (id) => {
             return context.actions.deleteSessionActivity(id);
@@ -388,8 +388,8 @@ export function renderSessionScreen(session, context) {
             return context.actions.createAssessmentSession(input);
           },
           atomicAssessmentSetup: context.actions.atomicAssessmentSetup,
-          onSaveAssessmentResult: (input, assessmentSetup) => {
-            return context.actions.saveAssessmentResult(input, assessmentSetup);
+          onSaveAssessmentResult: (input, assessmentSetup, expected) => {
+            return context.actions.saveAssessmentResult(input, assessmentSetup, expected);
           }
         })
       );
@@ -404,8 +404,8 @@ export function renderSessionScreen(session, context) {
           assessmentResults: context.assessmentResults || [],
           assessmentSessions: context.assessmentSessions || [],
           assessmentDefinitions: context.assessmentDefinitions || [],
-          onUpdateSessionNotes: (sessionId, notes) => {
-            return context.actions.updateSessionNotes(sessionId, notes);
+          onUpdateSessionNotes: (sessionId, notes, expected) => {
+            return context.actions.updateSessionNotes(sessionId, notes, expected);
           },
           onFinishSession: (sessionId) => {
             return context.actions.finishSession(sessionId);

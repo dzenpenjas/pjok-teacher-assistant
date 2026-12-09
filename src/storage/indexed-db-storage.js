@@ -5,7 +5,7 @@ import { detectSubstantialChanges, validateStateRecordIdentities } from "./chang
 import { inspectStateIntegrity, normalizeState } from "./storage.js";
 
 const DB_NAME = "pjok_teacher_assistant_db";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 export const LOCAL_WORKSPACE_ID = "default-workspace";
 const STORAGE_KEY_LOCAL = "pjokTeacherAssistant.state";
 const LEGACY_MIGRATION_KEY = "migratedToIndexedDB";
@@ -23,14 +23,17 @@ export function openPjokDatabase() {
       blocked = true;
       reject(new Error("IndexedDB diblokir oleh tab lain. Tutup tab aplikasi lain dan muat ulang."));
     };
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = ({ oldVersion }) => {
       const db = request.result;
-      db.createObjectStore("workspaces", { keyPath: "id" });
-      const outbox = db.createObjectStore("outbox", { keyPath: "operationId" });
-      outbox.createIndex("status", "status");
-      outbox.createIndex("workspaceId", "workspaceId");
-      db.createObjectStore("metadata", { keyPath: "key" });
-      db.createObjectStore("recovery", { keyPath: "key" });
+      if (oldVersion === 0) {
+        db.createObjectStore("workspaces", { keyPath: "id" });
+        const outbox = db.createObjectStore("outbox", { keyPath: "operationId" });
+        outbox.createIndex("status", "status");
+        outbox.createIndex("workspaceId", "workspaceId");
+        db.createObjectStore("metadata", { keyPath: "key" });
+        db.createObjectStore("recovery", { keyPath: "key" });
+      }
+      request.transaction.objectStore("outbox").createIndex("workspaceStatus", ["workspaceId", "status"]);
     };
     request.onsuccess = () => {
       const db = request.result;
@@ -96,6 +99,7 @@ function getRequiredState(record) {
 }
 
 const workspaceKey = (workspaceId) => `workspace:${workspaceId}`;
+const pendingOutbox = (tx) => tx.objectStore("outbox").index("workspaceStatus");
 
 function verifyWorkspace(tx, read, record, done) {
   const store = tx.objectStore("workspaces");
@@ -183,7 +187,7 @@ export function getWorkspaceView(workspaceId = LOCAL_WORKSPACE_ID) {
   return transaction(["workspaces", "outbox"], "readonly", (tx, read, finish) => {
     read(tx.objectStore("workspaces").get(workspaceId), (record) => {
       const state = getRequiredState(record);
-      read(tx.objectStore("outbox").index("workspaceId").count(workspaceId), (pendingCount) => {
+      read(pendingOutbox(tx).count([workspaceId, "pending"]), (pendingCount) => {
         finish({ state, pendingCount });
       });
     });
@@ -261,7 +265,7 @@ export function mutateWorkspace(mutator, { workspaceId = LOCAL_WORKSPACE_ID, rec
         const { nextState, value } = staged;
         const outbox = tx.objectStore("outbox");
         const resolveWithCount = (state, outboxCount, committed) => {
-          read(outbox.index("workspaceId").count(workspaceId), (pendingCount) => {
+          read(pendingOutbox(tx).count([workspaceId, "pending"]), (pendingCount) => {
             finish({ state, value, outboxCount, committed, pendingCount });
           });
         };
@@ -302,8 +306,6 @@ export async function saveWorkspaceStateAtomic({ workspaceId = LOCAL_WORKSPACE_I
 
 export function getOutboxEntries(workspaceId = LOCAL_WORKSPACE_ID) {
   return transaction(["outbox"], "readonly", (tx, read, finish) => {
-    read(tx.objectStore("outbox").index("workspaceId").getAll(workspaceId), (entries) => {
-      finish(entries.filter((entry) => entry.status === "pending"));
-    });
+    read(pendingOutbox(tx).getAll([workspaceId, "pending"]), finish);
   });
 }

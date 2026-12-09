@@ -2,7 +2,7 @@ import { calculateBmi } from "../data/models.js";
 import { createStudentAvatar } from "./student-avatar.js";
 import { openCameraModal } from "./camera-modal.js";
 import { ICONS } from "./icons.js";
-import { createField, createSelectField, formToObject } from "./form-controls.js";
+import { createField, createSelectField, formToObject, recordEdit } from "./form-controls.js";
 import { showToast, showConfirmModal } from "./feedback.js";
 
 function createElement(tagName, className, textContent) {
@@ -57,11 +57,9 @@ export function renderStudentDetailModal(studentId, context, onClose) {
       title: `Foto: ${student.name}`,
       onCapture: async (newPhoto) => {
         if (context.actions?.updateStudent) {
-          let result = context.actions.updateStudent(student.id, {
-            ...student,
-            photo: newPhoto
-          });
+          let result = context.actions.updateStudent(student.id, ...recordEdit(student, { photo: newPhoto }, { photo: student.photo || "" }));
           if (result?.then) result = await result;
+          if (result?.error?.code === "RECORD_EDIT_CONFLICT") return;
           if (result?.success === true) {
             const updatedAvatar = createStudentAvatar({ ...student, photo: newPhoto }, "modal-avatar profile-avatar-main");
             avatar.replaceWith(updatedAvatar);
@@ -198,15 +196,24 @@ export function renderStudentDetailModal(studentId, context, onClose) {
     e.preventDefault();
     const data = formToObject(idForm);
     if (context.actions?.updateStudent) {
-      let result = context.actions.updateStudent(student.id, {
-        ...student,
+      const displayed = {
+        name: (student.name || "").trim(),
+        classId: (context.classes || []).some((entry) => entry.id === student.classId)
+          ? student.classId
+          : context.classes?.[0]?.id || "",
+        studentNumber: (student.studentNumber || "").trim(),
+        gender: student.gender === "female" ? "female" : "male",
+        birthDate: student.birthDate || ""
+      };
+      let result = context.actions.updateStudent(student.id, ...recordEdit(student, {
         name: data.name?.trim() || student.name,
-        classId: data.classId || student.classId,
+        classId: data.classId || "",
         studentNumber: (data.studentNumber || "").trim(),
-        gender: data.gender || student.gender,
+        gender: data.gender || displayed.gender,
         birthDate: data.birthDate || ""
-      });
+      }, displayed));
       if (result?.then) result = await result;
+      if (result?.error?.code === "RECORD_EDIT_CONFLICT") return;
       if (result?.success === true) {
         showToast("Profil tersimpan");
         return;

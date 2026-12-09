@@ -56,3 +56,13 @@ export function createTextAreaField({ label, name, value = "" }) {
 export function formToObject(form) {
   return Object.fromEntries(new FormData(form).entries());
 }
+
+export function recordEdit(record, values, displayed = record ?? {}) {
+  const changes = Object.entries(values).filter(([field, value]) =>
+    JSON.stringify(value) !== JSON.stringify(displayed[field])
+  );
+  return [
+    Object.fromEntries(changes),
+    Object.fromEntries(changes.map(([field]) => [field, record?.[field]]))
+  ];
+}

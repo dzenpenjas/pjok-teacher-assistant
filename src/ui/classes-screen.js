@@ -1,7 +1,7 @@
 import { snapshotBatchReportSelection } from "../services/batch-report-selection.js";
 import { appendReportToPdf, reportPdfFailure, reportExceedsA4 } from "./report-pdf-layout.js";
 import { createReportDetailControls } from "./report-detail-controls.js";
-import { createField, createSelectField, formToObject } from "./form-controls.js";
+import { createField, createSelectField, formToObject, recordEdit } from "./form-controls.js";
 import { createPhotoPickerField } from "./student-photo-field.js";
 import { createStudentAvatar } from "./student-avatar.js";
 import { ICONS } from "./icons.js";
@@ -5184,21 +5184,25 @@ export function renderClassesScreen(state, actions) {
         return;
       }
 
-      const selectedYear = academicYears.find((y) => y.id === payload.academicYearId);
-      const academicYearName = selectedYear ? selectedYear.name : (payload.academicYear || currentAcademicYear);
-
-      const updateData = {
-        ...classRoom,
+      const [patch, expected] = recordEdit(classRoom, {
         name,
         grade: String(gradeNum),
-        gradeLevel: String(gradeNum),
-        homeroomTeacher: String(payload.homeroomTeacher || "").trim(),
-        academicYear: academicYearName,
-        academicYearId: payload.academicYearId || (classRoom.academicYearId || "")
-      };
+        homeroomTeacher: String(payload.homeroomTeacher || "").trim()
+      }, { name: (classRoom.name || "").trim(), grade: currentGrade, homeroomTeacher: (classRoom.homeroomTeacher || "").trim() });
+      if ("grade" in patch) expected.gradeLevel = classRoom.gradeLevel;
+      const displayedYearId = classRoom.academicYearId || activeYear?.id || "";
+      if (payload.academicYearId !== undefined && payload.academicYearId !== displayedYearId) {
+        patch.academicYearId = payload.academicYearId;
+        patch.academicYear = academicYears.find((y) => y.id === payload.academicYearId)?.name || "";
+        expected.academicYearId = classRoom.academicYearId;
+        expected.academicYear = classRoom.academicYear;
+      } else if (payload.academicYear !== undefined && payload.academicYear !== currentAcademicYear) {
+        patch.academicYear = payload.academicYear;
+        expected.academicYear = classRoom.academicYear;
+      }
 
       if (actions?.updateClass) {
-        let result = actions.updateClass(classRoom.id, updateData);
+        let result = actions.updateClass(classRoom.id, patch, expected);
         if (result?.then) result = await result;
         if (!result || result.success === false) {
           showError(result?.error?.message || "Gagal menyimpan perubahan kelas.");
@@ -7214,8 +7218,7 @@ export function renderClassesScreen(state, actions) {
                 numericScore,
                 value: isAllComplete ? String(numericScore) : "",
                 numericValue: isAllComplete ? numericScore : null,
-                formattedValue,
-                note: currentResult?.note || ""
+                formattedValue
               });
               const pending = Boolean(saveRes?.then);
               if (pending) {
@@ -7344,7 +7347,12 @@ export function renderClassesScreen(state, actions) {
                 numericValue: lvl.level,
                 rubricLevel: lvl.level,
                 formattedValue: `Skala ${lvl.level} (${lvl.label})`,
-                note: noteInput.value.trim()
+                ...(noteInput.value.trim() !== (currentResult?.note || "") && { note: noteInput.value.trim() })
+              }, undefined, {
+                value: currentResult?.value,
+                numericValue: currentResult?.numericValue,
+                rubricLevel: currentResult?.rubricLevel,
+                ...(noteInput.value.trim() !== (currentResult?.note || "") && { note: currentResult?.note })
               });
               const pending = Boolean(saveRes?.then);
               if (pending) {
@@ -7404,7 +7412,12 @@ export function renderClassesScreen(state, actions) {
               value: val,
               numericValue: isNaN(num) ? null : num,
               formattedValue: `${val} ${def?.unit || ""}`.trim(),
-              note: noteInput.value.trim()
+              ...(noteInput.value.trim() !== (currentResult?.note || "") && { note: noteInput.value.trim() })
+            }, undefined, {
+              value: currentResult?.value,
+              numericValue: currentResult?.numericValue,
+              rubricLevel: currentResult?.rubricLevel,
+              ...(noteInput.value.trim() !== (currentResult?.note || "") && { note: currentResult?.note })
             });
             const pending = Boolean(saveRes?.then);
             if (pending) {

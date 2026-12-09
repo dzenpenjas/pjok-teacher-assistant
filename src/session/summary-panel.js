@@ -178,7 +178,8 @@ export function renderSummaryPanel(context) {
   saveNotesBtn.addEventListener("click", () => {
     if (isReadOnly) return;
     if (context.onUpdateSessionNotes) {
-      context.onUpdateSessionNotes(session.id, notesText.value.trim());
+      const notes = notesText.value.trim();
+      if (notes !== (session.notes || "")) context.onUpdateSessionNotes(session.id, notes, { id: session.id, notes: session.notes });
     }
   });
 

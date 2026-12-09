@@ -226,9 +226,8 @@ export function renderAssessmentPanel(context) {
               value: String(lvl.level),
               numericValue: lvl.level,
               rubricLevel: lvl.level,
-              formattedValue: `Skala ${lvl.level} (${lvl.label})`,
-              note: existingResult?.note || ""
-            });
+              formattedValue: `Skala ${lvl.level} (${lvl.label})`
+            }, existingResult);
           });
           rubricWrap.append(rBtn);
         });
@@ -297,8 +296,8 @@ export function renderAssessmentPanel(context) {
             formattedValue: (Number.isFinite(maxValue) && maxValue > 0)
               ? `${numericValue} / ${maxValue}`
               : String(numericValue),
-            note: noteInput.value.trim()
-          });
+            ...(noteInput.value.trim() !== (existingResult?.note || "") && { note: noteInput.value.trim() })
+          }, existingResult);
         });
 
         numRow.append(valInput);
@@ -334,10 +333,8 @@ export function renderAssessmentPanel(context) {
       noteInput.addEventListener("change", () => {
         if (isReadOnly) return;
         if (existingResult) {
-          saveResult({
-            ...existingResult,
-            note: noteInput.value.trim()
-          });
+          const note = noteInput.value.trim();
+          if (note !== (existingResult.note || "")) saveResult({ studentId: student.id, note }, existingResult);
         }
       });
 
@@ -349,7 +346,7 @@ export function renderAssessmentPanel(context) {
     scoringContainer.append(studentList);
   }
 
-  async function saveResult(payload) {
+  async function saveResult(payload, existing) {
     if (isReadOnly) return;
     if (!activeDefinition) return;
 
@@ -381,7 +378,9 @@ export function renderAssessmentPanel(context) {
         definitionId: activeDefinition.id,
         assessmentSessionId: targetAssessSess?.id || "",
         recordedAt: new Date().toISOString()
-      }, context.atomicAssessmentSetup ? setup : undefined);
+      }, context.atomicAssessmentSetup ? setup : undefined, Object.fromEntries(
+        Object.keys(payload).filter((field) => field !== "studentId").map((field) => [field, existing?.[field]])
+      ));
     }
   }
 

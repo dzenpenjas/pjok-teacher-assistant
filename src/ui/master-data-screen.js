@@ -1,4 +1,4 @@
-import { createField, createSelectField, createTextAreaField, formToObject } from "./form-controls.js";
+import { createField, createSelectField, createTextAreaField, formToObject, recordEdit } from "./form-controls.js";
 import { createPhotoPickerField } from "./student-photo-field.js";
 import { createStudentAvatar } from "./student-avatar.js";
 import { ICONS } from "./icons.js";
@@ -126,7 +126,7 @@ function schoolSection(data, actions) {
       (item) => {
         const name = promptValue("Nama sekolah", item.name);
         if (name !== null) {
-          actions.updateSchool(item.id, { ...item, name });
+          actions.updateSchool(item.id, ...recordEdit(item, { name }));
         }
       }
     )
@@ -157,7 +157,7 @@ function teacherSection(data, actions) {
       (item) => {
         const name = promptValue("Nama guru", item.name);
         if (name !== null) {
-          actions.updateTeacher(item.id, { ...item, name });
+          actions.updateTeacher(item.id, ...recordEdit(item, { name }));
         }
       }
     )
@@ -183,7 +183,7 @@ function academicYearSection(data, actions) {
       (item) => {
         const name = promptValue("Tahun ajaran", item.name);
         if (name !== null) {
-          actions.updateAcademicYear(item.id, { ...item, name });
+          actions.updateAcademicYear(item.id, ...recordEdit(item, { name }));
         }
       }
     )
@@ -212,7 +212,7 @@ function semesterSection(data, actions) {
       (item) => {
         const name = promptValue("Nama semester", item.name);
         if (name !== null) {
-          actions.updateSemester(item.id, { ...item, name });
+          actions.updateSemester(item.id, ...recordEdit(item, { name }));
         }
       }
     )
@@ -247,7 +247,7 @@ function classSection(data, actions) {
       (item) => {
         const name = promptValue("Nama kelas", item.name);
         if (name !== null) {
-          actions.updateClass(item.id, { ...item, name });
+          actions.updateClass(item.id, ...recordEdit(item, { name }));
         }
       }
     )
@@ -272,7 +272,7 @@ function tagSection(data, actions) {
       (item) => {
         const name = promptValue("Nama tag", item.name);
         if (name !== null) {
-          actions.updateTag(item.id, { ...item, name });
+          actions.updateTag(item.id, ...recordEdit(item, { name }));
         }
       }
     )
@@ -355,16 +355,18 @@ function openEditStudentModal(student, data, actions) {
 
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const values = formToObject(form);
-    const updated = {
-      ...student,
-      ...values,
-      tagIds: values.tagId ? [values.tagId] : (student.tagIds || [])
-    };
-    if (typeof values.photo === "string") {
-      updated.photo = values.photo;
+    const { tagId, ...values } = formToObject(form);
+    const displayed = Object.fromEntries(Object.keys(values).map((field) => [field, String(student[field] || "")]));
+    if (!["L", "P"].includes(displayed.gender)) displayed.gender = "";
+    if (!data.classes.some((entry) => entry.id === displayed.classId)) displayed.classId = "";
+    const [patch, expected] = recordEdit(student, values, displayed);
+    const [primaryTag, ...otherTags] = student.tagIds || [];
+    const displayedTag = data.studentTags.some((tag) => tag.id === primaryTag) ? primaryTag : "";
+    if (tagId !== displayedTag) {
+      patch.tagIds = tagId ? [tagId, ...otherTags.filter((id) => id !== tagId)] : otherTags;
+      expected.tagIds = student.tagIds;
     }
-    let result = actions.updateStudent(student.id, updated);
+    let result = actions.updateStudent(student.id, patch, expected);
     if (result?.then) result = await result;
     if (result?.success !== false) backdrop.remove();
   });
@@ -542,7 +544,7 @@ function assessmentSection(data, actions) {
       (item) => {
         const name = promptValue("Nama penilaian", item.name);
         if (name !== null && actions.updateAssessmentDefinition) {
-          actions.updateAssessmentDefinition(item.id, { ...item, name });
+          actions.updateAssessmentDefinition(item.id, ...recordEdit(item, { name }));
         }
       }
     )
