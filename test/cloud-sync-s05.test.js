@@ -4,9 +4,13 @@ import { IDBFactory } from "fake-indexeddb";
 import { COLLECTIONS, createInitialState } from "../src/data/schema.js";
 import { createCloudSync, projectV8Snapshot } from "../src/services/cloud-sync.js";
 import {
+  acquireWorkspaceSyncLease,
   applyRemoteMutationGroup,
   completeInitialSyncUpload,
+  finalizeWorkspaceSync,
   getOutboxEntries,
+  getPendingSyncMutationRequest,
+  getSyncConflictRecovery,
   getWorkspaceState,
   getWorkspaceSyncMetadata,
   initializeWorkspace,
@@ -16,6 +20,8 @@ import {
   recordSyncConflict,
   recordSyncStatus,
   recordSyncWorkspaceId,
+  refreshSyncConflictReview,
+  releaseWorkspaceSyncLease,
   resolveInitialSyncUsingCloud,
   resolvePullSyncConflict,
   resolvePushSyncConflict
@@ -23,6 +29,7 @@ import {
 
 const workspaceId = "teacher-sync-test";
 const remoteWorkspaceId = "00000000-0000-4000-8000-000000000001";
+let leaseSequence = 0;
 
 beforeEach(() => {
   globalThis.indexedDB = new IDBFactory();
@@ -35,7 +42,22 @@ async function prepareWorkspace(state = createInitialState()) {
   await initializeWorkspace(workspaceId);
 }
 
-function fakeCloud({ loseNextPushResponse = false, loseNextUploadResponse = false, beforeUploadResponse } = {}) {
+async function withSyncLease(operation) {
+  const token = `test-sync-lease-${++leaseSequence}`;
+  assert.equal(await acquireWorkspaceSyncLease(workspaceId, token, Date.now() + 60_000), true);
+  try {
+    return await operation(token);
+  } finally {
+    await releaseWorkspaceSyncLease(workspaceId, token);
+  }
+}
+
+function fakeCloud({
+  loseNextPushResponse = false,
+  loseNextUploadResponse = false,
+  beforeUploadResponse,
+  pushError = null
+} = {}) {
   const records = new Map();
   const feed = [];
   const groups = new Map();
@@ -122,6 +144,7 @@ function fakeCloud({ loseNextPushResponse = false, loseNextUploadResponse = fals
         };
       }
       if (name === "pjok_push_mutation_group") {
+        if (pushError) return { data: null, error: pushError };
         if (groups.has(params.p_mutation_group_id)) return { data: groups.get(params.p_mutation_group_id), error: null };
         const mutations = params.p_mutations;
         const results = mutations.map((mutation, index) => {
@@ -163,7 +186,18 @@ function fakeCloud({ loseNextPushResponse = false, loseNextUploadResponse = fals
       throw new Error(`Unexpected RPC: ${name}`);
     }
   };
-  return { client, records, feed, groups, calls };
+  function seedRemoteRecord(collectionName, recordId, payload) {
+    uploaded = true;
+    records.set(keyOf(collectionName, recordId), {
+      collectionName,
+      recordId,
+      payload,
+      revision: 1,
+      deleted: false
+    });
+    addChange("external-seed", 1, 1, collectionName, recordId, payload, 1);
+  }
+  return { client, records, feed, groups, calls, seedRemoteRecord };
 }
 
 test("V8 cloud projection includes all collections and excludes runtime, credentials, and inline photos", () => {
@@ -191,8 +225,12 @@ test("initial upload snapshot is durable and only acknowledges mutations capture
   await mutateWorkspace((state) => ({
     nextState: { ...state, students: [{ id: "before", name: "Synthetic A" }] }
   }), { workspaceId });
-  const first = await prepareInitialSync(workspaceId, "initial-operation-1", remoteWorkspaceId);
-  const laterSnapshot = await prepareInitialSync(workspaceId, "ignored-retry-id", remoteWorkspaceId);
+  const first = await withSyncLease((token) =>
+    prepareInitialSync(workspaceId, "initial-operation-1", remoteWorkspaceId, token)
+  );
+  const laterSnapshot = await withSyncLease((token) =>
+    prepareInitialSync(workspaceId, "ignored-retry-id", remoteWorkspaceId, token)
+  );
   assert.equal(laterSnapshot.sync.initialUpload.operationId, "initial-operation-1");
   assert.deepEqual(laterSnapshot.snapshot.state, first.snapshot.state);
 
@@ -201,12 +239,12 @@ test("initial upload snapshot is durable and only acknowledges mutations capture
   }), { workspaceId });
   const expectedCount = 2 + Object.values(COLLECTIONS)
     .reduce((count, name) => count + first.snapshot.state[name].length, 0);
-  await completeInitialSyncUpload(workspaceId, "initial-operation-1", {
+  await withSyncLease((token) => completeInitialSyncUpload(workspaceId, "initial-operation-1", {
     status: "applied",
     workspaceId: remoteWorkspaceId,
     serverCursor: expectedCount,
     recordCount: expectedCount
-  });
+  }, token));
   const pending = await getOutboxEntries(workspaceId);
   assert.deepEqual(pending.map((entry) => entry.recordId), ["during-upload"]);
   const metadata = await getWorkspaceSyncMetadata(workspaceId);
@@ -222,14 +260,16 @@ test("cloud group application is atomic, creates no outbox, and preserves local 
       students: [{ id: "student-1", name: "Local", photo: "data:image/png;base64,LOCAL" }]
     }
   }), { workspaceId });
-  const prepared = await prepareInitialSync(workspaceId, "initial-photo", remoteWorkspaceId);
-  await completeInitialSyncUpload(workspaceId, "initial-photo", {
+  const prepared = await withSyncLease((token) =>
+    prepareInitialSync(workspaceId, "initial-photo", remoteWorkspaceId, token)
+  );
+  await withSyncLease((token) => completeInitialSyncUpload(workspaceId, "initial-photo", {
     status: "applied",
     workspaceId: remoteWorkspaceId,
     serverCursor: 3,
     recordCount: 3
-  });
-  const result = await applyRemoteMutationGroup(workspaceId, [{
+  }, token));
+  const result = await withSyncLease((token) => applyRemoteMutationGroup(workspaceId, [{
     serverCursor: 4,
     mutationGroupId: "remote-update",
     mutationIndex: 1,
@@ -239,7 +279,7 @@ test("cloud group application is atomic, creates no outbox, and preserves local 
     payload: { id: "student-1", name: "Cloud update", photo: "" },
     serverRevision: 2,
     deletedAt: null
-  }], 3);
+  }], 3, token));
   assert.equal(result.conflict, false);
   assert.equal(result.state.students[0].name, "Cloud update");
   assert.equal(result.state.students[0].photo, "data:image/png;base64,LOCAL");
@@ -253,15 +293,17 @@ test("push conflict choices preserve a recovery copy and rekey local resolutions
   await mutateWorkspace((state) => ({
     nextState: { ...state, students: [{ id: "student-1", name: "Original", photo: "data:image/png;base64,LOCAL" }] }
   }), { workspaceId });
-  const prepared = await prepareInitialSync(workspaceId, "initial-conflict-test", remoteWorkspaceId);
-  await completeInitialSyncUpload(workspaceId, "initial-conflict-test", {
+  const prepared = await withSyncLease((token) =>
+    prepareInitialSync(workspaceId, "initial-conflict-test", remoteWorkspaceId, token)
+  );
+  await withSyncLease((token) => completeInitialSyncUpload(workspaceId, "initial-conflict-test", {
     status: "applied", workspaceId: remoteWorkspaceId, serverCursor: 3, recordCount: 3
-  });
+  }, token));
   await mutateWorkspace((state) => ({
     nextState: { ...state, students: [{ ...state.students[0], name: "Local version" }] }
   }), { workspaceId });
   const original = (await getOutboxEntries(workspaceId))[0];
-  await recordSyncConflict(workspaceId, {
+  await withSyncLease((token) => recordSyncConflict(workspaceId, {
     id: original.mutationGroupId,
     kind: "push",
     operationIds: [original.operationId],
@@ -272,9 +314,9 @@ test("push conflict choices preserve a recovery copy and rekey local resolutions
       currentPayload: { id: "student-1", name: "Cloud version", photo: "" },
       deleted: false
     }]
-  });
+  }, token));
 
-  await resolvePushSyncConflict(workspaceId, original.mutationGroupId, "local");
+  await withSyncLease((token) => resolvePushSyncConflict(workspaceId, original.mutationGroupId, "local", token));
   const rebased = (await getOutboxEntries(workspaceId))[0];
   assert.notEqual(rebased.mutationGroupId, original.mutationGroupId);
   assert.notEqual(rebased.operationId, original.operationId);
@@ -283,7 +325,7 @@ test("push conflict choices preserve a recovery copy and rekey local resolutions
 
   const metadata = await getWorkspaceSyncMetadata(workspaceId);
   const nextId = rebased.mutationGroupId;
-  await recordSyncConflict(workspaceId, {
+  await withSyncLease((token) => recordSyncConflict(workspaceId, {
     id: nextId,
     kind: "push",
     operationIds: [rebased.operationId],
@@ -294,8 +336,8 @@ test("push conflict choices preserve a recovery copy and rekey local resolutions
       currentPayload: { id: "student-1", name: "Cloud winner", photo: "" },
       deleted: false
     }]
-  });
-  await resolvePushSyncConflict(workspaceId, nextId, "server");
+  }, token));
+  await withSyncLease((token) => resolvePushSyncConflict(workspaceId, nextId, "server", token));
   const resolvedState = await getWorkspaceState(workspaceId);
   assert.equal(resolvedState.students[0].name, "Cloud winner");
   assert.equal(resolvedState.students[0].photo, "data:image/png;base64,LOCAL");
@@ -310,15 +352,17 @@ test("pull conflicts remain durable until an explicit local or cloud choice", as
   await mutateWorkspace((state) => ({
     nextState: { ...state, students: [{ id: "student-1", name: "Original", photo: "data:image/png;base64,LOCAL" }] }
   }), { workspaceId });
-  await prepareInitialSync(workspaceId, "initial-pull-conflict", remoteWorkspaceId);
-  await completeInitialSyncUpload(workspaceId, "initial-pull-conflict", {
+  await withSyncLease((token) =>
+    prepareInitialSync(workspaceId, "initial-pull-conflict", remoteWorkspaceId, token)
+  );
+  await withSyncLease((token) => completeInitialSyncUpload(workspaceId, "initial-pull-conflict", {
     status: "applied", workspaceId: remoteWorkspaceId, serverCursor: 3, recordCount: 3
-  });
+  }, token));
   await mutateWorkspace((state) => ({
     nextState: { ...state, students: [{ ...state.students[0], name: "Local version" }] }
   }), { workspaceId });
   const original = (await getOutboxEntries(workspaceId))[0];
-  const conflict = await applyRemoteMutationGroup(workspaceId, [{
+  const conflict = await withSyncLease((token) => applyRemoteMutationGroup(workspaceId, [{
     serverCursor: 4,
     mutationGroupId: "remote-group-4",
     mutationIndex: 1,
@@ -328,14 +372,56 @@ test("pull conflicts remain durable until an explicit local or cloud choice", as
     payload: { id: "student-1", name: "Cloud version", photo: "" },
     serverRevision: 2,
     deletedAt: null
-  }], 3);
+  }], 3, token));
   assert.equal(conflict.conflict, true);
   assert.equal((await getWorkspaceSyncMetadata(workspaceId)).serverCursor, 3);
 
-  const resolution = await resolvePullSyncConflict(workspaceId, "remote-group-4", "local");
+  await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [{ ...state.students[0], name: "Latest local edit" }] }
+  }), { workspaceId });
+  const staleResolution = await withSyncLease((token) =>
+    resolvePullSyncConflict(workspaceId, "remote-group-4", "local", token)
+  );
+  assert.equal(staleResolution.needsReview, true);
+  assert.equal(staleResolution.state.students[0].name, "Latest local edit");
+  const reviewed = await withSyncLease((token) => refreshSyncConflictReview(
+    workspaceId,
+    "remote-group-4",
+    {
+      serverChanges: [{
+        serverCursor: 4,
+        mutationGroupId: "remote-group-4",
+        mutationIndex: 1,
+        mutationSize: 1,
+        collectionName: "students",
+        recordId: "student-1",
+        payload: { id: "student-1", name: "Cloud version", photo: "" },
+        serverRevision: 2,
+        deletedAt: null
+      }],
+      serverCursorAtDetection: 4
+    },
+    token
+  ));
+  assert.equal(reviewed.needsReview, true);
+  const reviewedRecovery = await getSyncConflictRecovery(workspaceId, "remote-group-4");
+  const stableReview = await withSyncLease((token) => refreshSyncConflictReview(
+    workspaceId,
+    "remote-group-4",
+    {
+      serverChanges: reviewedRecovery.serverChanges,
+      serverCursorAtDetection: reviewedRecovery.serverCursorAtDetection
+    },
+    token
+  ));
+  assert.equal(stableReview.needsReview, false);
+
+  const resolution = await withSyncLease((token) =>
+    resolvePullSyncConflict(workspaceId, "remote-group-4", "local", token)
+  );
   assert.equal(resolution.sync.serverCursor, 4);
   assert.equal(resolution.sync.conflicts.length, 0);
-  assert.equal(resolution.state.students[0].name, "Local version");
+  assert.equal(resolution.state.students[0].name, "Latest local edit");
   assert.equal(resolution.state.students[0].photo, "data:image/png;base64,LOCAL");
   const rebased = (await getOutboxEntries(workspaceId))[0];
   assert.equal(rebased.operation, "update");
@@ -349,16 +435,16 @@ test("initial cloud replacement requires a stored workspace id and preserves a r
   await mutateWorkspace((state) => ({
     nextState: { ...state, students: [{ id: "local-student", name: "Synthetic local" }] }
   }), { workspaceId });
-  await recordSyncWorkspaceId(workspaceId, remoteWorkspaceId);
-  await recordSyncConflict(workspaceId, {
+  await withSyncLease((token) => recordSyncWorkspaceId(workspaceId, remoteWorkspaceId, token));
+  await withSyncLease((token) => recordSyncConflict(workspaceId, {
     id: "initial-workspace-conflict",
     kind: "initial",
     remoteWorkspaceId,
     serverVersion: { recordCount: 3, serverCursor: 3 }
-  });
-  await recordSyncStatus(workspaceId, "initial-conflict");
+  }, token));
+  await withSyncLease((token) => recordSyncStatus(workspaceId, "initial-conflict", null, token));
 
-  const resolution = await resolveInitialSyncUsingCloud(workspaceId);
+  const resolution = await withSyncLease((token) => resolveInitialSyncUsingCloud(workspaceId, undefined, token));
   assert.equal(resolution.sync.remoteWorkspaceId, remoteWorkspaceId);
   assert.equal(resolution.sync.initialSyncMode, "download");
   assert.equal(resolution.sync.baselineReady, true);
@@ -395,17 +481,199 @@ test("initial upload requires consent and lost push response retries with stable
     const operationIds = pending.map((entry) => entry.operationId);
     assert.equal((await sync.sync()).status, "failed");
     assert.deepEqual((await getOutboxEntries(workspaceId)).map((entry) => entry.operationId), operationIds);
+    const request = await getPendingSyncMutationRequest(workspaceId, pending[0].mutationGroupId);
+    assert.deepEqual(request, server.calls.find((call) => call.name === "pjok_push_mutation_group").params);
 
     assert.equal((await sync.sync()).status, "synced");
     const pushes = server.calls.filter((call) => call.name === "pjok_push_mutation_group");
     assert.equal(pushes.length, 2);
     assert.deepEqual(pushes[0].params, pushes[1].params);
+    assert.equal(await getPendingSyncMutationRequest(workspaceId, pending[0].mutationGroupId), null);
     assert.equal((await getOutboxEntries(workspaceId)).length, 0);
     assert.equal(server.records.get("students\u0000after-upload").revision, 1);
     assert.ok(statuses.includes("initial-consent-required"));
   } finally {
     sync.dispose();
   }
+});
+
+test("initial consent is cancelled when cloud data appears before upload", async () => {
+  await prepareWorkspace();
+  await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [{ id: "local-student", name: "Synthetic local" }] }
+  }), { workspaceId });
+  const server = fakeCloud();
+  const sync = createCloudSync({
+    client: server.client,
+    workspaceId,
+    isActive: () => true,
+    online: () => true
+  });
+  try {
+    assert.equal((await sync.sync()).status, "initial-consent-required");
+    server.seedRemoteRecord("students", "cloud-student", { id: "cloud-student", name: "Synthetic cloud" });
+    assert.equal((await sync.consentInitialUpload()).status, "initial-conflict");
+    assert.equal(server.calls.some((call) => call.name === "pjok_upload_initial"), false);
+    assert.equal((await getWorkspaceState(workspaceId)).students[0].id, "local-student");
+    assert.equal((await getWorkspaceSyncMetadata(workspaceId)).conflicts[0].kind, "initial");
+  } finally {
+    sync.dispose();
+  }
+});
+
+test("permanent push errors stop auto-retry but allow an explicit retry", async () => {
+  await prepareWorkspace();
+  await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [{ id: "initial-student", name: "Synthetic" }] }
+  }), { workspaceId });
+  const server = fakeCloud({ pushError: { code: "23505", status: 400 } });
+  const sync = createCloudSync({
+    client: server.client,
+    workspaceId,
+    isActive: () => true,
+    online: () => true
+  });
+  try {
+    assert.equal((await sync.sync()).status, "initial-consent-required");
+    await sync.consentInitialUpload();
+    await mutateWorkspace((state) => ({
+      nextState: { ...state, students: [...state.students, { id: "pending-student", name: "Synthetic B" }] }
+    }), { workspaceId });
+
+    assert.equal((await sync.sync()).status, "failed");
+    assert.equal(sync.getStatus().retryable, false);
+    const firstAttemptCount = server.calls.filter((call) => call.name === "pjok_push_mutation_group").length;
+    sync.schedule(0);
+    await new Promise((resolve) => globalThis.setTimeout(resolve, 10));
+    assert.equal(server.calls.filter((call) => call.name === "pjok_push_mutation_group").length, firstAttemptCount);
+
+    assert.equal((await sync.sync()).status, "failed");
+    assert.equal(server.calls.filter((call) => call.name === "pjok_push_mutation_group").length, firstAttemptCount + 1);
+    assert.equal((await getOutboxEntries(workspaceId)).length, 1);
+  } finally {
+    sync.dispose();
+  }
+});
+
+test("expired sync lease fences writes from the previous owner", async () => {
+  await prepareWorkspace();
+  const staleToken = "stale-sync-owner";
+  const currentToken = "current-sync-owner";
+  assert.equal(await acquireWorkspaceSyncLease(workspaceId, staleToken, Date.now() + 60_000), true);
+  assert.equal(await acquireWorkspaceSyncLease(workspaceId, staleToken, Date.now() - 1), true);
+  assert.equal(await acquireWorkspaceSyncLease(workspaceId, currentToken, Date.now() + 60_000), true);
+
+  await assert.rejects(
+    recordSyncStatus(workspaceId, "failed", "STALE_WORKER", staleToken),
+    /Kunci sinkronisasi/
+  );
+  await releaseWorkspaceSyncLease(workspaceId, staleToken);
+  await recordSyncStatus(workspaceId, "pending", null, currentToken);
+  const accountSwitch = new AbortController();
+  accountSwitch.abort(new Error("account switched"));
+  await assert.rejects(
+    recordSyncStatus(workspaceId, "failed", "OLD_ACCOUNT", {
+      token: currentToken,
+      signal: accountSwitch.signal
+    }),
+    /account switched/
+  );
+  assert.equal((await getWorkspaceSyncMetadata(workspaceId)).status, "pending");
+  await releaseWorkspaceSyncLease(workspaceId, currentToken);
+});
+
+test("sync cannot finalize as synced while local mutations remain", async () => {
+  await prepareWorkspace();
+  await withSyncLease((token) => prepareInitialSync(workspaceId, "initial-pending-finalize", remoteWorkspaceId, token));
+  await withSyncLease((token) => completeInitialSyncUpload(workspaceId, "initial-pending-finalize", {
+    status: "applied", workspaceId: remoteWorkspaceId, serverCursor: 2, recordCount: 2
+  }, token));
+  await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [{ id: "pending-student", name: "Synthetic" }] }
+  }), { workspaceId });
+
+  await assert.rejects(
+    withSyncLease((token) => finalizeWorkspaceSync(workspaceId, 2, token)),
+    /mutasi tertunda/
+  );
+  const metadata = await getWorkspaceSyncMetadata(workspaceId);
+  assert.notEqual(metadata.status, "synced");
+  assert.equal(metadata.lastSyncedAt, null);
+});
+
+test("push conflict review detects later local and server edits before rebasing", async () => {
+  await prepareWorkspace();
+  await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [{ id: "student-1", name: "Baseline" }] }
+  }), { workspaceId });
+  await withSyncLease((token) => prepareInitialSync(workspaceId, "initial-push-review", remoteWorkspaceId, token));
+  await withSyncLease((token) => completeInitialSyncUpload(workspaceId, "initial-push-review", {
+    status: "applied", workspaceId: remoteWorkspaceId, serverCursor: 3, recordCount: 3
+  }, token));
+  await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [{ ...state.students[0], name: "Local first edit" }] }
+  }), { workspaceId });
+  const firstOperation = (await getOutboxEntries(workspaceId))[0];
+  await withSyncLease((token) => recordSyncConflict(workspaceId, {
+    id: firstOperation.mutationGroupId,
+    kind: "push",
+    operationIds: [firstOperation.operationId],
+    serverVersion: [{
+      collectionName: "students",
+      recordId: "student-1",
+      currentServerRevision: 2,
+      currentPayload: { id: "student-1", name: "Cloud first edit" },
+      deleted: false
+    }]
+  }, token));
+  await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [{ ...state.students[0], name: "Local latest edit" }] }
+  }), { workspaceId });
+
+  const firstReview = await withSyncLease((token) =>
+    resolvePushSyncConflict(workspaceId, firstOperation.mutationGroupId, "local", token)
+  );
+  assert.equal(firstReview.needsReview, true);
+  assert.equal(firstReview.state.students[0].name, "Local latest edit");
+  assert.equal((await getOutboxEntries(workspaceId)).length, 2);
+
+  const refreshed = await withSyncLease((token) => refreshSyncConflictReview(
+    workspaceId,
+    firstOperation.mutationGroupId,
+    {
+      serverVersion: [{
+        collectionName: "students",
+        recordId: "student-1",
+        currentServerRevision: 3,
+        currentPayload: { id: "student-1", name: "Cloud latest edit" },
+        deleted: false
+      }],
+      serverCursorAtDetection: 4
+    },
+    token
+  ));
+  assert.equal(refreshed.needsReview, true);
+  const savedRecovery = await getSyncConflictRecovery(workspaceId, firstOperation.mutationGroupId);
+  assert.equal(savedRecovery.serverVersion[0].currentServerRevision, 3);
+  const stableReview = await withSyncLease((token) => refreshSyncConflictReview(
+    workspaceId,
+    firstOperation.mutationGroupId,
+    {
+      serverVersion: savedRecovery.serverVersion,
+      serverCursorAtDetection: savedRecovery.serverCursorAtDetection
+    },
+    token
+  ));
+  assert.equal(stableReview.needsReview, false);
+
+  const resolution = await withSyncLease((token) =>
+    resolvePushSyncConflict(workspaceId, firstOperation.mutationGroupId, "local", token)
+  );
+  assert.equal(resolution.state.students[0].name, "Local latest edit");
+  assert.equal(resolution.pendingCount, 2);
+  const rewritten = await getOutboxEntries(workspaceId);
+  assert.ok(rewritten.every((entry) => entry.operation === "update"));
+  assert.ok(rewritten.every((entry) => entry.operationId !== firstOperation.operationId));
 });
 
 test("initial upload retry uses the same durable operation after a lost response", async () => {

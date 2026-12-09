@@ -52,13 +52,14 @@ export function openPjokDatabase() {
 }
 
 // Schedule dependent requests from request events to keep the transaction active in Safari.
-async function transaction(stores, mode, run, signal) {
+async function transaction(stores, mode, run, signal, lease) {
   if (signal?.aborted) throw signal.reason ?? new Error("Sesi workspace telah berubah.");
   const db = await openPjokDatabase();
   try {
     if (signal?.aborted) throw signal.reason ?? new Error("Sesi workspace telah berubah.");
     return await new Promise((resolve, reject) => {
-      const tx = db.transaction(stores, mode);
+      const storeNames = lease ? [...new Set([...stores, "metadata"])] : stores;
+      const tx = db.transaction(storeNames, mode);
       let result;
       let failure;
       const abort = () => {
@@ -86,7 +87,18 @@ async function transaction(stores, mode, run, signal) {
       const read = (request, callback) => {
         request.onsuccess = () => guard(() => callback(request.result));
       };
-      guard(() => run(tx, read, (value) => { result = value; }));
+      const start = () => guard(() => run(tx, read, (value) => { result = value; }));
+      if (lease) {
+        read(tx.objectStore("metadata").get(`${workspaceKey(lease.workspaceId)}:sync:lease`), (owner) => {
+          if (!lease.token || owner?.token !== lease.token ||
+              !Number.isSafeInteger(owner.expiresAt) || owner.expiresAt <= Date.now()) {
+            throw new Error("Kunci sinkronisasi tidak lagi valid.");
+          }
+          start();
+        });
+      } else {
+        start();
+      }
     });
   } finally {
     db.close();
@@ -467,6 +479,11 @@ export function getOutboxEntries(workspaceId = LOCAL_WORKSPACE_ID) {
 
 const syncKey = (workspaceId) => `${workspaceKey(workspaceId)}:sync`;
 const revisionKey = (collectionName, recordId) => `${collectionName}\u0000${recordId}`;
+const syncTransaction = (stores, workspaceId, lease, run) => {
+  const token = typeof lease === "string" ? lease : lease?.token;
+  const signal = typeof lease === "object" ? lease.signal : undefined;
+  return transaction(stores, "readwrite", run, signal, { workspaceId, token });
+};
 
 export function getWorkspaceSyncMetadata(workspaceId) {
   return transaction(["metadata"], "readonly", (tx, read, finish) => {
@@ -474,11 +491,18 @@ export function getWorkspaceSyncMetadata(workspaceId) {
   });
 }
 
-export function recordSyncWorkspaceId(workspaceId, remoteWorkspaceId) {
+export function getSyncConflictRecovery(workspaceId, conflictId) {
+  const key = `${syncKey(workspaceId)}:conflict:${conflictId}`;
+  return transaction(["recovery"], "readonly", (tx, read, finish) => {
+    read(tx.objectStore("recovery").get(key), (record) => finish(record ?? null));
+  });
+}
+
+export function recordSyncWorkspaceId(workspaceId, remoteWorkspaceId, leaseToken) {
   if (typeof remoteWorkspaceId !== "string" || !remoteWorkspaceId) {
     throw new Error("ID workspace cloud tidak valid.");
   }
-  return transaction(["metadata"], "readwrite", (tx, read, finish) => {
+  return syncTransaction(["metadata"], workspaceId, leaseToken, (tx, read, finish) => {
     const store = tx.objectStore("metadata");
     const key = syncKey(workspaceId);
     read(store.get(key), (sync) => {
@@ -498,8 +522,8 @@ export function recordSyncWorkspaceId(workspaceId, remoteWorkspaceId) {
   });
 }
 
-export function prepareInitialSync(workspaceId, operationId, remoteWorkspaceId) {
-  return transaction(["workspaces", "metadata", "recovery"], "readwrite", (tx, read, finish) => {
+export function prepareInitialSync(workspaceId, operationId, remoteWorkspaceId, leaseToken) {
+  return syncTransaction(["workspaces", "metadata", "recovery"], workspaceId, leaseToken, (tx, read, finish) => {
     const metadata = tx.objectStore("metadata");
     const key = syncKey(workspaceId);
     read(metadata.get(key), (sync) => {
@@ -543,8 +567,8 @@ export function prepareInitialSync(workspaceId, operationId, remoteWorkspaceId) 
   });
 }
 
-export function completeInitialSyncUpload(workspaceId, operationId, response) {
-  return transaction(["workspaces", "metadata", "outbox", "recovery"], "readwrite", (tx, read, finish) => {
+export function completeInitialSyncUpload(workspaceId, operationId, response, leaseToken) {
+  return syncTransaction(["workspaces", "metadata", "outbox", "recovery"], workspaceId, leaseToken, (tx, read, finish) => {
     const metadata = tx.objectStore("metadata");
     const key = syncKey(workspaceId);
     read(metadata.get(key), (sync) => {
@@ -575,8 +599,7 @@ export function completeInitialSyncUpload(workspaceId, operationId, response) {
           baselineReady: true,
           serverRevisions,
           initialUpload: { ...upload, completed: true, completedAt: new Date().toISOString() },
-          lastSyncedAt: new Date().toISOString(),
-          status: "synced",
+          status: "syncing",
           lastErrorCode: null
         };
         metadata.put(next);
@@ -599,8 +622,64 @@ export function completeInitialSyncUpload(workspaceId, operationId, response) {
   });
 }
 
-export function acknowledgeSyncMutationGroup(workspaceId, mutationGroupId, response) {
-  return transaction(["metadata", "outbox"], "readwrite", (tx, read, finish) => {
+export function getPendingSyncMutationRequest(workspaceId, mutationGroupId) {
+  return transaction(["metadata"], "readonly", (tx, read, finish) => {
+    read(tx.objectStore("metadata").get(syncKey(workspaceId)), (sync) => {
+      finish(sync?.pendingRequests?.[mutationGroupId] ?? null);
+    });
+  });
+}
+
+export function persistSyncMutationRequest(workspaceId, mutationGroupId, request, leaseToken) {
+  return syncTransaction(["metadata", "outbox"], workspaceId, leaseToken, (tx, read, finish) => {
+    const metadata = tx.objectStore("metadata");
+    const key = syncKey(workspaceId);
+    read(metadata.get(key), (sync) => {
+      if (!sync?.baselineReady || request?.p_mutation_group_id !== mutationGroupId ||
+          !Array.isArray(request.p_mutations)) {
+        throw new Error("Request grup mutasi belum memiliki baseline atau bentuk valid.");
+      }
+      read(tx.objectStore("outbox").index("workspaceStatus").getAll([workspaceId, "pending"]), (pending) => {
+        const entries = pending.filter((entry) => entry.mutationGroupId === mutationGroupId)
+          .sort((left, right) =>
+            Number(left.operationId.slice(mutationGroupId.length + 1)) -
+            Number(right.operationId.slice(mutationGroupId.length + 1)));
+        const stored = sync.pendingRequests?.[mutationGroupId];
+        const result = stored ?? request;
+        if (!entries.length || result.p_mutation_group_id !== mutationGroupId ||
+            !Array.isArray(result.p_mutations) || result.p_mutations.length !== entries.length) {
+          throw new Error("Request tersimpan tidak cocok dengan grup outbox.");
+        }
+        for (let index = 0; index < entries.length; index++) {
+          const entry = entries[index];
+          const mutation = result.p_mutations[index];
+          if (mutation?.operationId !== entry.operationId ||
+              mutation.collectionName !== entry.collectionName ||
+              mutation.recordId !== entry.recordId || mutation.operation !== entry.operation) {
+            throw new Error("Request tersimpan tidak cocok dengan operasi outbox.");
+          }
+        }
+        if (stored) {
+          finish(stored);
+          return;
+        }
+        const immutableRequest = JSON.parse(JSON.stringify(request));
+        const next = {
+          ...sync,
+          pendingRequests: { ...(sync.pendingRequests ?? {}), [mutationGroupId]: immutableRequest }
+        };
+        metadata.put(next);
+        read(metadata.get(key), (saved) => {
+          verify(saved, next, "request grup mutasi tersimpan");
+          finish(saved.pendingRequests[mutationGroupId]);
+        });
+      });
+    });
+  });
+}
+
+export function acknowledgeSyncMutationGroup(workspaceId, mutationGroupId, response, leaseToken) {
+  return syncTransaction(["metadata", "outbox"], workspaceId, leaseToken, (tx, read, finish) => {
     const index = tx.objectStore("outbox").index("workspaceStatus");
     const metadata = tx.objectStore("metadata");
     const key = syncKey(workspaceId);
@@ -631,11 +710,16 @@ export function acknowledgeSyncMutationGroup(workspaceId, mutationGroupId, respo
         if (!sync?.baselineReady || !Number.isSafeInteger(sync.serverCursor)) {
           throw new Error("Baseline sinkronisasi workspace belum tersedia.");
         }
+        if (!sync.pendingRequests?.[mutationGroupId]) {
+          throw new Error("Request grup mutasi tidak tersimpan sebelum acknowledgment.");
+        }
+        const pendingRequests = { ...sync.pendingRequests };
+        delete pendingRequests[mutationGroupId];
         const next = {
           ...sync,
+          pendingRequests,
           serverRevisions: { ...(sync.serverRevisions ?? {}), ...revisions },
-          lastSyncedAt: new Date().toISOString(),
-          status: "synced",
+          status: "syncing",
           lastErrorCode: null
         };
         metadata.put(next);
@@ -649,12 +733,50 @@ export function acknowledgeSyncMutationGroup(workspaceId, mutationGroupId, respo
   });
 }
 
-export function recordSyncStatus(workspaceId, status, lastErrorCode = null) {
-  return transaction(["metadata"], "readwrite", (tx, read, finish) => {
+export function finalizeWorkspaceSync(workspaceId, serverCursor, leaseToken) {
+  if (!Number.isSafeInteger(serverCursor) || serverCursor < 0) {
+    throw new Error("Batas cursor server tidak valid.");
+  }
+  return syncTransaction(["metadata", "outbox"], workspaceId, leaseToken, (tx, read, finish) => {
+    const metadata = tx.objectStore("metadata");
+    const key = syncKey(workspaceId);
+    read(metadata.get(key), (sync) => {
+      if (!sync?.baselineReady || sync.serverCursor !== serverCursor ||
+          (sync.conflicts ?? []).length > 0) {
+        throw new Error("Workspace belum mencapai batas server tanpa konflik.");
+      }
+      read(tx.objectStore("outbox").index("workspaceStatus").count([workspaceId, "pending"]), (pendingCount) => {
+        if (pendingCount !== 0) throw new Error("Workspace masih memiliki mutasi tertunda.");
+        const next = {
+          ...sync,
+          status: "synced",
+          retryable: false,
+          lastErrorCode: null,
+          verifiedServerCursor: serverCursor,
+          lastSyncedAt: new Date().toISOString()
+        };
+        metadata.put(next);
+        read(metadata.get(key), (saved) => {
+          verify(saved, next, "finalisasi sinkronisasi");
+          finish(saved);
+        });
+      });
+    });
+  });
+}
+
+export function recordSyncStatus(workspaceId, status, lastErrorCode = null, leaseToken, retryable = null) {
+  if (status === "synced") throw new Error("Gunakan finalisasi cursor untuk menandai workspace tersinkron.");
+  return syncTransaction(["metadata"], workspaceId, leaseToken, (tx, read, finish) => {
     const store = tx.objectStore("metadata");
     const key = syncKey(workspaceId);
     read(store.get(key), (sync) => {
-      const next = { ...(sync ?? { key, workspaceId, serverCursor: null, serverRevisions: {} }), status, lastErrorCode };
+      const next = {
+        ...(sync ?? { key, workspaceId, serverCursor: null, serverRevisions: {} }),
+        status,
+        lastErrorCode,
+        retryable
+      };
       store.put(next);
       read(store.get(key), (saved) => {
         verify(saved, next, "status sinkronisasi");
@@ -664,9 +786,9 @@ export function recordSyncStatus(workspaceId, status, lastErrorCode = null) {
   });
 }
 
-export function recordSyncConflict(workspaceId, conflict) {
+export function recordSyncConflict(workspaceId, conflict, leaseToken) {
   if (!conflict?.id || typeof conflict.id !== "string") throw new Error("ID konflik sinkronisasi tidak valid.");
-  return transaction(["workspaces", "metadata", "outbox", "recovery"], "readwrite", (tx, read, finish) => {
+  return syncTransaction(["workspaces", "metadata", "outbox", "recovery"], workspaceId, leaseToken, (tx, read, finish) => {
     const metadata = tx.objectStore("metadata");
     const key = syncKey(workspaceId);
     read(metadata.get(key), (sync) => {
@@ -682,6 +804,9 @@ export function recordSyncConflict(workspaceId, conflict) {
             localOperations,
             serverVersion: conflict.serverVersion ?? null,
             serverChanges: conflict.serverChanges ?? null,
+            request: conflict.request ?? null,
+            serverCursorAtDetection: conflict.serverCursorAtDetection ??
+              conflict.serverChanges?.at(-1)?.serverCursor ?? null,
             recordedAt: new Date().toISOString(),
             purpose: "cloud-sync-conflict"
           };
@@ -711,6 +836,66 @@ export function recordSyncConflict(workspaceId, conflict) {
   });
 }
 
+export function refreshSyncConflictReview(workspaceId, conflictId, {
+  serverVersion,
+  serverChanges,
+  serverCursorAtDetection
+} = {}, leaseToken) {
+  return syncTransaction(["workspaces", "metadata", "outbox", "recovery"], workspaceId, leaseToken,
+    (tx, read, finish) => {
+      const metadata = tx.objectStore("metadata");
+      const key = syncKey(workspaceId);
+      read(metadata.get(key), (sync) => {
+        const index = sync?.conflicts?.findIndex((item) => item.id === conflictId) ?? -1;
+        if (index < 0) throw new Error("Konflik sinkronisasi tidak ditemukan.");
+        const recoveryKey = `${key}:conflict:${conflictId}`;
+        read(tx.objectStore("recovery").get(recoveryKey), (recovery) => {
+          if (!recovery) throw new Error("Snapshot konflik tidak ditemukan.");
+          read(tx.objectStore("workspaces").get(workspaceId), (record) => {
+            const current = getRequiredState(record);
+            read(tx.objectStore("outbox").index("workspaceStatus").getAll([workspaceId, "pending"]), (pending) => {
+              const localChanged = current._storageRevision !== recovery.localState?._storageRevision;
+              const remoteChanged = serverVersion !== undefined
+                ? JSON.stringify(serverVersion) !== JSON.stringify(recovery.serverVersion)
+                : serverChanges !== undefined &&
+                  JSON.stringify(serverChanges) !== JSON.stringify(recovery.serverChanges);
+              const needsReview = localChanged || remoteChanged;
+              const nextRecovery = {
+                ...recovery,
+                localStateAtDetection: recovery.localStateAtDetection ?? recovery.localState,
+                serverVersionAtDetection: recovery.serverVersionAtDetection ?? recovery.serverVersion,
+                serverChangesAtDetection: recovery.serverChangesAtDetection ?? recovery.serverChanges,
+                localState: current,
+                localOperationsAtReview: pending,
+                ...(serverVersion !== undefined ? { serverVersion } : {}),
+                ...(serverChanges !== undefined ? { serverChanges } : {}),
+                serverCursorAtDetection
+              };
+              const summaries = [...sync.conflicts];
+              summaries[index] = {
+                ...summaries[index],
+                needsReview,
+                reviewRevision: current._storageRevision,
+                reviewServerCursor: serverCursorAtDetection
+              };
+              const nextSync = { ...sync, conflicts: summaries, status: "conflict" };
+              const recoveryStore = tx.objectStore("recovery");
+              recoveryStore.put(nextRecovery);
+              metadata.put(nextSync);
+              read(recoveryStore.get(recoveryKey), (savedRecovery) => {
+                verify(savedRecovery, nextRecovery, "snapshot peninjauan konflik");
+                read(metadata.get(key), (saved) => {
+                  verify(saved, nextSync, "peninjauan ulang konflik");
+                  finish({ needsReview, sync: saved, state: current, pendingCount: pending.length });
+                });
+              });
+            });
+          });
+        });
+      });
+    });
+}
+
 function replaceStateRecord(state, collectionName, recordId, payload, deleted) {
   if (collectionName === "academicContext") {
     if (!["activeAcademicYearId", "activeSemesterId"].includes(recordId) ||
@@ -736,84 +921,130 @@ function replaceStateRecord(state, collectionName, recordId, payload, deleted) {
   else collection.push(next);
 }
 
-export function resolvePushSyncConflict(workspaceId, conflictId, choice) {
+export function resolvePushSyncConflict(workspaceId, conflictId, choice, leaseToken) {
   if (!["local", "server"].includes(choice)) throw new Error("Pilihan resolusi konflik tidak valid.");
-  return transaction(["workspaces", "metadata", "outbox", "recovery"], "readwrite", (tx, read, finish) => {
+  return syncTransaction(["workspaces", "metadata", "outbox", "recovery"], workspaceId, leaseToken, (tx, read, finish) => {
     const metadata = tx.objectStore("metadata");
     const key = syncKey(workspaceId);
     read(metadata.get(key), (sync) => {
       const summary = sync?.conflicts?.find((item) => item.id === conflictId);
       if (!sync || summary?.kind !== "push") throw new Error("Konflik push tidak ditemukan.");
+      if (summary.needsReview) throw new Error("Konflik push harus ditinjau ulang sebelum resolusi.");
       const recoveryKey = `${key}:conflict:${conflictId}`;
       read(tx.objectStore("recovery").get(recoveryKey), (recovery) => {
-        if (!recovery?.localOperations?.length || !Array.isArray(recovery.serverVersion)) {
+        if (!recovery?.localOperations?.length || !Array.isArray(recovery.serverVersion) ||
+            !recovery.localState) {
           throw new Error("Versi konflik lokal dan server tidak lengkap.");
         }
         read(tx.objectStore("workspaces").get(workspaceId), (record) => {
           const current = getRequiredState(record);
+          read(tx.objectStore("outbox").index("workspaceStatus").getAll([workspaceId, "pending"]), (pending) => {
+            if (current._storageRevision !== recovery.localState._storageRevision) {
+              const nextRecovery = {
+                ...recovery,
+                localStateAtDetection: recovery.localStateAtDetection ?? recovery.localState,
+                localState: current,
+                localOperationsAtReview: pending,
+                reviewRevision: current._storageRevision
+              };
+              const summaries = sync.conflicts.map((item) => item.id === conflictId
+                ? { ...item, needsReview: true, reviewRevision: current._storageRevision }
+                : item);
+              const nextSync = { ...sync, conflicts: summaries, status: "conflict" };
+              const recoveryStore = tx.objectStore("recovery");
+              recoveryStore.put(nextRecovery);
+              metadata.put(nextSync);
+              read(recoveryStore.get(recoveryKey), (savedRecovery) => {
+                verify(savedRecovery, nextRecovery, "snapshot peninjauan konflik push");
+                read(metadata.get(key), (saved) => {
+                  verify(saved, nextSync, "peninjauan ulang konflik push");
+                  finish({ needsReview: true, sync: saved, state: current, pendingCount: pending.length });
+                });
+              });
+              return;
+            }
           const oldOperations = recovery.localOperations;
-          const operationIds = new Set(oldOperations.map((entry) => entry.operationId));
           const conflicts = new Map(recovery.serverVersion.map((item) => [
             revisionKey(item.collectionName, item.recordId), item
           ]));
           const revisions = { ...(sync.serverRevisions ?? {}) };
           const state = JSON.parse(JSON.stringify(current));
-          const replacementOperations = [];
-          for (const entry of oldOperations) {
-            const recordKey = revisionKey(entry.collectionName, entry.recordId);
-            const conflict = conflicts.get(recordKey);
-            if (conflict) {
-              const revision = conflict.currentServerRevision;
-              if (revision === null) delete revisions[recordKey];
-              else if (Number.isSafeInteger(revision) && revision > 0) {
-                revisions[recordKey] = { revision, deleted: conflict.deleted === true };
-              } else {
-                throw new Error("Revisi server pada konflik tidak valid.");
-              }
-              if (choice === "server") {
-                replaceStateRecord(state, entry.collectionName, entry.recordId,
-                  conflict.currentPayload, conflict.deleted === true);
-                continue;
-              }
-            }
-            if (choice === "local" && conflict) {
-              const version = revisions[recordKey];
-              if (entry.operation === "delete") {
-                if (!version || version.deleted) continue;
-                replacementOperations.push({ ...entry, operation: "delete" });
-              } else if (!version) {
-                replacementOperations.push({ ...entry, operation: "create" });
-              } else {
-                replacementOperations.push({
-                  ...entry,
-                  operation: version.deleted ? "restore" : "update"
-                });
-              }
+          const conflictKeys = new Set(conflicts.keys());
+          const originalGroupIds = new Set(oldOperations.map((entry) => entry.mutationGroupId));
+          for (const conflict of conflicts.values()) {
+            const recordKey = revisionKey(conflict.collectionName, conflict.recordId);
+            const revision = conflict.currentServerRevision;
+            if (revision === null) delete revisions[recordKey];
+            else if (Number.isSafeInteger(revision) && revision > 0) {
+              revisions[recordKey] = { revision, deleted: conflict.deleted === true };
             } else {
-              replacementOperations.push(entry);
+              throw new Error("Revisi server pada konflik tidak valid.");
+            }
+            if (choice === "server") {
+              replaceStateRecord(state, conflict.collectionName, conflict.recordId,
+                conflict.currentPayload, conflict.deleted === true);
             }
           }
-          const nextState = choice === "server" && replacementOperations.length !== oldOperations.length
+          const groupsToRewrite = new Set(originalGroupIds);
+          for (const entry of pending) {
+            if (conflictKeys.has(revisionKey(entry.collectionName, entry.recordId))) {
+              groupsToRewrite.add(entry.mutationGroupId);
+            }
+          }
+          const rewritten = [];
+          const removedIds = new Set();
+          const pendingRequests = { ...(sync.pendingRequests ?? {}) };
+          for (const groupId of groupsToRewrite) {
+            const groupEntries = pending.filter((entry) => entry.mutationGroupId === groupId)
+              .sort((left, right) =>
+                Number(left.operationId.slice(groupId.length + 1)) -
+                Number(right.operationId.slice(groupId.length + 1)));
+            for (const entry of groupEntries) removedIds.add(entry.operationId);
+            const survivors = [];
+            for (const entry of groupEntries) {
+              const recordKey = revisionKey(entry.collectionName, entry.recordId);
+              const conflict = conflicts.get(recordKey);
+              if (choice === "server" && conflict) continue;
+              if (choice === "local" && conflict) {
+                const version = revisions[recordKey];
+                if (entry.operation === "delete" && (!version || version.deleted)) continue;
+                let operation = entry.operation;
+                if (entry.operation !== "delete") {
+                  operation = !version ? "create" : version.deleted ? "restore" : "update";
+                }
+                survivors.push({ ...entry, operation });
+              } else {
+                survivors.push(entry);
+              }
+            }
+            delete pendingRequests[groupId];
+            if (survivors.length) {
+              const replacementGroupId = createId("mutation-resolution");
+              rewritten.push(...survivors.map((entry, index) => ({
+                ...entry,
+                operationId: `${replacementGroupId}:${index}`,
+                mutationGroupId: replacementGroupId,
+                status: "pending"
+              })));
+            }
+          }
+          const stateChanged = JSON.stringify(state) !== JSON.stringify(current);
+          const nextState = stateChanged
             ? { ...state, _storageRevision: current._storageRevision + 1, updatedAt: new Date().toISOString() }
-            : state;
-          if (nextState !== state) validateState(nextState);
-          const groupId = replacementOperations.length ? createId("mutation-resolution") : null;
-          const rewritten = replacementOperations.map((entry, index) => ({
-            ...entry,
-            operationId: `${groupId}:${index}`,
-            mutationGroupId: groupId,
-            status: "pending"
-          }));
+            : current;
+          if (stateChanged) validateState(nextState);
           const remainingConflicts = sync.conflicts.filter((item) => item.id !== conflictId);
           const nextSync = {
             ...sync,
+            pendingRequests,
             serverRevisions: revisions,
             conflicts: remainingConflicts,
             status: remainingConflicts.length ? "conflict" : "pending",
-            lastErrorCode: remainingConflicts.length ? "SYNC_CONFLICT" : null
+            lastErrorCode: remainingConflicts.length ? "SYNC_CONFLICT" : null,
+            retryable: false
           };
           const saveResolution = () => {
-            for (const entry of oldOperations) tx.objectStore("outbox").delete(entry.operationId);
+            for (const operationId of removedIds) tx.objectStore("outbox").delete(operationId);
             for (const entry of rewritten) tx.objectStore("outbox").add(entry);
             metadata.put(nextSync);
             const saveSync = () => {
@@ -824,7 +1055,7 @@ export function resolvePushSyncConflict(workspaceId, conflictId, choice) {
                 });
               });
             };
-            if (nextState !== state) {
+            if (stateChanged) {
               verifyWorkspace(tx, read, { ...record, state: nextState, updatedAt: nextState.updatedAt }, () => {
                 read(metadata.get(workspaceKey(workspaceId)), (marker) => {
                   if (!marker?.completed || marker.revision !== current._storageRevision) {
@@ -838,8 +1069,6 @@ export function resolvePushSyncConflict(workspaceId, conflictId, choice) {
               saveSync();
             }
           };
-          read(tx.objectStore("recovery").get(recoveryKey), (savedRecovery) => {
-            if (!savedRecovery || !operationIds.size) throw new Error("Snapshot pemulihan konflik tidak ditemukan.");
             saveResolution();
           });
         });
@@ -848,8 +1077,8 @@ export function resolvePushSyncConflict(workspaceId, conflictId, choice) {
   });
 }
 
-export function resolveInitialSyncUsingCloud(workspaceId, conflictId = "initial-workspace-conflict") {
-  return transaction(["workspaces", "metadata", "outbox", "recovery"], "readwrite", (tx, read, finish) => {
+export function resolveInitialSyncUsingCloud(workspaceId, conflictId = "initial-workspace-conflict", leaseToken) {
+  return syncTransaction(["workspaces", "metadata", "outbox", "recovery"], workspaceId, leaseToken, (tx, read, finish) => {
     const metadata = tx.objectStore("metadata");
     const outbox = tx.objectStore("outbox");
     const syncKeyValue = syncKey(workspaceId);
@@ -908,16 +1137,17 @@ export function resolveInitialSyncUsingCloud(workspaceId, conflictId = "initial-
   });
 }
 
-export function resolvePullSyncConflict(workspaceId, conflictId, choice) {
+export function resolvePullSyncConflict(workspaceId, conflictId, choice, leaseToken) {
   if (!["local", "server"].includes(choice)) throw new Error("Pilihan resolusi konflik tidak valid.");
-  return transaction(["workspaces", "metadata", "outbox", "recovery"], "readwrite", (tx, read, finish) => {
+  return syncTransaction(["workspaces", "metadata", "outbox", "recovery"], workspaceId, leaseToken, (tx, read, finish) => {
     const metadata = tx.objectStore("metadata");
     const key = syncKey(workspaceId);
     read(metadata.get(key), (sync) => {
       const summary = sync?.conflicts?.find((item) => item.id === conflictId);
-      if (!sync || summary?.kind !== "pull" || !Number.isSafeInteger(sync.serverCursor)) {
+    if (!sync || summary?.kind !== "pull" || !Number.isSafeInteger(sync.serverCursor)) {
         throw new Error("Konflik pull tidak ditemukan.");
       }
+    if (summary.needsReview) throw new Error("Konflik pull harus ditinjau ulang sebelum resolusi.");
       const recoveryKey = `${key}:conflict:${conflictId}`;
       read(tx.objectStore("recovery").get(recoveryKey), (recovery) => {
         if (!Array.isArray(recovery?.serverChanges) || !recovery.serverChanges.length) {
@@ -925,6 +1155,32 @@ export function resolvePullSyncConflict(workspaceId, conflictId, choice) {
         }
         read(tx.objectStore("workspaces").get(workspaceId), (record) => {
           const current = getRequiredState(record);
+          if (current._storageRevision !== recovery.localState?._storageRevision) {
+            read(tx.objectStore("outbox").index("workspaceStatus").getAll([workspaceId, "pending"]), (pending) => {
+              const nextRecovery = {
+                ...recovery,
+                localStateAtDetection: recovery.localStateAtDetection ?? recovery.localState,
+                localState: current,
+                localOperationsAtReview: pending,
+                reviewRevision: current._storageRevision
+              };
+              const summaries = sync.conflicts.map((item) => item.id === conflictId
+                ? { ...item, needsReview: true, reviewRevision: current._storageRevision }
+                : item);
+              const nextSync = { ...sync, conflicts: summaries, status: "conflict" };
+              const recoveryStore = tx.objectStore("recovery");
+              recoveryStore.put(nextRecovery);
+              metadata.put(nextSync);
+              read(recoveryStore.get(recoveryKey), (savedRecovery) => {
+                verify(savedRecovery, nextRecovery, "snapshot peninjauan konflik pull");
+                read(metadata.get(key), (saved) => {
+                  verify(saved, nextSync, "peninjauan ulang konflik pull");
+                  finish({ needsReview: true, sync: saved, state: current, pendingCount: pending.length });
+                });
+              });
+            });
+            return;
+          }
           const state = JSON.parse(JSON.stringify(current));
           const changes = recovery.serverChanges;
           const touched = new Set(changes.map((change) => revisionKey(change.collectionName, change.recordId)));
@@ -1120,9 +1376,9 @@ export function releaseWorkspaceSyncLease(workspaceId, token) {
   });
 }
 
-export function applyRemoteMutationGroup(workspaceId, changes, expectedCursor) {
+export function applyRemoteMutationGroup(workspaceId, changes, expectedCursor, leaseToken, serverCursorAtDetection) {
   if (!Array.isArray(changes) || !changes.length) throw new Error("Grup perubahan cloud kosong.");
-  return transaction(["workspaces", "metadata", "outbox", "recovery"], "readwrite", (tx, read, finish) => {
+  return syncTransaction(["workspaces", "metadata", "outbox", "recovery"], workspaceId, leaseToken, (tx, read, finish) => {
     const metadata = tx.objectStore("metadata");
     const key = syncKey(workspaceId);
     read(metadata.get(key), (sync) => {
@@ -1149,6 +1405,7 @@ export function applyRemoteMutationGroup(workspaceId, changes, expectedCursor) {
               localState: current,
               localOperations: localConflicts,
               serverChanges: changes,
+              serverCursorAtDetection: serverCursorAtDetection ?? changes.at(-1).serverCursor,
               recordedAt: new Date().toISOString(),
               purpose: "cloud-sync-conflict"
             };
@@ -1247,8 +1504,8 @@ export function applyRemoteMutationGroup(workspaceId, changes, expectedCursor) {
   });
 }
 
-export function prepareInitialSyncDownload(workspaceId, remoteWorkspaceId) {
-  return transaction(["workspaces", "metadata", "recovery", "outbox"], "readwrite", (tx, read, finish) => {
+export function prepareInitialSyncDownload(workspaceId, remoteWorkspaceId, leaseToken) {
+  return syncTransaction(["workspaces", "metadata", "recovery", "outbox"], workspaceId, leaseToken, (tx, read, finish) => {
     const metadata = tx.objectStore("metadata");
     const key = syncKey(workspaceId);
     read(tx.objectStore("workspaces").get(workspaceId), (record) => {
@@ -1280,8 +1537,8 @@ export function prepareInitialSyncDownload(workspaceId, remoteWorkspaceId) {
   });
 }
 
-export function completeInitialSyncDownload(workspaceId) {
-  return transaction(["metadata"], "readwrite", (tx, read, finish) => {
+export function completeInitialSyncDownload(workspaceId, leaseToken) {
+  return syncTransaction(["metadata"], workspaceId, leaseToken, (tx, read, finish) => {
     const metadata = tx.objectStore("metadata");
     const key = syncKey(workspaceId);
     read(metadata.get(key), (sync) => {

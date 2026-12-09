@@ -2507,7 +2507,8 @@ async function openAccountWorkspace(candidate, { checkOffer = true } = {}) {
         lastSyncedAt: syncMetadata.lastSyncedAt ?? null,
         conflictCount: syncMetadata.conflicts?.length ?? 0,
         conflicts: syncMetadata.conflicts ?? [],
-        lastErrorCode: syncMetadata.lastErrorCode ?? null
+        lastErrorCode: syncMetadata.lastErrorCode ?? null,
+        retryable: syncMetadata.retryable ?? false
       };
     } else {
       cloudSyncStatus = { status: "pending", pendingCount, lastSyncedAt: null };

@@ -174,6 +174,12 @@ export function renderSettingsScreen(state, actions, options = {}) {
           const resolvableConflicts = (sync.conflicts ?? []).filter((conflict) =>
             conflict.kind === "push" || conflict.kind === "pull");
           for (const conflict of resolvableConflicts) {
+            if (conflict.needsReview) {
+              account.append(createElement(
+                "p", "screen-copy sync-conflict-review",
+                "Data lokal atau cloud berubah sejak konflik terakhir ditampilkan. Tinjau ulang versi terbaru sebelum memilih resolusi."
+              ));
+            }
             const choices = createElement("div", "sync-actions");
             const resolve = (choice) => {
               keepLocal.disabled = true;
