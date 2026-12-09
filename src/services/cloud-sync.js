@@ -749,7 +749,10 @@ export function createCloudSync({
         if (/Kunci sinkronisasi/.test(statusError?.message ?? "")) return lastStatus;
         throw statusError;
       }
-      publish(online() ? "failed" : "offline", saved);
+      publish(online() ? "failed" : "offline", {
+        ...saved,
+        pendingCount: (await getOutboxEntries(workspaceId)).length
+      });
       if (retryable) scheduleRetry();
       return lastStatus;
     } finally {

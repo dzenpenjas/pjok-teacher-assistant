@@ -575,6 +575,7 @@ test("initial upload requires consent and lost push response retries with stable
     const pending = await getOutboxEntries(workspaceId);
     const operationIds = pending.map((entry) => entry.operationId);
     assert.equal((await sync.sync()).status, "failed");
+    assert.equal(sync.getStatus().pendingCount, 1);
     assert.deepEqual((await getOutboxEntries(workspaceId)).map((entry) => entry.operationId), operationIds);
     const request = await getPendingSyncMutationRequest(workspaceId, pending[0].mutationGroupId);
     assert.deepEqual(request, server.calls.find((call) => call.name === "pjok_push_mutation_group").params);
