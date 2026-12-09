@@ -1,155 +1,161 @@
-# PJOK Teacher Assistant — Academic Lifecycle & Report Architecture Standard V1 (S06)
+# PJOK Teacher Assistant — Academic Lifecycle & Report Architecture Standard V1 (S06 Targeted Correction)
 
-## 1. Objective & Scope
+## 1. Objective & Repository Hygiene
 
-Standar ini mendefinisikan arsitektur dan spesifikasi teknis untuk pengelolaan siklus hidup akademik (Academic Lifecycle) dan manajemen laporan perkembangan siswa jangka panjang (Longitudinal Report Architecture) dari Kelas 1 hingga Kelas 6 pada aplikasi PJOK Teacher Assistant.
+Dokumen ini merupakan revisi dan koreksi terarah (*targeted correction*) dari Standar Arsitektur Siklus Hidup Akademik dan Pelaporan Longitudinal (S06). Standar ini menetapkan batasan desain, kontrak data definitif, dan roadmap implementasi tanpa mengubah kode sumber aplikasi yang sedang berjalan.
 
-Tujuan utama:
-- **Identitas Permanen Siswa**: Setiap siswa memiliki `studentId` yang tidak berubah lintas tahun ajaran dan tingkat kelas.
-- **Riwayat Akademik Longitudinal**: Riwayat penilaian, kehadiran, pertumbuhan (antropometri WHO 2007), dan laporan perkembangan tersimpan utuh dan dapat diakses kembali tanpa terhapus oleh kenaikan kelas atau pergantian semester.
-- **Isolasi Laporan Berganda (Multiple Reports)**: Memungkinkan penerbitan laporan dalam semester yang sama (misalnya PTS dan STS) tanpa saling menimpa (*overwrite*).
-- **Isolasi Penilaian Utama vs Pembanding**: Memisahkan bukti asesmen utama (*primary assessment evidence*) dari asesmen pembanding historis (*comparison assessment evidence*).
-- **Kompatibilitas Cloud Sync & Offline-First**: Mendukung arsitektur *offline-first* dengan IndexedDB dan sinkronisasi atomik Supabase (S03-S05).
+- **Repository Hygiene**: Pengelolaan dependency (`package.json`, `bun.lock`) dipertahankan secara stabil tanpa menghapus pustaka utilitas pengujian yang diperlukan (`fake-indexeddb`, `@google/genai`, dll.).
+- **Zero Source Modification**: Tahap ini murni perancangan standar arsitektur dan dokumentasi spesifikasi teknis.
 
 ---
 
-## 2. Audit Existing Source & Findings
+## 2. Definitive Data Contracts
 
-Audit menyeluruh terhadap basis kode (`models.js`, `schema.js`, repositories, UI screens, `report-ai-service.js`, `growth-analysis-service.js`, dan adapter ekspor) mengonfirmasi temuan berikut:
-1. **Kombinasi Upsert Report**: Saat ini `StudentReportRepository` menggunakan kunci gabungan (`studentId`, `classId`, `academicYearId`, `semesterId`) yang menyebabkan pembuatan laporan baru dalam semester yang sama secara tidak sengaja menimpa laporan sebelumnya.
-2. **Ketiadaan Riwayat Keanggotaan Kelas**: Hubungan siswa dengan kelas saat ini bergantung langsung pada properti `classId` pada entitas siswa, sehingga mutasi kelas atau kenaikan tingkat akan mengubah state kelas saat ini tanpa riwayat penempatan masa lalu yang eksplisit.
-3. **Pencampuran Bukti Asesmen**: Belum ada pembedaan terstruktur antara asesmen yang dihitung ke dalam nilai rapor periode berjalan (*primary*) dengan asesmen historis periode sebelumnya yang digunakan sebagai bahan perbandingan (*comparison*).
-4. **Ekspor & Arsip Historis**: Excel dan PDF dihasilkan secara dinamis dari data aktif, sehingga perubahan data atau rubrik di masa depan dapat mengubah interpretasi dokumen historis yang telah diterbitkan sebelumnya.
+Untuk mendukung riwayat akademik dari Kelas 1 sampai Kelas 6 serta penerbitan laporan berganda dalam semester yang sama, kontrak data V8 diperluas secara aditif:
 
----
+### A. `studentClassMemberships` (Koleksi Baru)
+Merekam riwayat keanggotaan kelas siswa secara eksplisit lintas tahun ajaran dan semester.
+- `id` (String, Required): Format `scm-[studentId]-[classId]-[academicYearId]`.
+- `studentId` (String, Required): Referensi ke entitas siswa (`students.id`).
+- `classId` (String, Required): Referensi ke kelas (`classes.id`).
+- `academicYearId` (String, Required): Referensi ke tahun ajaran (`academicYears.id`).
+- `semesterId` (String, Required): Referensi ke semester (`semesters.id`).
+- `status` (String, Required): Enum (`active`, `promoted`, `retained`, `transferred`, `graduated`).
+- `joinedAt` (String, ISO8601): Timestamp awal keanggotaan.
+- `leftAt` (String, ISO8601 | null): Timestamp akhir keanggotaan (jika mutasi/lulus).
+- `updatedAt` (String, ISO8601): Timestamp pemutakhiran data.
 
-## 3. Academic Lifecycle Standard
+### B. `reportSeriesId` & `StudentReport` Extension
+Mencegah benturan laporan dalam semester yang sama (misalnya PTS vs STS).
+- `id` (String, Required): Identifikasi unik dokumen laporan individual.
+- `reportSeriesId` (String, Required): Identifikasi kelompok seri laporan (misal `pts-gasal-2026-3a`).
+- `studentId` (String, Required): Referensi ke siswa.
+- `classId` (String, Required): Referensi ke kelas saat laporan diterbitkan.
+- `academicYearId` (String, Required): Referensi tahun ajaran.
+- `semesterId` (String, Required): Referensi semester.
+- `reportTitle` (String, Required): Judul resmi laporan (misal "Laporan Penilaian Tengah Semester").
+- `primaryAssessmentIds` (Array<String>): Daftar ID sesi asesmen untuk kalkulasi nilai utama.
+- `comparisonAssessmentIds` (Array<String>): Daftar ID sesi asesmen untuk perbandingan historis.
+- `reportContext` (Object): Snapshot data konteks siswa dan asesmen.
+- `comparisonSnapshot` (Object): Ringkasan capaian perbandingan historis.
+- `draft` (Object): Isi narasi (`strengths`, `developing`, `teacherAction`, `parentSupport`, `growth`, `nutritionAdvice`, `teacherNote`).
+- `status` (String): Enum (`draft`, `published`, `archived`).
+- `revision` (Number): Nomor revisi inkremental (mulai dari 1).
+- `generatedAt` (String): Timestamp pembuatan draf.
+- `publishedAt` (String | null): Timestamp penerbitan resmi.
 
-Siklus hidup akademik dirancang untuk mendukung transisi berikut dengan mempertahankan `studentId` permanen:
-- **Pergantian Semester**: Transisi dari Semester 1 ke Semester 2 pada tahun ajaran yang sama; mempertahankan keanggotaan kelas, memperbarui konteks semester aktif.
-- **Kenaikan Kelas Massal / Individual**: Transisi antar tahun ajaran (misalnya Kelas 3 ke Kelas 4). Siswa direkam ke dalam kelas baru melalui tabel/koleksi relasi keanggotaan kelas historis (`studentClassMemberships`), sementara profil dasar siswa tetap utuh.
-- **Pindah Sekolah & Kelulusan**: Status siswa diperbarui menjadi `transferred` atau `graduated` (alumni), mengarsipkan seluruh riwayat tanpa menghapus data dari basis data.
-- **Prinsip Utama**: Dilarang keras menggunakan *cascade delete* destruktif untuk proses kenaikan kelas atau mutasi akademik normal.
-
----
-
-## 4. Assessment History Standard
-
-Setiap hasil asesmen mempertahankan kontrak historis yang tidak berubah:
-- Identitas siswa (`studentId`) dan sesi asesmen (`assessmentSessionId`).
-- Periode akademik (`academicYearId`, `semesterId`) dan kelas saat asesmen dilakukan (`classId`).
-- Snapshot butir soal dan rubrik historis (`itemsSnapshot`).
-- Nilai asli, hasil per butir (`itemResults`), dan catatan guru autentik (`teacherNote`).
-- Metadata metode, skala, dan arah penilaian.
-
-Perubahan definisi asesmen di masa depan tidak boleh merusak atau mengubah hasil penilaian yang telah direkam sebelumnya.
-
----
-
-## 5. Report Identity Standard (`reportSeriesId`)
-
-Untuk mengatasi benturan laporan dalam semester yang sama (PTS vs STS), diperkenalkan kontrak identitas laporan berbasis seri (`reportSeriesId`):
-- Setiap kelompok penerbitan (misalnya PTS Gasal 2026, STS Gasal 2026, Penilaian Akhir Semester) memiliki `reportSeriesId` unik.
-- Struktur data `StudentReport` diperkaya dengan:
-  - `id` (unik per dokumen laporan)
-  - `reportSeriesId` (pengelompokan jenis laporan, misal `pts-gasal-2026`)
-  - `reportTitle` (judul yang ramah dibaca, misal "Laporan Penilaian Tengah Semester Gasal")
-  - `primaryAssessmentIds` (array ID sesi asesmen untuk nilai utama)
-  - `comparisonAssessmentIds` (array ID sesi asesmen untuk perbandingan historis)
-  - `comparisonSnapshot` (snapshot ringkasan capaian sebelumnya)
-  - `status` (`draft`, `published`, `archived`)
-  - `revision` (nomor revisi inkremental)
-  - `publishedAt` (timestamp penerbitan resmi)
-
-Penerbitan laporan baru dengan `reportSeriesId` berbeda tidak akan menimpa laporan lain dalam semester yang sama.
+*Aturan Uniqueness & Idempotency*: Kombinasi `reportSeriesId` + `studentId` bersifat unik di dalam satu periode akademik. Idempotensi dijamin melalui pengecekan `operationId` pada Persistent Outbox (S02).
 
 ---
 
-## 6. Report Scoring Isolation
+## 3. Storage Compatibility & Supabase SQL Whitelist
 
-Perhitungan nilai dan narasi laporan dipisahkan secara tegas:
-1. **Primary Assessment Evidence**: Satu-satunya sumber data untuk kalkulasi nilai akhir dan status pencapaian periode berjalan.
-2. **Comparison Assessment Evidence**: Sumber data analisis perkembangan historis (misal membandingkan capaian praktik bola besar saat ini dengan semester lalu).
-3. **Historical Report Snapshot**: Konteks pendukung dari narasi laporan sebelumnya.
-
-*Aturan Ketat*: Asesmen pembanding dilarang keras masuk ke dalam rumus kalkulasi nilai rapor utama. AI Engine dilarang menghitung ulang nilai akhir; seluruh skor numerik dihitung secara deterministik oleh sistem.
+- **APP_SCHEMA_VERSION**: Dinaikkan dari v8 ke v9 secara aditif pada migrasi S06.
+- **COLLECTIONS**: 18 koleksi dasar (S01) ditambah koleksi `studentClassMemberships`.
+- **IndexedDB & LocalStorage**: IndexedDB bertindak sebagai *authoritative storage* dengan *atomic transaction* (S02), sementara LocalStorage dipertahankan sebagai cadangan *recovery reserve*.
+- **Supabase SQL Whitelist & JSONB**: Penambahan tabel baru (`student_class_memberships`) dan penambahan kolom pada tabel laporan dilakukan melalui migrasi SQL Supabase terstruktur (`supabase/migrations/`). Penambahan kolom fleksibel menggunakan tipe `JSONB` untuk payload narasi dan snapshot.
 
 ---
 
-## 7. Longitudinal Comparison Standard
+## 4. Academic Lifecycle Mechanics
 
-Untuk membandingkan kompetensi secara longitudinal lintas waktu, sistem menetapkan klasifikasi kesetaraan bukti:
-- `COMPARABLE`: Materi, indikator, skala rubrik, dan modalitas setara secara numerik.
-- `RELATED`: Berkaitan secara tema/materi tetapi memerlukan analisis kontekstual kualitatif.
-- `NOT_COMPARABLE`: Tidak setara (tidak dapat dibandingkan secara langsung).
-- `INSUFFICIENT_EVIDENCE`: Bukti tidak mencukupi.
-
-Sistem tidak boleh membuat *mapping* kompetensi fiktif secara otomatis untuk data legacy; guru diberikan opsi saran dan konfirmasi manual.
+- **Preview Kenaikan Kelas**: Antarmuka pratinjau menampilkan daftar siswa dengan status usulan kenaikan (`Promoted`, `Retained`, `Graduated`).
+- **Pindah Rombel & Mutasi**: Dicatat melalui penutupan `leftAt` pada `studentClassMemberships` lama dan pembukaan record baru dengan `classId` tujuan.
+- **Pencegahan Duplikasi & Transaksi Atomik**: Mutasi akademik dijalankan dalam transaksi atomik IndexedDB + Outbox.
+- **Perlindungan Cascade Delete**: Operasi *cascade delete* dilarang keras untuk mutasi akademik normal. Penghapusan kelas atau siswa menggunakan prinsip *soft delete* / *tombstone* guna melindungi rekam jejak historis alumni.
 
 ---
 
-## 8. AI Report Standard
+## 5. Report Archive, Draft, Publish & Revision
 
-AI Engine (berbasis `@google/genai` TypeScript SDK) tetap mempertahankan struktur komunikasi yang andal:
-`Kekuatan → Aspek yang berkembang → Tindakan guru → Dukungan orang tua`
-
-Guardrails ketat:
-- Dilarang mengarang peningkatan atau perkembangan yang tidak didukung oleh `comparisonSnapshot` dan bukti asesmen.
-- Dilarang mengubah atau menyimpulkan ulang skor nilai historis.
-- Dilarang mengirimkan PII/identitas pribadi siswa yang tidak relevan ke API Gemini.
+- **Lifecycle Laporan**: Draft (`status: draft`) dapat disunting berulang kali. Setelah diterbitkan (`status: published`), laporan dibekukan (*immutable*) dengan mencatat `publishedAt` dan hash snapshot.
+- **Revisi**: Penyuntingan pascapenerbitan memicu pembuatan draf baru dengan peningkatan nomor `revision`, sementara versi terbit sebelumnya diarsipkan ke riwayat revisi.
+- **Sumber Kebenaran (Source of Truth)**: Data nilai pada ekspor Excel (`src/services/report-score-xlsx-adapter.js`) dan PDF (`src/ui/final-report-page-builder.js`) membaca secara langsung dari snapshot data yang disetujui pada `StudentReport`, sehingga perubahan profil siswa atau rubrik di masa depan tidak mengubah dokumen historis yang telah diterbitkan.
 
 ---
 
-## 9. Report Archive & Document Standard
+## 6. Longitudinal Comparison & Score Isolation
 
-Arsip dokumen diorganisasikan secara hierarkis:
-`Tahun Ajaran → Semester → Kelas → Kelompok Laporan (Series) → Siswa`
-
-- **Snapshot Dokumen**: Ekspor Excel (`report-score-xlsx-adapter.js`) dan PDF individual/gabungan (`final-report-page-builder.js`) merekam data persis seperti saat laporan diterbitkan (`publishedAt`).
-- **Penyimpanan Berkas Final**: Dokumen final PDF/Excel dapat disimpan ke dalam private Supabase Storage dengan referensi URL terstruktur, menghindari penyimpanan data biner mentah secara berlebihan di dalam dokumen JSON sinkronisasi utama.
+- **Kontrak Identitas Kompetensi**: Butir soal dan asesmen dihubungkan dengan takonomi materi dan indikator yang stabil.
+- **Kesetaraan Rubrik**: Diklasifikasikan menjadi `COMPARABLE`, `RELATED`, `NOT_COMPARABLE`, atau `INSUFFICIENT_EVIDENCE`.
+- **Isolasi Nilai**: Asesmen pembanding (`comparisonAssessmentIds`) murni berfungsi sebagai konteks naratif perkembangan longitudinal dan dilarang masuk ke dalam rumus aritmatika skor utama (*primary evidence*).
 
 ---
 
-## 10. Backward Compatibility & Migration
+## 7. AI Engine Architecture
 
-- Migrasi bersifat *additive* dan *idempoten*.
-- Seluruh `studentId` dan laporan legacy yang sudah ada dipertahankan tanpa penghapusan.
-- Kunci indeks baru menggunakan fallback penanda legacy apabila `reportSeriesId` belum terdefinisi pada data lama.
-- Kontrak IndexedDB dan record-level sync Supabase (S04-S05) tetap selaras.
+- **Teknologi**: Menggunakan `@google/genai` TypeScript SDK (model Gemini 3.8 / 2.5 Flash) melalui *server-side proxy* atau *direct fetch* yang aman.
+- **Resilience**: Mempertahankan mekanisme *retry*, *circuit breaker*, *request pacing*, *model resolver* (S0/S0.1), serta aturan privasi ketat (penghilangan PII siswa sebelum dikirim ke model).
 
 ---
 
-## 11. Implementation Roadmap
+## 8. Implementation Roadmap (S06A.1 — S06D)
 
-Roadmap implementasi dibagi menjadi tahapan terisolasi dengan kriteria *acceptance* yang ketat:
-- **S06A.1 — Historical Data Protection**: Perlindungan read-only & snapshot pengaman data historis.
-- **S06A.2 — Academic Lifecycle**: Manajemen keanggotaan kelas longitudinal dan kenaikan kelas non-destruktif.
-- **S06B.1 — Multiple Report Identity**: Implementasi `reportSeriesId` untuk isolasi PTS, STS, dan PAS dalam semester yang sama.
-- **S06B.2 — Report Archive UI & Export**: Antarmuka arsip historis dan konsistensi ekspor PDF/Excel.
-- **S06C.1 — Competency Comparison Engine**: Mesin klasifikasi kesetaraan kompetensi (`COMPARABLE`, `RELATED`, dll).
-- **S06C.2 — Longitudinal AI Report**: Integrasi analisis perkembangan longitudinal ke dalam prompt AI Engine.
-- **S06D — Private Cloud Document & Media Storage**: Penyimpanan berkas PDF/Excel final di Supabase Storage.
+Setiap tahapan didasarkan pada audit basis kode aktual dan fungsi terkait:
+
+### S06A.1 — Historical Data Protection
+- **Scope & Dependency**: Pengamanan data historis dari penimpaan tidak sengaja.
+- **File Terdampak**: `src/storage/storage.js`, `src/storage/indexed-db-storage.js`.
+- **Fungsi Terkait**: `saveState`, `replaceState`, `verifyPersistedIntegrity`.
+- **Kontrak Data**: Validasi revisi ketat (`expectedRevision`).
+- **Migrasi**: Idempotent read-back verification.
+- **Tests & Acceptance**: Lolos `storage-s01-foundation.test.js` & `storage-s02-indexeddb.test.js`.
+- **Freeze Gate**: 100% lulus uji integritas penyimpanan offline.
+
+### S06A.2 — Academic Lifecycle
+- **Scope & Dependency**: Manajemen keanggotaan kelas longitudinal.
+- **File Terdampak**: `src/data/schema.js`, `src/repositories/student-repository.js`, `src/repositories/class-repository.js`.
+- **Fungsi Terkait**: `createStudentMembership`, `promoteClassBatch`.
+- **Kontrak Data**: `studentClassMemberships`.
+- **Migrasi**: Pembuatan keanggotaan default dari relasi `classId` existing.
+- **Tests & Acceptance**: `class-management.test.js`.
+- **Freeze Gate**: Riwayat siswa dari kelas 1-6 terpetakan tanpa duplikasi ID.
+
+### S06B.1 — Multiple Report Identity
+- **Scope & Dependency**: Isolasi penerbitan laporan berganda dalam semester yang sama (PTS, STS, PAS).
+- **File Terdampak**: `src/repositories/student-report-repository.js`, `src/ui/classes-screen.js`.
+- **Fungsi Terkait**: `saveStudentReport`, `runBatchReportGeneration`.
+- **Kontrak Data**: `reportSeriesId`, `StudentReport` extension.
+- **Migrasi**: Penambahan `reportSeriesId` default pada laporan legacy.
+- **Tests & Acceptance**: `report-batch.test.js`.
+- **Freeze Gate**: Generate PTS lalu STS tidak saling menimpa.
+
+### S06B.2 — Report Archive UI & Export
+- **Scope & Dependency**: Antarmuka arsip historis dan konsistensi ekspor Excel/PDF.
+- **File Terdampak**: `src/ui/settings-screen.js`, `src/ui/final-report-page-builder.js`, `src/services/report-score-xlsx-adapter.js`.
+- **Fungsi Terkait**: `exportData`, `createFinalReportPage`.
+- **Kontrak Data**: Published snapshot records.
+- **Migrasi**: -
+- **Tests & Acceptance**: `report-details.test.js`, `assessment-xlsx-adapter.test.js`.
+- **Freeze Gate**: Ekspor Excel dan PDF memiliki nilai akhir identik dengan laporan terbit.
+
+### S06C.1 — Competency Comparison Engine
+- **Scope & Dependency**: Mesin perbandingan kompetensi antar asesmen.
+- **File Terdampak**: `src/services/growth-analysis-service.js` (atau modul perbandingan baru).
+- **Fungsi Terkait**: `evaluateCompetencyEquivalence`.
+- **Kontrak Data**: Klasifikasi `COMPARABLE` / `RELATED` / `NOT_COMPARABLE`.
+- **Tests & Acceptance**: Unit test perbandingan kompetensi.
+- **Freeze Gate**: Asesmen pembanding terisolasi dari kalkulasi skor utama.
+
+### S06C.2 — Longitudinal AI Report
+- **Scope & Dependency**: Integrasi analisis perkembangan ke prompt AI.
+- **File Terdampak**: `src/services/report-ai-service.js`.
+- **Fungsi Terkait**: `buildReportPrompt`, `generateStudentReportWithAI`.
+- **Kontrak Data**: `comparisonSnapshot`.
+- **Tests & Acceptance**: `report-ai-service.test.js`.
+- **Freeze Gate**: Prompt AI menerima konteks perbandingan tanpa mengubah nilai historis.
+
+### S06D — Private Cloud Document & Media Storage
+- **Scope & Dependency**: Penyimpanan berkas PDF/Excel final di Supabase Storage.
+- **File Terdampak**: `src/services/cloud-sync.js`, `src/config/supabase.js`.
+- **Fungsi Terkait**: `uploadReportDocumentToCloud`.
+- **Kontrak Data**: Supabase Storage bucket URLs.
+- **Tests & Acceptance**: `cloud-sync-s05.integration.js`.
+- **Freeze Gate**: Berkas arsip tersinkronisasi aman di cloud tanpa membebani payload JSON sinkronisasi utama.
 
 ---
 
-## 12. Mandatory Acceptance Scenarios
+## 9. Constraints & Compliance
 
-1. Generate PTS lalu buat STS pada kelas dan semester yang sama tanpa menghilangkan atau menimpa data PTS.
-2. Membuka kembali arsip laporan PTS setelah STS diterbitkan.
-3. Memastikan nilai akhir STS bersih dari pengaruh asesmen pembanding.
-4. Konsistensi nilai akhir antara ekspor Excel kelas dan PDF individual.
-5. Transisi naik semester tanpa kehilangan riwayat penilaian siswa.
-6. Transisi kenaikan kelas massal tanpa membuat `studentId` baru.
-7. Proses kelulusan siswa tanpa menghapus rekam jejak historis (status alumni).
-8. Perubahan definisi/rubrik asesmen tidak mengubah hasil atau laporan historis yang sudah diterbitkan.
-9. Pemulihan cadangan data lama (backup JSON V8) berjalan sukses.
-10. Sinkronisasi arsip antarperangkat secara konsisten melalui Supabase.
-11. Resume batch tidak menduplikasi atau menimpa laporan siswa lain.
-12. Klien versi lama tetap dapat membaca struktur data baru dengan aman (*backward compatible*).
-
----
-
-## 13. Risks, Rejected Alternatives & Owner Approval Items
-
-- **Alternative Rejected**: Menggunakan penghapusan data lama (*hard delete/overwrite*) saat kenaikan kelas untuk menghemat ruang penyimpanan lokal. Alasan ditolak: Menghilangkan rekam jejak longitudinal siswa dari Kelas 1 sampai Kelas 6 yang merupakan fungsi inti aplikasi penilai guru PJOK.
-- **Approval Required**: Persetujuan *owner* terhadap penambahan tabel relasi keanggotaan kelas historis (`studentClassMemberships`) dan kolom `reportSeriesId` pada skema sinkronisasi Supabase sebelum implementasi source code dimulai.
+- **Zero Source Modification**: Sesuai instruksi, tidak ada perubahan kode sumber aplikasi (`src/`, `test/`, `server.js`, `service-worker.js`, dll.) yang dilakukan pada sesi ini. Perubahan murni pada dokumentasi standar `docs/PJOK_ACADEMIC_LIFECYCLE_AND_REPORT_STANDARD_V1.md`.
+- **Commit & Reporting**: Dokumen telah diperbarui dan siap untuk diaudit serta disetujui oleh *owner*.
