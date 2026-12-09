@@ -23,11 +23,12 @@ import {
 } from "./storage/storage.js";
 import {
   decideLegacyClaim, getLegacyClaimOffer, getWorkspaceView, getWorkspaceState,
-  initializeWorkspace, isLegacyWorkspaceClaimed, LOCAL_WORKSPACE_ID,
+  getWorkspaceSyncMetadata, initializeWorkspace, isLegacyWorkspaceClaimed, LOCAL_WORKSPACE_ID,
   migrateLocalStorageToIndexedDB, mutateWorkspace, recordWorkspaceExport
 } from "./storage/indexed-db-storage.js";
 import { supabaseConfig } from "./config/supabase.js";
 import { accountWorkspaceId, createAccountController, createSupabaseAuth } from "./services/account-auth.js";
+import { createCloudSync } from "./services/cloud-sync.js";
 import { renderAccountScreen } from "./ui/account-screen.js";
 import { clearClassWorkspaceUi } from "./ui/classes-screen.js";
 import { closeWorkspaceCamera } from "./ui/camera-modal.js";
@@ -67,6 +68,9 @@ const localWorkspaceSession = usesIndexedDB && !supabaseConfig.url && !supabaseC
 let workspaceSession = null;
 let accountCandidate = null;
 let accountAuth = null;
+let supabaseClient = null;
+let cloudSync = null;
+let cloudSyncStatus = { status: "pending", pendingCount: 0, lastSyncedAt: null };
 let accountState = null;
 let pendingChanges = 0;
 let commandEffects = null;
@@ -1855,6 +1859,14 @@ function acceptWorkspaceState(state, pendingCount) {
     appState = state;
     setIndexedReadModel(state);
     pendingChanges = pendingCount;
+    cloudSyncStatus = { ...cloudSyncStatus, pendingCount };
+    if (workspaceSession?.identity && accountState) {
+      accountState = {
+        ...accountState,
+        sync: cloudSyncStatus,
+        syncSummary: Object.fromEntries(Object.values(COLLECTIONS).map((name) => [name, state[name].length]))
+      };
+    }
   }
 }
 
@@ -1885,12 +1897,32 @@ async function restoreWorkspace(text, expectedRevision, lease) {
   });
   assertWorkspaceSession(lease);
   acceptWorkspaceState(result.state, result.pendingCount);
+  cloudSync?.schedule();
   return { success: true, state: result.state };
 }
 
 function showToast(message, duration) {
   if (commandEffects) commandEffects.toasts.push([message, duration]);
   else showImmediateToast(message, duration);
+}
+
+async function copySyncDiagnostics() {
+  const diagnostics = {
+    status: cloudSyncStatus.status,
+    pendingCount: pendingChanges,
+    lastSyncedAt: cloudSyncStatus.lastSyncedAt ?? null,
+    online: navigator.onLine !== false,
+    errorCode: cloudSyncStatus.lastErrorCode ?? null,
+    conflictCount: cloudSyncStatus.conflictCount ?? 0
+  };
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(diagnostics, null, 2));
+    showToast("Diagnostik sinkronisasi aman disalin.", 2500);
+    return { success: true };
+  } catch {
+    showToast("Diagnostik tidak dapat disalin pada perangkat ini.", 3000);
+    return { success: false };
+  }
 }
 
 async function runWorkspaceCommand(name, command, args, lease) {
@@ -1915,6 +1947,7 @@ async function runWorkspaceCommand(name, command, args, lease) {
     }, { workspaceId: lease.workspaceId, signal: lease.controller.signal });
     assertWorkspaceSession(lease);
     acceptWorkspaceState(result.state, result.pendingCount);
+    if (result.committed) cloudSync?.schedule();
     if (effects.selection) ({ activeModalStudentId, explicitSessionId } = effects.selection);
     if (effects.render) renderApp();
     for (const [message, duration] of effects.toasts) showToast(message, duration);
@@ -1948,6 +1981,13 @@ function createAppActions(sessionContext = {}, lease = workspaceSession) {
     exportData: () => exportData(lease),
     importData: (content) => importData(content, lease),
     logout: lease?.identity ? () => isWorkspaceSession(lease) && accountAuth.signOut() : undefined,
+    syncNow: lease?.identity ? () => cloudSync?.sync() : undefined,
+    consentInitialUpload: lease?.identity ? () => cloudSync?.consentInitialUpload() : undefined,
+    resolveSyncConflict: lease?.identity ? (conflictId, choice) => cloudSync?.resolveConflict(conflictId, choice) : undefined,
+    resolveInitialSyncUsingCloud: lease?.identity
+      ? (conflictId) => cloudSync?.resolveInitialConflictUsingCloud(conflictId)
+      : undefined,
+    copySyncDiagnostics: lease?.identity ? () => copySyncDiagnostics() : undefined,
     workspaceSignal: lease?.controller.signal,
     atomicAssessmentSetup: usesIndexedDB
   };
@@ -2416,6 +2456,9 @@ function registerServiceWorker() {
 }
 
 function clearWorkspaceSession() {
+  cloudSync?.dispose();
+  cloudSync = null;
+  cloudSyncStatus = { status: "pending", pendingCount: 0, lastSyncedAt: null };
   workspaceSession?.controller.abort();
   accountCandidate?.controller.abort();
   workspaceSession = null;
@@ -2455,10 +2498,55 @@ async function openAccountWorkspace(candidate, { checkOffer = true } = {}) {
     }
     const { state, pendingCount } = await getWorkspaceView(workspaceId);
     assertActive();
+    const syncMetadata = await getWorkspaceSyncMetadata(workspaceId);
+    assertActive();
+    if (syncMetadata) {
+      cloudSyncStatus = {
+        status: syncMetadata.status ?? "pending",
+        pendingCount,
+        lastSyncedAt: syncMetadata.lastSyncedAt ?? null,
+        conflictCount: syncMetadata.conflicts?.length ?? 0,
+        conflicts: syncMetadata.conflicts ?? [],
+        lastErrorCode: syncMetadata.lastErrorCode ?? null,
+        retryable: syncMetadata.retryable ?? false
+      };
+    } else {
+      cloudSyncStatus = { status: "pending", pendingCount, lastSyncedAt: null };
+    }
     workspaceSession = { workspaceId, identity, controller: candidate.controller };
-    accountState = identity;
+    cloudSync = createCloudSync({
+      client: supabaseClient,
+      workspaceId,
+      signal: candidate.controller.signal,
+      initialStatus: cloudSyncStatus,
+      isActive: () => isWorkspaceSession(workspaceSession) && workspaceSession.workspaceId === workspaceId,
+      onRemoteState(state, pendingCount) {
+        if (!isWorkspaceSession(workspaceSession) || workspaceSession.workspaceId !== workspaceId) return;
+        acceptWorkspaceState(state, pendingCount);
+        renderApp();
+      },
+      onStatus(status) {
+        if (!isWorkspaceSession(workspaceSession) || workspaceSession.workspaceId !== workspaceId) return;
+        cloudSyncStatus = status;
+        accountState = { ...workspaceSession.identity, sync: status, syncSummary: accountState?.syncSummary };
+        renderApp();
+        if (status.status === "initial-consent-required") {
+          void getWorkspaceState(workspaceId).then((localState) => {
+            if (!isWorkspaceSession(workspaceSession) || workspaceSession.workspaceId !== workspaceId || !localState) return;
+            accountState = {
+              ...workspaceSession.identity,
+              sync: cloudSyncStatus,
+              syncSummary: Object.fromEntries(Object.values(COLLECTIONS).map((name) => [name, localState[name].length]))
+            };
+            renderApp();
+          });
+        }
+      }
+    });
+    accountState = { ...identity, sync: cloudSyncStatus };
     acceptWorkspaceState(state, pendingCount);
     renderApp();
+    void cloudSync.sync();
   } catch (error) {
     if (accountCandidate !== candidate || !accountAuth.allows(identity)) return;
     accountState = { ...identity, status: "workspace-error", message: formatSafeStartupError(error) };
@@ -2472,8 +2560,9 @@ function handleAccountChange(identity) {
     if (workspaceSession) {
       const changed = accountState?.status !== identity.status || accountState?.email !== identity.email;
       workspaceSession.identity = identity;
-      accountState = identity;
+      accountState = { ...identity, sync: cloudSyncStatus };
       if (changed) renderApp();
+      if (identity.status === "authenticated-online") cloudSync?.schedule(0);
     }
     return;
   }
@@ -2553,9 +2642,13 @@ async function startIndexedStorage() {
       accountAuth = createAccountController({
         ...configuredAuth, storage: window.localStorage, onChange: handleAccountChange
       });
+      supabaseClient = configuredAuth.client;
       window.addEventListener("storage", (event) => accountAuth.handleStorageChange(event.key));
       window.addEventListener("online", () => void accountAuth.restore());
-      window.addEventListener("offline", () => void accountAuth.restore());
+      window.addEventListener("offline", () => {
+        void accountAuth.restore();
+        void cloudSync?.sync();
+      });
       window.setInterval(() => {
         if (accountCandidate) void accountAuth.restore();
       }, 60_000);
@@ -2573,6 +2666,11 @@ async function startIndexedStorage() {
     window.addEventListener("focus", () => {
       if (accountCandidate) void accountAuth.restore();
       void refreshIndexedReadModel();
+      cloudSync?.schedule(0);
+    });
+    window.addEventListener("pageshow", () => cloudSync?.schedule(0));
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") cloudSync?.schedule(0);
     });
   } catch (error) {
     // Once account authentication is configured, diagnostics never offer the legacy raw data.
@@ -2606,7 +2704,10 @@ async function refreshIndexedReadModel() {
 export const storageInitialization = usesIndexedDB ? startIndexedStorage() : Promise.resolve();
 
 if (typeof window !== "undefined") {
-  window.addEventListener("online", () => renderApp());
+  window.addEventListener("online", () => {
+    renderApp();
+    cloudSync?.schedule(0);
+  });
   window.addEventListener("offline", () => renderApp());
 
   if (!usesIndexedDB && !startupIssue && initialStorageLoad.status === "ok" && initialStorageLoad.needsMigration) {

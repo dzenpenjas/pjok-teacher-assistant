@@ -72,12 +72,95 @@ test("unavailable IndexedDB and a blocked upgrade report errors", async () => {
   globalThis.indexedDB = factory;
   const first = await openPjokDatabase();
   first.onversionchange = null;
-  globalThis.indexedDB = { open: (name) => factory.open(name, 3) };
+  globalThis.indexedDB = { open: (name) => factory.open(name, first.version + 1) };
   try {
     await assert.rejects(openPjokDatabase(), /diblokir/i);
   } finally {
     first.close();
     globalThis.indexedDB = factory;
+  }
+});
+
+test("v2 to v3 upgrade preserves workspace data, outbox entries, and recovery snapshots", async () => {
+  const factory = globalThis.indexedDB;
+  const current = await openPjokDatabase();
+  const databaseName = current.name;
+  current.close();
+  await new Promise((resolve, reject) => {
+    const request = factory.deleteDatabase(databaseName);
+    request.onsuccess = resolve;
+    request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(new Error("Fixture database deletion was blocked."));
+  });
+
+  const originalState = {
+    ...createInitialState(),
+    _storageRevision: 12,
+    schools: [{ id: "school-v2", name: "Migration fixture" }]
+  };
+  const workspace = { id: "teacher-v2", state: originalState, updatedAt: "2026-12-09T00:00:00.000Z" };
+  const outboxEntry = {
+    operationId: "migration-group:0",
+    mutationGroupId: "migration-group",
+    workspaceId: workspace.id,
+    status: "pending",
+    localRevision: originalState._storageRevision,
+    collectionName: "schools",
+    recordId: "school-v2",
+    operation: "create",
+    payload: originalState.schools[0]
+  };
+  const recoverySnapshot = {
+    key: "teacher-v2:recovery",
+    state: originalState,
+    recordedAt: "2026-12-09T00:00:00.000Z",
+    purpose: "migration-test"
+  };
+  const legacyDb = await new Promise((resolve, reject) => {
+    const request = factory.open(databaseName, 2);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      db.createObjectStore("workspaces", { keyPath: "id" });
+      const outbox = db.createObjectStore("outbox", { keyPath: "operationId" });
+      outbox.createIndex("status", "status");
+      outbox.createIndex("workspaceId", "workspaceId");
+      outbox.createIndex("workspaceStatus", ["workspaceId", "status"]);
+      db.createObjectStore("metadata", { keyPath: "key" });
+      db.createObjectStore("recovery", { keyPath: "key" });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const seed = legacyDb.transaction(["workspaces", "outbox", "recovery"], "readwrite");
+  seed.objectStore("workspaces").put(workspace);
+  seed.objectStore("outbox").put(outboxEntry);
+  seed.objectStore("recovery").put(recoverySnapshot);
+  await new Promise((resolve, reject) => {
+    seed.oncomplete = resolve;
+    seed.onabort = () => reject(seed.error ?? new Error("v2 fixture transaction aborted."));
+    seed.onerror = () => reject(seed.error);
+  });
+  legacyDb.close();
+
+  const upgraded = await openPjokDatabase();
+  try {
+    assert.equal(upgraded.version, 3);
+    assert.ok(upgraded.transaction("outbox").objectStore("outbox").indexNames.contains("workspaceStatus"));
+    const tx = upgraded.transaction(["workspaces", "outbox", "recovery"], "readonly");
+    const read = (request) => new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const [savedWorkspace, savedOutbox, savedRecovery] = await Promise.all([
+      read(tx.objectStore("workspaces").get(workspace.id)),
+      read(tx.objectStore("outbox").get(outboxEntry.operationId)),
+      read(tx.objectStore("recovery").get(recoverySnapshot.key))
+    ]);
+    assert.deepEqual(savedWorkspace, workspace);
+    assert.deepEqual(savedOutbox, outboxEntry);
+    assert.deepEqual(savedRecovery, recoverySnapshot);
+  } finally {
+    upgraded.close();
   }
 });
 

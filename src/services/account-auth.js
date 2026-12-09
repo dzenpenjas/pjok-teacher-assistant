@@ -26,7 +26,7 @@ export function createSupabaseAuth(config, sdk = globalThis.supabase) {
       autoRefreshToken: true
     }
   });
-  return { auth: client.auth, storageKey };
+  return { auth: client.auth, client, storageKey };
 }
 
 function networkFailure(error) {

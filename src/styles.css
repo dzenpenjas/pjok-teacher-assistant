@@ -5971,3 +5971,18 @@ textarea {
 .account-form > button {
   justify-self: start;
 }
+
+.sync-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.sync-status {
+  font-weight: 600;
+}
+
+.sync-data-summary {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+}

@@ -102,6 +102,122 @@ export function renderSettingsScreen(state, actions, options = {}) {
           ? "Terautentikasi · Online"
           : state.account.message;
       account.append(createElement("p", "screen-copy", label));
+      if (state.account.sync) {
+        const sync = state.account.sync;
+        const labels = {
+          synced: "Tersinkron",
+          syncing: "Menyinkronkan",
+          offline: "Offline · perubahan tersimpan lokal",
+          pending: "Menunggu sinkronisasi",
+          conflict: "Konflik · perubahan dipertahankan",
+          "initial-conflict": "Perlu pilihan pemulihan awal",
+          "initial-consent-required": "Persetujuan unggah awal diperlukan",
+          failed: "Sinkronisasi gagal"
+        };
+        account.append(createElement(
+          "p", "screen-copy sync-status", `Sinkronisasi: ${labels[sync.status] ?? "Belum tersinkron"} · ${sync.pendingCount ?? 0} perubahan menunggu`
+        ));
+        if (sync.lastSyncedAt) {
+          account.append(createElement("p", "screen-copy", `Sinkron terakhir: ${new Date(sync.lastSyncedAt).toLocaleString()}`));
+        }
+        if (sync.status === "initial-consent-required") {
+          account.append(createElement(
+            "p", "screen-copy",
+            "Data lokal berikut akan diunggah ke akun yang sedang masuk. Snapshot pemulihan lokal dibuat sebelum unggah."
+          ));
+          const names = {
+            schools: "Sekolah", academicYears: "Tahun ajaran", semesters: "Semester", teachers: "Guru",
+            classes: "Kelas", students: "Siswa", studentNotes: "Catatan siswa", studentTags: "Tag siswa",
+            sessions: "Sesi", schedules: "Jadwal", attendanceRecords: "Presensi",
+            sessionActivities: "Aktivitas sesi", assessmentDefinitions: "Definisi asesmen",
+            assessmentSessions: "Sesi asesmen", assessmentResults: "Hasil asesmen",
+            growthRecords: "Data pertumbuhan", studentObservations: "Observasi", studentReports: "Rapor"
+          };
+          const summary = createElement("ul", "sync-data-summary");
+          for (const [collection, count] of Object.entries(state.account.syncSummary ?? {})) {
+            if (count) summary.append(createElement("li", "", `${names[collection]} · ${count}`));
+          }
+          account.append(summary);
+          const consent = createElement("button", "primary-action compact-action", `Unggah data lokal ke ${state.account.email}`);
+          consent.type = "button";
+          consent.disabled = state.account.status !== "authenticated-online";
+          consent.addEventListener("click", actions.consentInitialUpload);
+          account.append(consent);
+        }
+        if (sync.status === "initial-conflict") {
+          account.append(createElement(
+            "p", "screen-copy",
+            "Data lokal dan cloud sama-sama berisi data tanpa baseline sinkronisasi yang dapat diverifikasi. Tidak ada data yang digabung atau ditimpa."
+          ));
+          const initialConflict = (sync.conflicts ?? []).find((conflict) => conflict.kind === "initial");
+          if (initialConflict) {
+            account.append(createElement(
+              "p", "screen-copy",
+              "Jika memilih data cloud, state lokal dan antrean saat ini terlebih dahulu disimpan sebagai snapshot pemulihan khusus perangkat ini, lalu data cloud diunduh. Pilihan ini tidak mengunggah data lokal."
+            ));
+            const useCloud = createElement("button", "btn-tool compact-action", `Gunakan data cloud untuk ${state.account.email}`);
+            useCloud.type = "button";
+            useCloud.disabled = state.account.status !== "authenticated-online";
+            useCloud.addEventListener("click", () => {
+              useCloud.disabled = true;
+              Promise.resolve(actions.resolveInitialSyncUsingCloud?.(initialConflict.id)).catch(() => {
+                useCloud.disabled = false;
+              });
+            });
+            account.append(useCloud);
+          }
+        } else if (sync.status === "conflict") {
+          account.append(createElement(
+            "p", "screen-copy",
+            "Perubahan lokal dan cloud berbeda. Operasi tertunda serta cursor pull dipertahankan; sinkronisasi otomatis berhenti sampai konflik ditinjau."
+          ));
+          const resolvableConflicts = (sync.conflicts ?? []).filter((conflict) =>
+            conflict.kind === "push" || conflict.kind === "pull");
+          for (const conflict of resolvableConflicts) {
+            if (conflict.needsReview) {
+              account.append(createElement(
+                "p", "screen-copy sync-conflict-review",
+                "Data lokal atau cloud berubah sejak konflik terakhir ditampilkan. Tinjau ulang versi terbaru sebelum memilih resolusi."
+              ));
+            }
+            const choices = createElement("div", "sync-actions");
+            const resolve = (choice) => {
+              keepLocal.disabled = true;
+              useServer.disabled = true;
+              Promise.resolve(actions.resolveSyncConflict?.(conflict.id, choice)).catch(() => {
+                keepLocal.disabled = false;
+                useServer.disabled = false;
+              });
+            };
+            const keepLocal = createElement("button", "btn-tool compact-action", "Pertahankan versi lokal");
+            keepLocal.type = "button";
+            keepLocal.addEventListener("click", () => resolve("local"));
+            const useServer = createElement("button", "btn-tool compact-action", "Gunakan versi cloud");
+            useServer.type = "button";
+            useServer.addEventListener("click", () => resolve("server"));
+            choices.append(keepLocal, useServer);
+            account.append(choices);
+          }
+          if ((sync.conflicts ?? []).some((conflict) =>
+            conflict.kind !== "push" && conflict.kind !== "pull" && conflict.kind !== "initial")) {
+            account.append(createElement(
+              "p", "screen-copy",
+              "Konflik pull atau workspace awal perlu ekspor cadangan dan peninjauan manual. Tidak ada pilihan otomatis yang akan menimpa data."
+            ));
+          }
+        }
+        const syncActions = createElement("div", "sync-actions");
+        const syncNow = createElement("button", "btn-tool compact-action", "Sinkronkan sekarang");
+        syncNow.type = "button";
+        syncNow.disabled = state.account.status !== "authenticated-online" ||
+          ["syncing", "conflict", "initial-conflict", "initial-consent-required"].includes(sync.status);
+        syncNow.addEventListener("click", actions.syncNow);
+        const diagnostics = createElement("button", "btn-tool compact-action", "Salin diagnostik aman");
+        diagnostics.type = "button";
+        diagnostics.addEventListener("click", actions.copySyncDiagnostics);
+        syncActions.append(syncNow, diagnostics);
+        account.append(syncActions);
+      }
       if (actions.logout) {
         const logout = createElement("button", "btn-tool compact-action", "Keluar");
         logout.type = "button";
