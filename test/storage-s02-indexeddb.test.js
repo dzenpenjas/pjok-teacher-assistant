@@ -1,5 +1,6 @@
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
 import { COLLECTIONS, createInitialState } from "../src/data/schema.js";
 import { createRepositoryContext } from "../src/repositories/repository-context.js";
@@ -324,6 +325,18 @@ test("browser app starts offline using IndexedDB, persists report drafts, and ad
   const environment = installReportTestEnvironment(initialState);
   document.defaultView = window;
   t.mock.method(globalThis, "fetch", () => { throw new Error("offline"); });
+  const configUrl = new URL("../src/config/supabase.js", import.meta.url).href;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url !== configUrl) return nextLoad(url, context);
+      return {
+        shortCircuit: true,
+        format: "module",
+        source: 'export const supabaseConfig = Object.freeze({ url: "", publishableKey: "" });'
+      };
+    }
+  });
+  t.after(() => hooks.deregister());
   const { actions, storageInitialization } = await import("../src/app.js");
   await storageInitialization;
 
