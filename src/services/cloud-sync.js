@@ -618,7 +618,10 @@ export function createCloudSync({
     try {
       if (!online()) {
         const saved = await recordSyncStatus(workspaceId, "offline", null, storageLease(leaseToken), false);
-        publish("offline", saved);
+        publish("offline", {
+          ...saved,
+          pendingCount: (await getOutboxEntries(workspaceId)).length
+        });
         return lastStatus;
       }
       publish("syncing");

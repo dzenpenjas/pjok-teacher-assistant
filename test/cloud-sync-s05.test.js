@@ -680,6 +680,28 @@ test("permanent push errors stop auto-retry but allow an explicit retry", async 
   }
 });
 
+test("offline status retains the current local pending count", async () => {
+  await prepareWorkspace();
+  await mutateWorkspace((state) => ({
+    nextState: { ...state, students: [{ id: "offline-student", name: "Synthetic" }] }
+  }), { workspaceId });
+  const server = fakeCloud();
+  const sync = createCloudSync({
+    client: server.client,
+    workspaceId,
+    isActive: () => true,
+    online: () => false
+  });
+  try {
+    assert.equal((await sync.sync()).status, "offline");
+    assert.equal(sync.getStatus().pendingCount, 1);
+    assert.equal((await getOutboxEntries(workspaceId)).length, 1);
+    assert.equal(server.calls.length, 0);
+  } finally {
+    sync.dispose();
+  }
+});
+
 test("expired sync lease fences writes from the previous owner", async () => {
   await prepareWorkspace();
   const staleToken = "stale-sync-owner";
