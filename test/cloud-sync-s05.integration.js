@@ -36,7 +36,7 @@ async function loadSupabaseSdk() {
     TextEncoder,
     URL,
     URLSearchParams,
-    WebSocket: undefined,
+    WebSocket: globalThis.WebSocket,
     crypto: webcrypto,
     fetch: globalThis.fetch,
     setTimeout,

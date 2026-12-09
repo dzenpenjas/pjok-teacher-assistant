@@ -667,7 +667,7 @@ export function createCloudSync({
         }
         if (localHasData && cloud.recordCount === 0) {
           if (allowInitialUpload) {
-            const uploaded = await uploadInitial(initialized.workspaceId, { requireEmpty: true });
+            const uploaded = await uploadInitial(initialized.workspaceId);
             if (!uploaded) return lastStatus;
             metadata = await getWorkspaceSyncMetadata(workspaceId);
           } else {
