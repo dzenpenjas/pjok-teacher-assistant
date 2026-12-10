@@ -32,6 +32,12 @@ import { createCloudSync } from "./services/cloud-sync.js";
 import { renderAccountScreen } from "./ui/account-screen.js";
 import { clearClassWorkspaceUi } from "./ui/classes-screen.js";
 import { closeWorkspaceCamera } from "./ui/camera-modal.js";
+import {
+  closeWorkspaceAssessmentImport,
+  getActiveAssessmentImportContext,
+  syncAssessmentImportContext
+} from "./ui/assessment-import-modal.js";
+import { executeAssessmentPackageImport } from "./services/assessment-package-service.js";
 import { exportWorkspaceBackup, restoreWorkspaceBackup } from "./storage/workspace-backup.js";
 import { createRepositoryContext } from "./repositories/repository-context.js";
 import { SessionManager } from "./services/session-manager.js";
@@ -158,6 +164,9 @@ function setScreen(screenId) {
     return;
   }
   const nextScreen = isKnownScreen(screenId) ? screenId : SCREENS.dashboard;
+  if (nextScreen !== SCREENS.classes && nextScreen !== SCREENS.masterData) {
+    closeWorkspaceAssessmentImport();
+  }
   const latestState = loadState();
   const saveResult = saveState(
     {
@@ -1262,15 +1271,60 @@ function createCrudActions() {
       refreshState();
       return Array.isArray(res) ? res.at(-1) : res;
     },
-    batchImportAssessmentPackage: ({ newDefinitions = [], newSessions = [] }) => {
+    batchImportAssessmentPackage: ({ packageData = null, targetClassId = null, newDefinitions = [], newSessions = [] }) => {
       const latestState = loadState();
+      let defsToAdd = Array.isArray(newDefinitions) ? newDefinitions : [];
+      let sessionsToAdd = Array.isArray(newSessions) ? newSessions : [];
+      let importedResults = [];
+
+      if (targetClassId) {
+        const classExists = (latestState.classes || []).some((c) => c.id === targetClassId);
+        if (!classExists) {
+          showToast("Kelas tujuan tidak ditemukan atau telah dihapus.", 3500);
+          return {
+            success: false,
+            error: new Error("Kelas tujuan tidak ditemukan atau telah dihapus.")
+          };
+        }
+      }
+
+      if (packageData && targetClassId) {
+        const execution = executeAssessmentPackageImport({
+          packageData,
+          targetClassId,
+          existingDefinitions: latestState.assessmentDefinitions || [],
+          existingSessions: latestState.assessmentSessions || []
+        });
+        if (!execution.success) {
+          const msg = execution.validation?.errors?.[0]?.message || "Paket asesmen tidak valid.";
+          showToast(msg, 3500);
+          return {
+            success: false,
+            error: new Error(msg)
+          };
+        }
+        defsToAdd = execution.newDefinitions;
+        sessionsToAdd = execution.newSessions;
+        importedResults = execution.results;
+        if (defsToAdd.length === 0 && sessionsToAdd.length === 0) {
+          return {
+            success: true,
+            importedCount: 0,
+            newDefinitions: [],
+            newSessions: [],
+            results: importedResults,
+            error: null
+          };
+        }
+      }
+
       const curDefs = latestState.assessmentDefinitions || [];
       const curSess = latestState.assessmentSessions || [];
       const saved = saveState(
         {
           ...latestState,
-          assessmentDefinitions: [...curDefs, ...newDefinitions],
-          assessmentSessions: [...curSess, ...newSessions]
+          assessmentDefinitions: [...curDefs, ...defsToAdd],
+          assessmentSessions: [...curSess, ...sessionsToAdd]
         },
         Number.isFinite(Number(latestState?._storageRevision))
           ? { expectedRevision: latestState._storageRevision }
@@ -1285,7 +1339,14 @@ function createCrudActions() {
       }
       appState = saved;
       refreshState();
-      return { success: true, error: null };
+      return {
+        success: true,
+        importedCount: sessionsToAdd.length,
+        newDefinitions: defsToAdd,
+        newSessions: sessionsToAdd,
+        results: importedResults,
+        error: null
+      };
     },
     createClassAssessment: (definition, session) => {
       const created = commands.createAssessmentDefinition(definition);
@@ -1988,6 +2049,7 @@ function createAppActions(sessionContext = {}, lease = workspaceSession) {
       ? (conflictId) => cloudSync?.resolveInitialConflictUsingCloud(conflictId)
       : undefined,
     copySyncDiagnostics: lease?.identity ? () => copySyncDiagnostics() : undefined,
+    workspaceId: lease?.workspaceId ?? null,
     workspaceSignal: lease?.controller.signal,
     atomicAssessmentSetup: usesIndexedDB
   };
@@ -2151,6 +2213,7 @@ export function renderApp(options = {}) {
     return;
   }
   if (storageStarting) {
+    closeWorkspaceAssessmentImport();
     if (appRoot) {
       const status = document.createElement("p");
       status.setAttribute("role", "status");
@@ -2160,6 +2223,7 @@ export function renderApp(options = {}) {
     return { ok: false, stage: "storage-starting" };
   }
   if (startupIssue) {
+    closeWorkspaceAssessmentImport();
     setBootDiagnosticState(startupIssue.stage, false, formatSafeStartupError(startupIssue.error));
     if (appRoot) {
       renderStartupDiagnostic(appRoot, startupIssue);
@@ -2168,10 +2232,33 @@ export function renderApp(options = {}) {
   }
 
   if (usesIndexedDB && !isWorkspaceSession(workspaceSession)) {
+    closeWorkspaceAssessmentImport();
     const target = options.root ?? appRoot;
     if (target) target.replaceChildren(renderAccountScreen(accountState ?? { status: "initializing" }, accountActions));
     setBootDiagnosticState("auth", true);
     return { ok: true, stage: "auth" };
+  }
+
+  const activeImport = getActiveAssessmentImportContext();
+  if (activeImport) {
+    const currentWorkspaceId = workspaceSession?.workspaceId ?? null;
+    const currentScreen = appState?.currentScreen;
+    const isClassesScreen = currentScreen === SCREENS.classes || currentScreen === SCREENS.masterData;
+    const selectedClassId = uiState?.classes?.selectedClassId ?? null;
+    const classMode = uiState?.classes?.mode ?? "list";
+    const classStillExists = (appState?.classes || []).some((c) => c.id === activeImport.classId);
+
+    if (
+      activeImport.workspaceId !== currentWorkspaceId ||
+      !isClassesScreen ||
+      classMode !== "detail" ||
+      selectedClassId !== activeImport.classId ||
+      !classStillExists
+    ) {
+      closeWorkspaceAssessmentImport();
+    } else {
+      syncAssessmentImportContext();
+    }
   }
 
   const sessionContext = getSessionContext();
@@ -2472,6 +2559,7 @@ function clearWorkspaceSession() {
   uiState = createUiState();
   clearClassWorkspaceUi();
   closeWorkspaceCamera();
+  closeWorkspaceAssessmentImport();
   clearWorkspaceFeedback();
   for (const backdrop of document.body?.querySelectorAll?.(".modal-backdrop") ?? []) backdrop.remove();
   actions = {};

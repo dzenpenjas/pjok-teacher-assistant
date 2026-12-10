@@ -8,7 +8,12 @@ import { ICONS } from "./icons.js";
 import { generateRubricWithAI } from "../services/rubric-ai-service.js";
 import { generateStudentReportWithAI } from "../services/report-ai-service.js";
 import { analyzeGrowth, calculateReportScoring } from "../services/growth-analysis-service.js";
-import { renderAssessmentImportModal } from "./assessment-import-modal.js";
+import {
+  openAssessmentImportModal,
+  closeWorkspaceAssessmentImport,
+  getActiveAssessmentImportContext,
+  syncAssessmentImportContext
+} from "./assessment-import-modal.js";
 import { exportAssessmentSessionToJsonFile } from "../services/assessment-package-service.js";
 import { exportAssessmentSessionToExcelFile } from "../services/assessment-xlsx-adapter.js";
 import {
@@ -60,8 +65,25 @@ function createClassWorkspaceCache() {
 }
 
 let classWorkspaceCache = createClassWorkspaceCache();
+let latestClassesScreenState = null;
+
+function getLatestAssessmentStoreState(fallbackState) {
+  try {
+    const fresh = loadState();
+    if (fresh && (
+      (Number.isFinite(Number(fresh._storageRevision)) && Number(fresh._storageRevision) > 0) ||
+      (fresh.classes?.length > 0) ||
+      (fresh.assessmentDefinitions?.length > 0) ||
+      (fresh.assessmentSessions?.length > 0)
+    )) {
+      return fresh;
+    }
+  } catch (_) {}
+  return latestClassesScreenState || fallbackState || {};
+}
 
 export function clearClassWorkspaceUi() {
+  closeWorkspaceAssessmentImport();
   for (const controller of classWorkspaceCache.activeBatchControllers.values()) {
     controller.abort();
     if (controller._queueScopeId) sharedAiRequestQueue.cancelScope(controller._queueScopeId);
@@ -69,6 +91,7 @@ export function clearClassWorkspaceUi() {
   for (const timer of classWorkspaceCache.activeCooldownTimers.values()) clearInterval(timer);
   classWorkspaceCache.pendingReports.clear();
   classWorkspaceCache = createClassWorkspaceCache();
+  latestClassesScreenState = null;
   currentClassUi = null;
   currentRenderCallback = null;
   currentAppScreen = null;
@@ -365,6 +388,7 @@ function createElement(tagName, className, textContent) {
 }
 
 export function renderClassesScreen(state, actions) {
+  latestClassesScreenState = state;
   const { activeBatchControllers, activeCooldownTimers, pendingReports } = classWorkspaceCache;
   const workspaceSignal = actions?.workspaceSignal;
   function clearClassCooldownTimer(classId) {
@@ -421,12 +445,35 @@ export function renderClassesScreen(state, actions) {
   const container = createElement("div", "classes-hub-container");
   screen.append(container);
 
+  function reconcileImportModalContext(activeState) {
+    const activeImport = getActiveAssessmentImportContext();
+    if (!activeImport) return;
+    const currentWorkspaceId = actions?.workspaceId ?? null;
+    const targetExists = (activeState?.classes || []).some((c) => c.id === activeImport.classId);
+    if (
+      workspaceSignal?.aborted ||
+      activeImport.workspaceId !== currentWorkspaceId ||
+      classUi.mode !== "detail" ||
+      classUi.selectedClassId !== activeImport.classId ||
+      !targetExists
+    ) {
+      closeWorkspaceAssessmentImport();
+    } else {
+      syncAssessmentImportContext();
+    }
+  }
+
   function render() {
-    if (workspaceSignal?.aborted) return;
+    if (workspaceSignal?.aborted) {
+      closeWorkspaceAssessmentImport();
+      return;
+    }
     const freshState = loadState();
     if (freshState) {
       Object.assign(state, freshState);
     }
+    latestClassesScreenState = state;
+    reconcileImportModalContext(state);
     currentRenderCallback = render;
     container.replaceChildren();
 
@@ -6081,27 +6128,55 @@ export function renderClassesScreen(state, actions) {
 
   function renderClassAssessmentsList(assessments, classRoom, students) {
     function openImportAssessment(targetClass) {
-      const modal = renderAssessmentImportModal({
+      openAssessmentImportModal({
         classRoom: targetClass,
         existingDefinitions: state.assessmentDefinitions || [],
         existingSessions: state.assessmentSessions || [],
-        onImport: async ({ newDefinitions, newSessions, count }) => {
+        getExistingDefinitions: () => getLatestAssessmentStoreState(state).assessmentDefinitions || [],
+        getExistingSessions: () => getLatestAssessmentStoreState(state).assessmentSessions || [],
+        workspaceId: actions?.workspaceId ?? null,
+        workspaceSignal: actions?.workspaceSignal,
+        isWorkspaceActive: () => !actions?.workspaceSignal?.aborted,
+        onImport: async ({ packageData, targetClassId, newDefinitions, newSessions, count }) => {
           if (count > 0 || (newDefinitions && newDefinitions.length > 0)) {
-            if (actions?.batchImportAssessmentPackage) {
-              let importRes = actions.batchImportAssessmentPackage({ newDefinitions, newSessions });
-              if (importRes?.then) importRes = await importRes;
-              if (importRes && importRes.success === false) {
-                return importRes;
-              }
+            if (!actions?.batchImportAssessmentPackage) {
+              return {
+                success: false,
+                error: new Error("Layanan penyimpanan impor asesmen tidak tersedia.")
+              };
             }
-            showToast(`✓ ${count} asesmen berhasil ditambahkan.`);
+            let importRes = actions.batchImportAssessmentPackage({
+              packageData,
+              targetClassId,
+              newDefinitions,
+              newSessions
+            });
+            if (importRes?.then) importRes = await importRes;
+            if (!importRes || importRes.success === false) {
+              return {
+                success: false,
+                error: importRes?.error || new Error("Gagal menyimpan paket asesmen.")
+              };
+            }
+            const finalCount = Number.isFinite(importRes.importedCount) ? importRes.importedCount : count;
+            if (finalCount > 0 || (importRes.newDefinitions?.length ?? 0) > 0) {
+              showToast(`✓ ${finalCount} asesmen berhasil ditambahkan.`);
+              render();
+              return { success: true, importedCount: finalCount };
+            }
             render();
-          } else {
-            showToast("Tidak ada asesmen baru yang diimport.");
+            return {
+              success: false,
+              error: new Error("Asesmen sudah aktif di kelas ini atau mengalami konflik versi setelah sinkronisasi terbaru.")
+            };
           }
+          showToast("Tidak ada asesmen baru yang diimport.");
+          return {
+            success: false,
+            error: new Error("Tidak ada asesmen baru yang dapat diimport.")
+          };
         }
       });
-      container.append(modal);
     }
 
     if (assessments.length === 0) {

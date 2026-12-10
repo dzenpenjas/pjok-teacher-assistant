@@ -37,6 +37,38 @@ const TYPE_LABELS = {
   observation: "Observasi"
 };
 
+let activeImportModal = null;
+
+export function getActiveAssessmentImportContext() {
+  if (!activeImportModal || activeImportModal.isClosed()) {
+    return null;
+  }
+  return {
+    classId: activeImportModal.classId,
+    workspaceId: activeImportModal.workspaceId
+  };
+}
+
+export function syncAssessmentImportContext() {
+  if (!activeImportModal || activeImportModal.isClosed()) {
+    return;
+  }
+  activeImportModal.refreshPlanIfReady();
+}
+
+export function closeWorkspaceAssessmentImport() {
+  if (activeImportModal) {
+    const current = activeImportModal;
+    activeImportModal = null;
+    current.close({ force: true, reason: "workspace_close" });
+  }
+  if (typeof document !== "undefined" && document.body?.querySelectorAll) {
+    for (const el of document.body.querySelectorAll(".assessment-import-modal-backdrop")) {
+      el.remove();
+    }
+  }
+}
+
 /**
  * Mobile-friendly assessment Excel & JSON import modal with file selection,
  * Excel adapter parsing, validation, deduplication analysis, preview cards,
@@ -46,12 +78,18 @@ export function renderAssessmentImportModal({
   classRoom,
   existingDefinitions = [],
   existingSessions = [],
+  getExistingDefinitions,
+  getExistingSessions,
+  workspaceId = null,
+  workspaceSignal = null,
+  isWorkspaceActive,
   onImport,
   onClose
 }) {
-  const modalOverlay = createElement("div", "modal-backdrop is-active");
+  const modalOverlay = createElement("div", "modal-backdrop assessment-import-modal-backdrop is-active");
   modalOverlay.setAttribute("role", "dialog");
   modalOverlay.setAttribute("aria-modal", "true");
+  modalOverlay.setAttribute("aria-label", `Import Asesmen ${classRoom?.name || ""}`.trim());
 
   const modalContainer = createElement("div", "assessment-import-dialog");
 
@@ -59,8 +97,130 @@ export function renderAssessmentImportModal({
   let validationResult = null;
   let importPlan = null;
   let currentFile = null;
+  let isReadingFile = false;
+  let isSubmitting = false;
+  let saveErrorMessage = null;
+  let isClosed = false;
+  let activeReader = null;
+  let fileReadGeneration = 0;
+  let lastPlanSignature = "";
+  const previouslyFocused = typeof document !== "undefined" ? document.activeElement || null : null;
+
+  function resolveDefinitions() {
+    const defs = typeof getExistingDefinitions === "function"
+      ? getExistingDefinitions()
+      : existingDefinitions;
+    return Array.isArray(defs) ? defs : [];
+  }
+
+  function resolveSessions() {
+    const sess = typeof getExistingSessions === "function"
+      ? getExistingSessions()
+      : existingSessions;
+    return Array.isArray(sess) ? sess : [];
+  }
+
+  function isContextValid() {
+    if (isClosed) return false;
+    if (workspaceSignal?.aborted) return false;
+    if (typeof isWorkspaceActive === "function" && !isWorkspaceActive()) return false;
+    return true;
+  }
+
+  function computePlanSignature(plan, sessions) {
+    if (!plan || !Array.isArray(plan.items)) return "";
+    const targetClassId = classRoom?.id || "";
+    const classSessionDefs = (sessions || [])
+      .filter((s) => s.classId === targetClassId)
+      .map((s) => s.definitionId)
+      .sort()
+      .join(",");
+    const planSummary = plan.items
+      .map((item) => `${item.index}:${item.classification}:${item.existingDefinition?.id || ""}`)
+      .join("|");
+    return `${targetClassId}::${classSessionDefs}::${planSummary}`;
+  }
+
+  function handleKeyDown(e) {
+    if (e?.key === "Escape") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      closeModal({ reason: "escape" });
+    }
+  }
+
+  function handleWorkspaceAbort() {
+    closeModal({ force: true, reason: "workspace_aborted" });
+  }
+
+  function closeModal({ force = false, reason = "dismiss" } = {}) {
+    if (isClosed) return;
+    if (isSubmitting && !force) return;
+    isClosed = true;
+    fileReadGeneration++;
+
+    if (activeReader) {
+      try {
+        if (typeof activeReader.abort === "function") activeReader.abort();
+      } catch (_) {}
+      activeReader = null;
+    }
+
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("keydown", handleKeyDown);
+    }
+    if (workspaceSignal && typeof workspaceSignal.removeEventListener === "function") {
+      workspaceSignal.removeEventListener("abort", handleWorkspaceAbort);
+    }
+
+    if (activeImportModal?.overlay === modalOverlay) {
+      activeImportModal = null;
+    }
+
+    if (modalOverlay.parentNode && typeof modalOverlay.parentNode.removeChild === "function") {
+      modalOverlay.parentNode.removeChild(modalOverlay);
+    } else if (typeof modalOverlay.remove === "function") {
+      modalOverlay.remove();
+    }
+
+    if (previouslyFocused && typeof previouslyFocused.focus === "function") {
+      try {
+        previouslyFocused.focus();
+      } catch (_) {}
+    }
+
+    if (typeof onClose === "function") {
+      onClose({ reason });
+    }
+  }
+
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", handleKeyDown);
+  }
+  if (workspaceSignal && typeof workspaceSignal.addEventListener === "function" && !workspaceSignal.aborted) {
+    workspaceSignal.addEventListener("abort", handleWorkspaceAbort, { once: true });
+  }
+
+  function resetToFilePicker() {
+    if (isSubmitting) return;
+    fileReadGeneration++;
+    if (activeReader) {
+      try {
+        if (typeof activeReader.abort === "function") activeReader.abort();
+      } catch (_) {}
+      activeReader = null;
+    }
+    isReadingFile = false;
+    parsedPackage = null;
+    validationResult = null;
+    importPlan = null;
+    currentFile = null;
+    saveErrorMessage = null;
+    lastPlanSignature = "";
+    renderContent();
+  }
 
   function renderContent() {
+    if (isClosed) return;
     modalContainer.replaceChildren();
 
     // Modal Header
@@ -74,11 +234,9 @@ export function renderAssessmentImportModal({
     const closeBtn = createElement("button", "assessment-import-close-btn");
     closeBtn.type = "button";
     closeBtn.setAttribute("aria-label", "Tutup");
+    closeBtn.disabled = isSubmitting;
     closeBtn.append(ICONS.close(20));
-    closeBtn.addEventListener("click", () => {
-      modalOverlay.remove();
-      if (onClose) onClose();
-    });
+    closeBtn.addEventListener("click", () => closeModal({ reason: "close_button" }));
 
     header.append(titleGroup, closeBtn);
     modalContainer.append(header);
@@ -89,27 +247,41 @@ export function renderAssessmentImportModal({
     if (!parsedPackage && !validationResult) {
       // Step 1: File selection & Template Download
       const introBox = createElement("div", "assessment-import-upload");
-      
+
       const iconWrap = createElement("div", "assessment-import-upload-icon");
       iconWrap.append(ICONS.book(36));
 
       const heading = createElement("h3", "assessment-import-upload-title", "Pilih file asesmen PJOK");
-      const desc = createElement("p", "assessment-import-upload-desc", "Pilih file paket asesmen berformat Excel (.xlsx) atau JSON (.json) yang diekspor dari aplikasi PJOK.");
+      const desc = createElement(
+        "p",
+        "assessment-import-upload-desc",
+        isReadingFile && currentFile
+          ? `Sedang membaca dan memvalidasi "${currentFile.name || "file"}"...`
+          : "Pilih file paket asesmen berformat Excel (.xlsx) atau JSON (.json) yang diekspor dari aplikasi PJOK."
+      );
 
       const fileInput = document.createElement("input");
       fileInput.type = "file";
       fileInput.accept = ".xlsx,.json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/json";
       fileInput.style.display = "none";
 
-      const selectBtn = createElement("button", "primary-action compact-action assessment-import-select-btn", "Pilih File");
+      const selectBtn = createElement(
+        "button",
+        "primary-action compact-action assessment-import-select-btn",
+        isReadingFile ? "Membaca File..." : "Pilih File"
+      );
       selectBtn.type = "button";
+      selectBtn.disabled = isReadingFile;
       selectBtn.addEventListener("click", () => fileInput.click());
 
       fileInput.addEventListener("change", (e) => {
-        const file = e.target.files?.[0];
+        const file = e.target?.files?.[0];
         if (file) {
           handleFileSelected(file);
         }
+        try {
+          fileInput.value = "";
+        } catch (_) {}
       });
 
       const noteBox = createElement("div", "assessment-import-format-note");
@@ -121,6 +293,7 @@ export function renderAssessmentImportModal({
 
       const templateBtn = createElement("button", "btn-tool compact-action w-full mt-2 flex items-center justify-center gap-2", "Download Template Excel");
       templateBtn.type = "button";
+      templateBtn.disabled = isReadingFile;
       templateBtn.append(ICONS.download(16));
       templateBtn.addEventListener("click", () => {
         downloadAssessmentPackageTemplate("Template_Import_Asesmen_PJOK.xlsx");
@@ -158,13 +331,7 @@ export function renderAssessmentImportModal({
 
       const reselectBtn = createElement("button", "btn-tool compact-action mt-2", "Pilih File Lain");
       reselectBtn.type = "button";
-      reselectBtn.addEventListener("click", () => {
-        parsedPackage = null;
-        validationResult = null;
-        importPlan = null;
-        currentFile = null;
-        renderContent();
-      });
+      reselectBtn.addEventListener("click", resetToFilePicker);
 
       errBox.append(errHeader, errList, reselectBtn);
       body.append(errBox);
@@ -174,6 +341,7 @@ export function renderAssessmentImportModal({
 
     // Step 2 & 3: Valid package preview
     if (parsedPackage && importPlan) {
+      const latestSessions = resolveSessions();
       const pkgSource = parsedPackage.source?.name || "Asesmen PJOK";
       const totalAssessments = parsedPackage.assessments?.length || 0;
 
@@ -187,16 +355,20 @@ export function renderAssessmentImportModal({
       const changeFileBtn = createElement("button", "assessment-import-change-file-btn");
       changeFileBtn.type = "button";
       changeFileBtn.textContent = "Ganti File";
-      changeFileBtn.addEventListener("click", () => {
-        parsedPackage = null;
-        validationResult = null;
-        importPlan = null;
-        currentFile = null;
-        renderContent();
-      });
+      changeFileBtn.disabled = isSubmitting;
+      changeFileBtn.addEventListener("click", resetToFilePicker);
 
       summaryHeader.append(summaryLeft, changeFileBtn);
       body.append(summaryHeader);
+
+      if (saveErrorMessage) {
+        const saveErrBox = createElement("div", "assessment-import-error mb-3");
+        const saveErrHeader = createElement("div", "assessment-import-error-title");
+        saveErrHeader.append(ICONS.alert(18), createElement("span", "", "Gagal menyimpan paket asesmen"));
+        const saveErrMsg = createElement("p", "text-sm mt-1", saveErrorMessage);
+        saveErrBox.append(saveErrHeader, saveErrMsg);
+        body.append(saveErrBox);
+      }
 
       const previewList = createElement("div", "assessment-import-preview-list");
 
@@ -214,7 +386,7 @@ export function renderAssessmentImportModal({
 
         // Check if already in class for EXACT_MATCH
         const alreadyInClass = item.classification === DEDUPE_STATUS.EXACT_MATCH &&
-          (existingSessions || []).some((s) => s.classId === classRoom?.id && s.definitionId === item.existingDefinition?.id);
+          latestSessions.some((s) => s.classId === classRoom?.id && s.definitionId === item.existingDefinition?.id);
 
         if (item.classification === DEDUPE_STATUS.NEW) {
           badgeModifier = "badge-new";
@@ -284,43 +456,106 @@ export function renderAssessmentImportModal({
       const footer = createElement("div", "assessment-import-footer");
       const cancelBtn = createElement("button", "btn-tool compact-action assessment-import-btn-cancel", "Batal");
       cancelBtn.type = "button";
-      cancelBtn.addEventListener("click", () => {
-        modalOverlay.remove();
-        if (onClose) onClose();
-      });
+      cancelBtn.disabled = isSubmitting;
+      cancelBtn.addEventListener("click", () => closeModal({ reason: "cancel_button" }));
 
-      const confirmBtn = createElement("button", "primary-action compact-action assessment-import-btn-confirm", `Import ke Kelas ${classRoom?.name || ""}`);
+      const confirmBtn = createElement(
+        "button",
+        "primary-action compact-action assessment-import-btn-confirm",
+        isSubmitting ? "Menyimpan..." : `Import ke Kelas ${classRoom?.name || ""}`
+      );
       confirmBtn.type = "button";
-      if (importableCount === 0) {
+      if (importableCount === 0 || isSubmitting) {
         confirmBtn.disabled = true;
         confirmBtn.style.opacity = "0.5";
         confirmBtn.style.cursor = "not-allowed";
       }
 
       confirmBtn.addEventListener("click", async () => {
-        if (confirmBtn.disabled) return;
+        if (confirmBtn.disabled || isSubmitting || isClosed) return;
+        if (!isContextValid()) {
+          closeModal({ force: true, reason: "workspace_inactive" });
+          return;
+        }
+        if (!classRoom?.id) {
+          saveErrorMessage = "Kelas tujuan tidak valid.";
+          renderContent();
+          return;
+        }
+
+        const latestDefs = resolveDefinitions();
+        const latestSess = resolveSessions();
+        importPlan = planAssessmentPackageImport(parsedPackage, latestDefs);
+        lastPlanSignature = computePlanSignature(importPlan, latestSess);
+
         const result = executeAssessmentPackageImport({
           packageData: parsedPackage,
-          targetClassId: classRoom?.id,
-          existingDefinitions,
-          existingSessions
+          targetClassId: classRoom.id,
+          existingDefinitions: latestDefs,
+          existingSessions: latestSess
         });
 
-        if (result.success && onImport) {
-          confirmBtn.disabled = true;
-          let saved = onImport({
-            newDefinitions: result.newDefinitions,
-            newSessions: result.newSessions,
-            count: result.importedCount,
-            results: result.results
-          });
-          if (saved?.then) saved = await saved;
-          if (saved?.success === false) {
-            confirmBtn.disabled = false;
+        if (!result.success) {
+          parsedPackage = null;
+          validationResult = result.validation;
+          importPlan = null;
+          saveErrorMessage = null;
+          renderContent();
+          return;
+        }
+
+        if (result.importedCount === 0 && result.newDefinitions.length === 0) {
+          saveErrorMessage = "Tidak ada asesmen baru yang dapat diimpor karena sudah tersedia di kelas ini atau mengalami konflik versi.";
+          renderContent();
+          return;
+        }
+
+        if (onImport) {
+          isSubmitting = true;
+          saveErrorMessage = null;
+          renderContent();
+          try {
+            let saved = onImport({
+              packageData: parsedPackage,
+              targetClassId: classRoom.id,
+              newDefinitions: result.newDefinitions,
+              newSessions: result.newSessions,
+              count: result.importedCount,
+              results: result.results
+            });
+            if (saved?.then) saved = await saved;
+            if (!isContextValid()) {
+              closeModal({ force: true, reason: "workspace_inactive" });
+              return;
+            }
+            if (saved === false || saved === null || saved?.success === false) {
+              isSubmitting = false;
+              saveErrorMessage = saved?.error?.message || "Gagal menyimpan paket asesmen ke penyimpanan perangkat.";
+              const afterDefs = resolveDefinitions();
+              const afterSess = resolveSessions();
+              importPlan = planAssessmentPackageImport(parsedPackage, afterDefs);
+              lastPlanSignature = computePlanSignature(importPlan, afterSess);
+              renderContent();
+              return;
+            }
+          } catch (err) {
+            if (!isContextValid()) {
+              closeModal({ force: true, reason: "workspace_inactive" });
+              return;
+            }
+            isSubmitting = false;
+            saveErrorMessage = err?.message || "Terjadi kesalahan saat menyimpan paket asesmen.";
+            const afterDefs = resolveDefinitions();
+            const afterSess = resolveSessions();
+            importPlan = planAssessmentPackageImport(parsedPackage, afterDefs);
+            lastPlanSignature = computePlanSignature(importPlan, afterSess);
+            renderContent();
             return;
           }
         }
-        modalOverlay.remove();
+
+        isSubmitting = false;
+        closeModal({ force: true, reason: "imported" });
       });
 
       footer.append(cancelBtn, confirmBtn);
@@ -329,13 +564,46 @@ export function renderAssessmentImportModal({
   }
 
   function handleFileSelected(file) {
+    if (!isContextValid()) return;
     currentFile = file;
-    const filename = file.name || "";
-    const isXlsx = filename.endsWith(".xlsx") || filename.endsWith(".xls") || file.type.includes("sheet") || file.type.includes("excel");
+    saveErrorMessage = null;
+    parsedPackage = null;
+    validationResult = null;
+    importPlan = null;
+    lastPlanSignature = "";
+
+    const readGen = ++fileReadGeneration;
+    if (activeReader) {
+      try {
+        if (typeof activeReader.abort === "function") activeReader.abort();
+      } catch (_) {}
+      activeReader = null;
+    }
+
+    const filename = String(file.name || "");
+    const lowerName = filename.toLowerCase();
+    const mime = String(file.type || "").toLowerCase();
+    const isXlsx = lowerName.endsWith(".xlsx") || lowerName.endsWith(".xls") || mime.includes("sheet") || mime.includes("excel");
+
+    if (typeof FileReader === "undefined") {
+      validationResult = {
+        valid: false,
+        errors: [{ field: "file", message: "Peramban tidak mendukung pembacaan file lokal." }]
+      };
+      renderContent();
+      return;
+    }
+
+    const reader = new FileReader();
+    activeReader = reader;
+    isReadingFile = true;
+    renderContent();
 
     if (isXlsx) {
-      const reader = new FileReader();
       reader.onload = (e) => {
+        if (activeReader === reader) activeReader = null;
+        if (!isContextValid() || readGen !== fileReadGeneration) return;
+        isReadingFile = false;
         try {
           const buffer = e.target?.result;
           const XLSX = getXLSX();
@@ -363,7 +631,10 @@ export function renderAssessmentImportModal({
 
           parsedPackage = pkg;
           validationResult = validation;
-          importPlan = planAssessmentPackageImport(pkg, existingDefinitions);
+          const latestDefs = resolveDefinitions();
+          const latestSess = resolveSessions();
+          importPlan = planAssessmentPackageImport(pkg, latestDefs);
+          lastPlanSignature = computePlanSignature(importPlan, latestSess);
           renderContent();
         } catch (err) {
           parsedPackage = null;
@@ -382,6 +653,9 @@ export function renderAssessmentImportModal({
       };
 
       reader.onerror = () => {
+        if (activeReader === reader) activeReader = null;
+        if (!isContextValid() || readGen !== fileReadGeneration) return;
+        isReadingFile = false;
         parsedPackage = null;
         validationResult = {
           valid: false,
@@ -396,13 +670,30 @@ export function renderAssessmentImportModal({
         renderContent();
       };
 
-      reader.readAsArrayBuffer(file);
+      try {
+        reader.readAsArrayBuffer(file);
+      } catch (err) {
+        if (activeReader === reader) activeReader = null;
+        isReadingFile = false;
+        validationResult = {
+          valid: false,
+          errors: [
+            {
+              sheet: "Excel",
+              message: `Gagal memulai pembacaan file Excel: ${err?.message || "Kesalahan file."}`
+            }
+          ]
+        };
+        renderContent();
+      }
       return;
     }
 
     // JSON file path
-    const reader = new FileReader();
     reader.onload = (e) => {
+      if (activeReader === reader) activeReader = null;
+      if (!isContextValid() || readGen !== fileReadGeneration) return;
+      isReadingFile = false;
       try {
         const text = e.target?.result;
         const parsed = JSON.parse(text);
@@ -418,7 +709,10 @@ export function renderAssessmentImportModal({
 
         parsedPackage = parsed;
         validationResult = validation;
-        importPlan = planAssessmentPackageImport(parsed, existingDefinitions);
+        const latestDefs = resolveDefinitions();
+        const latestSess = resolveSessions();
+        importPlan = planAssessmentPackageImport(parsed, latestDefs);
+        lastPlanSignature = computePlanSignature(importPlan, latestSess);
         renderContent();
       } catch (err) {
         parsedPackage = null;
@@ -437,6 +731,9 @@ export function renderAssessmentImportModal({
     };
 
     reader.onerror = () => {
+      if (activeReader === reader) activeReader = null;
+      if (!isContextValid() || readGen !== fileReadGeneration) return;
+      isReadingFile = false;
       parsedPackage = null;
       validationResult = {
         valid: false,
@@ -451,18 +748,75 @@ export function renderAssessmentImportModal({
       renderContent();
     };
 
-    reader.readAsText(file);
+    try {
+      reader.readAsText(file);
+    } catch (err) {
+      if (activeReader === reader) activeReader = null;
+      isReadingFile = false;
+      validationResult = {
+        valid: false,
+        errors: [
+          {
+            field: "file",
+            message: `Gagal memulai pembacaan file: ${err?.message || "Kesalahan file."}`
+          }
+        ]
+      };
+      renderContent();
+    }
+  }
+
+  function refreshPlanIfReady() {
+    if (isClosed || isReadingFile || isSubmitting || !parsedPackage || !importPlan) {
+      return;
+    }
+    const latestDefs = resolveDefinitions();
+    const latestSess = resolveSessions();
+    const nextPlan = planAssessmentPackageImport(parsedPackage, latestDefs);
+    const nextSignature = computePlanSignature(nextPlan, latestSess);
+    if (nextSignature !== lastPlanSignature) {
+      importPlan = nextPlan;
+      lastPlanSignature = nextSignature;
+      renderContent();
+    }
   }
 
   renderContent();
   modalOverlay.append(modalContainer);
 
   modalOverlay.addEventListener("click", (e) => {
-    if (e.target === modalOverlay) {
-      modalOverlay.remove();
-      if (onClose) onClose();
+    if (e?.target === modalOverlay) {
+      closeModal({ reason: "backdrop" });
     }
   });
 
+  modalOverlay._importController = {
+    overlay: modalOverlay,
+    classId: classRoom?.id ?? null,
+    workspaceId,
+    isClosed: () => isClosed,
+    close: closeModal,
+    refreshPlanIfReady
+  };
+
+  return modalOverlay;
+}
+
+export function openAssessmentImportModal(options = {}) {
+  closeWorkspaceAssessmentImport();
+  if (options.workspaceSignal?.aborted) {
+    return null;
+  }
+  if (typeof options.isWorkspaceActive === "function" && !options.isWorkspaceActive()) {
+    return null;
+  }
+
+  const modalOverlay = renderAssessmentImportModal(options);
+  activeImportModal = modalOverlay._importController || null;
+
+  const host = typeof document !== "undefined" ? document.body : null;
+  if (host && typeof host.appendChild === "function") {
+    host.appendChild(modalOverlay);
+  }
   return modalOverlay;
 }
