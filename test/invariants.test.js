@@ -71,32 +71,54 @@ test("SessionManager starting new session auto-pauses active session", () => {
   assert.equal(repos.sessions.findById(sessA.id).status, "paused");
 });
 
-test("Student Cascade Delete removes records across collections", () => {
+test("Student Delete blocks deletion when historical records exist and allows dependency-free students", () => {
   const repos = createRepositoryContext();
   const student = repos.students.create({ name: "Rian Pratama", classId: "c-1" }).at(-1);
+  const cleanStudent = repos.students.create({ name: "Sari Tanpa Riwayat", classId: "c-1" }).at(-1);
   repos.attendanceRecords.create({ studentId: student.id, sessionId: "s-1", status: "H" });
   repos.assessmentResults.create({ studentId: student.id, sessionId: "s-1", score: 85 });
   repos.growthRecords.create({ studentId: student.id, heightCm: 140 });
 
-  repos.students.deleteCascade(student.id);
+  const blockedResult = repos.students.deleteCascade(student.id);
 
-  assert.equal(repos.students.findById(student.id), null);
-  assert.equal(repos.attendanceRecords.list().filter((r) => r.studentId === student.id).length, 0);
-  assert.equal(repos.assessmentResults.list().filter((r) => r.studentId === student.id).length, 0);
-  assert.equal(repos.growthRecords.list().filter((r) => r.studentId === student.id).length, 0);
+  assert.equal(blockedResult.success, false);
+  assert.equal(blockedResult.data, null);
+  assert.ok(blockedResult.error);
+  assert.ok(repos.students.findById(student.id));
+  assert.equal(repos.attendanceRecords.list().filter((r) => r.studentId === student.id).length, 1);
+  assert.equal(repos.assessmentResults.list().filter((r) => r.studentId === student.id).length, 1);
+  assert.equal(repos.growthRecords.list().filter((r) => r.studentId === student.id).length, 1);
+
+  const cleanResult = repos.students.deleteCascade(cleanStudent.id);
+  assert.equal(cleanResult.success, true);
+  assert.equal(cleanResult.data.id, cleanStudent.id);
+  assert.equal(repos.students.findById(cleanStudent.id), null);
+  assert.ok(repos.students.findById(student.id));
 });
 
-test("Class Cascade Delete removes students and sessions", () => {
+test("Class Delete blocks deletion when students or sessions exist and allows empty classes", () => {
   const repos = createRepositoryContext();
   const classItem = repos.classes.create({ name: "Kelas 6B" }).at(-1);
+  const emptyClass = repos.classes.create({ name: "Kelas 6C Kosong" }).at(-1);
   const student = repos.students.create({ name: "Siti", classId: classItem.id }).at(-1);
   const session = repos.sessions.create({ classId: classItem.id, topic: "Senam" }).at(-1);
 
-  repos.classes.deleteCascade(classItem.id);
+  const blockedResult = repos.classes.deleteCascade(classItem.id);
 
-  assert.equal(repos.classes.findById(classItem.id), null);
-  assert.equal(repos.students.findById(student.id), null);
-  assert.equal(repos.sessions.findById(session.id), null);
+  assert.equal(blockedResult.success, false);
+  assert.equal(blockedResult.data, null);
+  assert.ok(blockedResult.error);
+  assert.ok(repos.classes.findById(classItem.id));
+  assert.ok(repos.students.findById(student.id));
+  assert.ok(repos.sessions.findById(session.id));
+
+  const emptyResult = repos.classes.deleteCascade(emptyClass.id);
+  assert.equal(emptyResult.success, true);
+  assert.equal(emptyResult.data.id, emptyClass.id);
+  assert.equal(repos.classes.findById(emptyClass.id), null);
+  assert.ok(repos.classes.findById(classItem.id));
+  assert.ok(repos.students.findById(student.id));
+  assert.ok(repos.sessions.findById(session.id));
 });
 
 test("Backup inspection verifies structure and counts", () => {

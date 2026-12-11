@@ -116,10 +116,11 @@ test("C2: ClassRepository archiveClass and restoreClass toggle status and manage
   assert.equal(stateAfterRestore.schedules.find((s) => s.id === "sch-1").active, false);
 });
 
-test("C3: ClassRepository deleteCascade thoroughly cleans up class-exclusive data without orphan records", () => {
+test("C3: ClassRepository deleteCascade rejects deletion when class has students or academic history and allows deleting empty classes", () => {
   const repos = createRepositoryContext();
   const classA = repos.classes.create({ name: "Kelas 3A", grade: "3" }).at(-1);
   const classB = repos.classes.create({ name: "Kelas 3B", grade: "3" }).at(-1);
+  const classEmpty = repos.classes.create({ name: "Kelas 3C Kosong", grade: "3" }).at(-1);
 
   // Student in classA and classB
   const studentA = repos.students.create({ name: "Ahmad", classId: classA.id }).at(-1);
@@ -160,8 +161,8 @@ test("C3: ClassRepository deleteCascade thoroughly cleans up class-exclusive dat
     { id: "rep-2", studentId: studentB.id, classId: classB.id, summary: "Laporan B" }
   ];
   rawState.schedules = [
-    { id: "sch-1", classId: classA.id, dayOfWeek: 1 },
-    { id: "sch-2", classId: classB.id, dayOfWeek: 2 }
+    { id: "sch-1", classId: classA.id, active: true, dayOfWeek: 1 },
+    { id: "sch-2", classId: classB.id, active: true, dayOfWeek: 2 }
   ];
   rawState.sessionActivities = [
     { id: "act-1", sessionId: sessionA.id, name: "Pemanasan A" },
@@ -171,62 +172,74 @@ test("C3: ClassRepository deleteCascade thoroughly cleans up class-exclusive dat
     { id: "def-1", title: "Global Kebugaran" }
   ];
   repos.classes.saveState(rawState);
+  const snapshotBeforeDelete = JSON.stringify(repos.classes.loadState());
 
-  // Execute deleteCascade on Class A
+  // Attempting to delete Class A with historical dependencies must be rejected
   const deleteResult = repos.classes.deleteCascade(classA.id);
-  assert.equal(deleteResult.success, true);
-  assert.equal(deleteResult.data.id, classA.id);
+  assert.equal(deleteResult.success, false);
+  assert.equal(deleteResult.data, null);
+  assert.ok(deleteResult.error);
+  assert.match(deleteResult.error.message, /tidak dapat dihapus/i);
 
-  const finalState = repos.classes.loadState();
+  // Attempting to delete Student A with historical dependencies must also be rejected
+  const deleteStudentResult = repos.students.deleteCascade(studentA.id);
+  assert.equal(deleteStudentResult.success, false);
+  assert.equal(deleteStudentResult.data, null);
+  assert.ok(deleteStudentResult.error);
+  assert.match(deleteStudentResult.error.message, /tidak dapat dihapus/i);
 
-  // Class A removed, Class B intact
-  assert.equal(finalState.classes.find((c) => c.id === classA.id), undefined);
-  assert.ok(finalState.classes.find((c) => c.id === classB.id));
+  const stateAfterRejection = repos.classes.loadState();
+  assert.equal(JSON.stringify(stateAfterRejection), snapshotBeforeDelete);
 
-  // Student A removed, Student B intact
-  assert.equal(finalState.students.find((s) => s.id === studentA.id), undefined);
-  assert.ok(finalState.students.find((s) => s.id === studentB.id));
+  // Both Class A & Class B and all historical collections remain intact
+  assert.ok(stateAfterRejection.classes.find((c) => c.id === classA.id));
+  assert.ok(stateAfterRejection.classes.find((c) => c.id === classB.id));
+  assert.ok(stateAfterRejection.students.find((s) => s.id === studentA.id));
+  assert.ok(stateAfterRejection.students.find((s) => s.id === studentB.id));
+  assert.ok(stateAfterRejection.sessions.find((s) => s.id === sessionA.id));
+  assert.ok(stateAfterRejection.sessions.find((s) => s.id === sessionB.id));
+  assert.ok(stateAfterRejection.assessmentSessions.find((as) => as.id === "as-1"));
+  assert.ok(stateAfterRejection.assessmentSessions.find((as) => as.id === "as-2"));
+  assert.ok(stateAfterRejection.assessmentResults.find((ar) => ar.id === "ar-1"));
+  assert.ok(stateAfterRejection.assessmentResults.find((ar) => ar.id === "ar-2"));
+  assert.ok(stateAfterRejection.attendanceRecords.find((r) => r.id === "att-1"));
+  assert.ok(stateAfterRejection.attendanceRecords.find((r) => r.id === "att-2"));
+  assert.ok(stateAfterRejection.growthRecords.find((r) => r.id === "gr-1"));
+  assert.ok(stateAfterRejection.growthRecords.find((r) => r.id === "gr-2"));
+  assert.ok(stateAfterRejection.studentObservations.find((r) => r.id === "obs-1"));
+  assert.ok(stateAfterRejection.studentObservations.find((r) => r.id === "obs-2"));
+  assert.ok(stateAfterRejection.studentNotes.find((r) => r.id === "note-1"));
+  assert.ok(stateAfterRejection.studentNotes.find((r) => r.id === "note-2"));
+  assert.ok(stateAfterRejection.studentReports.find((r) => r.id === "rep-1"));
+  assert.ok(stateAfterRejection.studentReports.find((r) => r.id === "rep-2"));
+  assert.ok(stateAfterRejection.schedules.find((r) => r.id === "sch-1"));
+  assert.ok(stateAfterRejection.schedules.find((r) => r.id === "sch-2"));
+  assert.ok(stateAfterRejection.sessionActivities.find((r) => r.id === "act-1"));
+  assert.ok(stateAfterRejection.sessionActivities.find((r) => r.id === "act-2"));
+  assert.ok(stateAfterRejection.assessmentDefinitions.find((def) => def.id === "def-1"));
 
-  // Session A removed, Session B intact
-  assert.equal(finalState.sessions.find((s) => s.id === sessionA.id), undefined);
-  assert.ok(finalState.sessions.find((s) => s.id === sessionB.id));
+  // Safe alternative: archive Class A preserves historical records while deactivating its schedule
+  const archiveRes = repos.classes.archiveClass(classA.id);
+  assert.equal(archiveRes.success, true);
+  assert.equal(archiveRes.data.status, "archived");
+  const stateAfterArchive = repos.classes.loadState();
+  assert.equal(stateAfterArchive.schedules.find((s) => s.id === "sch-1").active, false);
+  assert.equal(stateAfterArchive.schedules.find((s) => s.id === "sch-2").active, true);
+  assert.ok(stateAfterArchive.studentReports.find((r) => r.id === "rep-1"));
 
-  // Assessment sessions cleaned up
-  assert.equal(finalState.assessmentSessions.find((as) => as.id === "as-1"), undefined);
-  assert.ok(finalState.assessmentSessions.find((as) => as.id === "as-2"));
-
-  // Assessment results cleaned up
-  assert.equal(finalState.assessmentResults.find((ar) => ar.id === "ar-1"), undefined);
-  assert.ok(finalState.assessmentResults.find((ar) => ar.id === "ar-2"));
-
-  // Attendance, growth, notes, observations, reports, schedules, activities of Class A cleaned up
-  assert.equal(finalState.attendanceRecords.find((r) => r.id === "att-1"), undefined);
-  assert.ok(finalState.attendanceRecords.find((r) => r.id === "att-2"));
-
-  assert.equal(finalState.growthRecords.find((r) => r.id === "gr-1"), undefined);
-  assert.ok(finalState.growthRecords.find((r) => r.id === "gr-2"));
-
-  assert.equal(finalState.studentObservations.find((r) => r.id === "obs-1"), undefined);
-  assert.ok(finalState.studentObservations.find((r) => r.id === "obs-2"));
-
-  assert.equal(finalState.studentNotes.find((r) => r.id === "note-1"), undefined);
-  assert.ok(finalState.studentNotes.find((r) => r.id === "note-2"));
-
-  assert.equal(finalState.studentReports.find((r) => r.id === "rep-1"), undefined);
-  assert.ok(finalState.studentReports.find((r) => r.id === "rep-2"));
-
-  assert.equal(finalState.schedules.find((r) => r.id === "sch-1"), undefined);
-  assert.ok(finalState.schedules.find((r) => r.id === "sch-2"));
-
-  assert.equal(finalState.sessionActivities.find((r) => r.id === "act-1"), undefined);
-  assert.ok(finalState.sessionActivities.find((r) => r.id === "act-2"));
-
-  // Global assessment definition must NOT be deleted
-  assert.ok(finalState.assessmentDefinitions.find((def) => def.id === "def-1"));
+  // Empty class without dependencies can still be deleted cleanly
+  const deleteEmptyRes = repos.classes.deleteCascade(classEmpty.id);
+  assert.equal(deleteEmptyRes.success, true);
+  assert.equal(deleteEmptyRes.data.id, classEmpty.id);
+  assert.equal(repos.classes.findById(classEmpty.id), null);
+  assert.ok(repos.classes.findById(classA.id));
+  assert.ok(repos.classes.findById(classB.id));
 
   // Non-existent class returns failure contract
   const nonExistentRes = repos.classes.deleteCascade("non-existent-id");
   assert.equal(nonExistentRes.success, false);
+  assert.equal(nonExistentRes.data, null);
+  assert.ok(nonExistentRes.error);
 });
 
 test("R1: Tambah kelas berhasil dan gagal disimpan", () => {

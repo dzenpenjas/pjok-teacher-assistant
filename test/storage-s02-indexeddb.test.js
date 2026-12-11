@@ -280,22 +280,65 @@ test("concurrent commands re-read the latest state and stale whole-state writes 
   assert.deepEqual(await getWorkspaceState(), current);
 });
 
-test("repositories cascade with one mutation group while context and UI changes have distinct handling", async () => {
+test("repositories enforce historical protection without outbox mutations while dependency-free deletes group tombstones and context/UI differ", async () => {
   const initialState = {
     ...createInitialState(),
-    classes: [{ id: "c" }],
-    students: [{ id: "s", classId: "c" }],
+    classes: [{ id: "c" }, { id: "c-clean" }],
+    students: [
+      { id: "s", classId: "c" },
+      { id: "s-clean", classId: "c-clean" }
+    ],
     studentNotes: [{ id: "n", studentId: "s" }],
     growthRecords: [{ id: "g", studentId: "s" }]
   };
   await migrateLocalStorageToIndexedDB({ storageAdapter: adapter(initialState) });
   const repositories = createRepositoryContext();
-  const result = await mutateWorkspace((current) => stageWorkspaceCommand(current, () => repositories.classes.deleteCascade("c")));
+
+  const blockedClass = await mutateWorkspace((current) =>
+    stageWorkspaceCommand(current, () => repositories.classes.deleteCascade("c"))
+  );
+  assert.equal(blockedClass.value.success, false);
+  assert.equal(blockedClass.value.data, null);
+  assert.ok(blockedClass.value.error);
+  assert.equal(blockedClass.committed, false);
+  assert.equal(blockedClass.outboxCount, 0);
+
+  const blockedStudent = await mutateWorkspace((current) =>
+    stageWorkspaceCommand(current, () => repositories.students.deleteCascade("s"))
+  );
+  assert.equal(blockedStudent.value.success, false);
+  assert.equal(blockedStudent.value.data, null);
+  assert.ok(blockedStudent.value.error);
+  assert.equal(blockedStudent.committed, false);
+  assert.equal(blockedStudent.outboxCount, 0);
+  assert.deepEqual(await getOutboxEntries(), []);
+
+  const stateAfterRejection = await getWorkspaceState();
+  assert.deepEqual(stateAfterRejection.classes.map((item) => item.id).sort(), ["c", "c-clean"]);
+  assert.deepEqual(stateAfterRejection.students.map((item) => item.id).sort(), ["s", "s-clean"]);
+  assert.equal(stateAfterRejection.studentNotes.length, 1);
+  assert.equal(stateAfterRejection.growthRecords.length, 1);
+
+  const result = await mutateWorkspace((current) =>
+    stageWorkspaceCommand(current, () => {
+      const studentRes = repositories.students.deleteCascade("s-clean");
+      const classRes = repositories.classes.deleteCascade("c-clean");
+      return { success: studentRes.success && classRes.success, studentRes, classRes };
+    })
+  );
   assert.equal(result.value.success, true);
+  assert.equal(result.committed, true);
   const deleted = await getOutboxEntries();
-  assert.deepEqual(deleted.map((entry) => entry.recordId).sort(), ["c", "g", "n", "s"]);
+  assert.deepEqual(deleted.map((entry) => entry.recordId).sort(), ["c-clean", "s-clean"]);
   assert.equal(new Set(deleted.map((entry) => entry.mutationGroupId)).size, 1);
   assert.ok(deleted.every((entry) => entry.operation === "delete" && entry.payload._tombstone));
+
+  const stateAfterCleanDelete = await getWorkspaceState();
+  assert.deepEqual(stateAfterCleanDelete.classes.map((item) => item.id), ["c"]);
+  assert.deepEqual(stateAfterCleanDelete.students.map((item) => item.id), ["s"]);
+  assert.equal(stateAfterCleanDelete.studentNotes.length, 1);
+  assert.equal(stateAfterCleanDelete.growthRecords.length, 1);
+
   assert.equal((await mutateWorkspace((current) => ({ nextState: { ...current, currentScreen: "classes" } }))).outboxCount, 0);
   assert.equal((await mutateWorkspace((current) => ({ nextState: { ...current, activeSemesterId: "sem" } }))).outboxCount, 1);
   const context = (await getOutboxEntries()).find((entry) => entry.collectionName === "academicContext");

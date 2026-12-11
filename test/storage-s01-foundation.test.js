@@ -219,27 +219,62 @@ test("S01-4: Collision-resistant createId + repository coverage for all 18 colle
   assert.equal(repos.studentReports.list().length, 1);
 });
 
-test("S01-5: Cascade delete for student and class + safe rollback on write failure", () => {
+test("S01-5: Historical protection blocks student/class delete with records + safe rollback on write failure", () => {
   resetAll();
   const repos = createRepositoryContext();
   const cls = repos.classes.create({ name: "Kelas 6A", grade: "6" }).at(-1);
   const std = repos.students.create({ name: "Andi", classId: cls.id }).at(-1);
   repos.studentReports.upsertForStudent({ studentId: std.id, classId: cls.id, draft: { ok: true } });
 
-  failWriteError = new Error("Write failure during cascade delete");
-  const failedDel = repos.classes.deleteCascade(cls.id);
-  assert.equal(failedDel.success, false);
+  const cleanCls = repos.classes.create({ name: "Kelas 6B Kosong", grade: "6" }).at(-1);
+  const cleanStd = repos.students.create({ name: "Bima Tanpa Riwayat", classId: cls.id }).at(-1);
 
-  failWriteError = null;
+  // S06A.1: Class and student with historical records must be rejected and remain intact
+  const blockedClsDel = repos.classes.deleteCascade(cls.id);
+  assert.equal(blockedClsDel.success, false);
+  assert.equal(blockedClsDel.data, null);
+  assert.ok(blockedClsDel.error);
+
+  const blockedStdDel = repos.students.deleteCascade(std.id);
+  assert.equal(blockedStdDel.success, false);
+  assert.equal(blockedStdDel.data, null);
+  assert.ok(blockedStdDel.error);
+
   assert.ok(repos.classes.findById(cls.id));
   assert.ok(repos.students.findById(std.id));
   assert.equal(repos.studentReports.list().length, 1);
 
-  const successDel = repos.classes.deleteCascade(cls.id);
-  assert.equal(successDel.success, true);
-  assert.equal(repos.classes.findById(cls.id), null);
-  assert.equal(repos.students.findById(std.id), null);
-  assert.equal(repos.studentReports.list().length, 0);
+  // Write failure during dependency-free delete must preserve atomicity and state
+  failWriteError = new Error("Write failure during delete");
+  const failedStdDel = repos.students.deleteCascade(cleanStd.id);
+  assert.equal(failedStdDel.success, false);
+  assert.equal(failedStdDel.data, null);
+  assert.ok(failedStdDel.error);
+
+  const failedClsDel = repos.classes.deleteCascade(cleanCls.id);
+  assert.equal(failedClsDel.success, false);
+  assert.equal(failedClsDel.data, null);
+  assert.ok(failedClsDel.error);
+
+  failWriteError = null;
+  assert.ok(repos.students.findById(cleanStd.id));
+  assert.ok(repos.classes.findById(cleanCls.id));
+
+  // Dependency-free entities can be deleted cleanly when storage writes succeed
+  const successStdDel = repos.students.deleteCascade(cleanStd.id);
+  assert.equal(successStdDel.success, true);
+  assert.equal(successStdDel.data.id, cleanStd.id);
+  assert.equal(repos.students.findById(cleanStd.id), null);
+
+  const successClsDel = repos.classes.deleteCascade(cleanCls.id);
+  assert.equal(successClsDel.success, true);
+  assert.equal(successClsDel.data.id, cleanCls.id);
+  assert.equal(repos.classes.findById(cleanCls.id), null);
+
+  // Protected historical records remain intact
+  assert.ok(repos.classes.findById(cls.id));
+  assert.ok(repos.students.findById(std.id));
+  assert.equal(repos.studentReports.list().length, 1);
 });
 
 test("S01-6: Startup preserves raw data for unsupported version, corrupt JSON, and invariant conflicts", () => {
