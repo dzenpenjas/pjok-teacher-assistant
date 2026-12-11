@@ -3554,6 +3554,11 @@ textarea {
     font-size: 1rem;
   }
 
+  .growth-export-btn {
+    width: 100%;
+    justify-content: center;
+  }
+
   .growth-screening-card {
     overflow-x: visible;
     background: transparent;

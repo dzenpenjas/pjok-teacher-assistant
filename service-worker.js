@@ -1,4 +1,4 @@
-const CACHE_NAME = "pjok-teacher-assistant-v64";
+const CACHE_NAME = "pjok-teacher-assistant-v65";
 
 const APP_ASSETS = [
   "./",
@@ -69,6 +69,7 @@ const APP_ASSETS = [
   "./src/services/assessment-xlsx-adapter.js",
   "./src/services/student-xlsx-adapter.js",
   "./src/services/report-score-xlsx-adapter.js",
+  "./src/services/growth-xlsx-adapter.js",
   "./src/services/xlsx-runtime.js",
   "./src/ui/form-controls.js",
   "./src/ui/feedback.js",
