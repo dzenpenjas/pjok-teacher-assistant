@@ -21,7 +21,10 @@ import {
   downloadStudentTemplateExcel
 } from "../services/student-xlsx-adapter.js";
 import { exportReportScoresToExcel } from "../services/report-score-xlsx-adapter.js";
-import { exportGrowthScreeningToExcel } from "../services/growth-xlsx-adapter.js";
+import {
+  exportGrowthScreeningToExcel,
+  collectClassGrowthHistory
+} from "../services/growth-xlsx-adapter.js";
 import { getGeminiApiKey } from "../services/gemini-api-key-storage.js";
 import { sharedAiRequestQueue } from "../services/ai-request-queue.js";
 import {
@@ -5971,7 +5974,7 @@ export function renderClassesScreen(state, actions) {
       "btn-tool growth-export-btn min-h-[44px] flex items-center justify-center gap-2 font-bold"
     );
     exportExcelBtn.type = "button";
-    exportExcelBtn.append(ICONS.download(16), document.createTextNode(" Unduh Excel"));
+    exportExcelBtn.append(ICONS.download(16), document.createTextNode(" Unduh Riwayat Excel"));
 
     topBar.append(dateField, exportExcelBtn);
     form.append(topBar);
@@ -6091,27 +6094,9 @@ export function renderClassesScreen(state, actions) {
     registerDirtyGuard(() => isGrowthDirty);
 
     exportExcelBtn.addEventListener("click", async () => {
-      const measureDate = (dateInput.value || "").trim();
-      if (!measureDate) {
-        showToast("Pilih tanggal pengukuran terlebih dahulu.");
-        if (typeof dateInput.focus === "function") dateInput.focus();
-        return;
-      }
-
       const hasUnsavedInputs = studentInputs.some(
         ({ hInput, wInput }) => hInput.value.trim() !== "" || wInput.value.trim() !== ""
       );
-      if (hasUnsavedInputs) {
-        const proceed = await showConfirmModal({
-          title: "Ada Input Belum Disimpan",
-          message:
-            "Terdapat data tinggi atau berat badan pada formulir yang belum disimpan.\n\nFile Excel hanya memuat data pemeriksaan yang sudah tersimpan untuk tanggal yang dipilih.\n\nTetap lanjutkan mengunduh Excel?",
-          confirmText: "Tetap Unduh Excel",
-          cancelText: "Batal",
-          danger: false
-        });
-        if (!proceed) return;
-      }
 
       const latestState = (() => {
         try {
@@ -6132,23 +6117,52 @@ export function renderClassesScreen(state, actions) {
       const exportClassRoom = (latestState.classes || []).find((c) => c.id === classRoom.id) || classRoom;
       const latestClassStudents = (latestState.students || []).filter((s) => s.classId === classRoom.id);
       const exportStudents = latestClassStudents.length > 0 ? latestClassStudents : classStudents;
+      const growthRecords = latestState.growthRecords || [];
+      const history = collectClassGrowthHistory({
+        students: exportStudents,
+        growthRecords
+      });
+
+      if (history.totalRecords === 0) {
+        const emptyMsg = hasUnsavedInputs
+          ? "Belum ada riwayat pengukuran pertumbuhan yang tersimpan untuk kelas ini.\n\nInput yang baru diisikan pada formulir belum disimpan. Klik 'Simpan Pemeriksaan Kelas' terlebih dahulu sebelum mengunduh Excel."
+          : "Belum ada riwayat pengukuran pertumbuhan yang tersimpan untuk kelas ini.";
+        showToast("Belum ada riwayat pengukuran untuk kelas ini.");
+        void showInfoModal({
+          title: "Belum Ada Riwayat Pengukuran",
+          message: emptyMsg,
+          tone: "info"
+        });
+        return;
+      }
+
+      if (hasUnsavedInputs) {
+        const proceed = await showConfirmModal({
+          title: "Ada Input Belum Disimpan",
+          message:
+            "Terdapat data tinggi atau berat badan pada formulir yang belum disimpan.\n\nFile Excel hanya mengekspor seluruh riwayat pengukuran yang sudah tersimpan.\n\nTetap lanjutkan mengunduh riwayat Excel?",
+          confirmText: "Tetap Unduh Riwayat",
+          cancelText: "Batal",
+          danger: false
+        });
+        if (!proceed) return;
+      }
 
       try {
         const exportResult = exportGrowthScreeningToExcel({
           classRoom: exportClassRoom,
           students: exportStudents,
-          growthRecords: latestState.growthRecords || [],
-          measureDate,
+          growthRecords,
           schools: latestState.schools || []
         });
-        showToast(`✓ Excel pertumbuhan diunduh: ${exportResult.filename}`);
+        showToast(`✓ Riwayat pertumbuhan diunduh: ${exportResult.filename}`);
       } catch (err) {
         console.error("[GROWTH EXCEL EXPORT ERROR]", err);
         const errMsg = err?.message || "Terjadi kesalahan saat membuat file Excel.";
         showToast(`Gagal mengunduh Excel: ${errMsg}`);
         void showInfoModal({
           title: "Gagal Mengunduh Excel",
-          message: `File Excel pengukuran pertumbuhan tidak dapat dibuat.\n\nPenyebab: ${errMsg}`,
+          message: `File Excel riwayat pengukuran pertumbuhan tidak dapat dibuat.\n\nPenyebab: ${errMsg}`,
           tone: "error"
         });
       }

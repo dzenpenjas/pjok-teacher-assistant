@@ -1,4 +1,4 @@
-const CACHE_NAME = "pjok-teacher-assistant-v65";
+const CACHE_NAME = "pjok-teacher-assistant-v66";
 
 const APP_ASSETS = [
   "./",
